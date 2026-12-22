@@ -498,7 +498,6 @@ async fn go_on_as_b(core: &Arc<Core>, session: &Arc<Session>, pairing: &mut Pair
         if pairing.answered > MAX_ATTEMPTS {
             end(core, pairing, ComparisonEnd::TooManyAttempts);
             if !session.is_trusted() {
-                let _ = session.api.post_step(&session.me, &Step::Reject).await;
                 account::end_later(core, session, SignedOut::TooManyAttempts);
             }
             return Ok(());
