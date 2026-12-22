@@ -2,7 +2,7 @@
 
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Path, PathBuf, absolute};
 use std::ptr::copy_nonoverlapping;
 use std::thread::sleep;
 use std::time::Duration;
@@ -32,12 +32,18 @@ pub fn copy_pictures(paths: &[PathBuf]) -> io::Result<()> {
     if paths.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
     }
-    for path in paths {
+    // Windows' picture reader and other programs don't take a path with a "/" in it.
+    let paths: Vec<PathBuf> = paths.iter().map(absolute).collect::<io::Result<_>>()?;
+    for path in &paths {
         path.metadata()?;
     }
-    if let [path] = paths
-        && let Ok(picture) = Picture::read(path)
-    {
+    let picture = match &paths[..] {
+        [path] => Picture::read(path)
+            .inspect_err(|e| tracing::info!(err = %e, "copying the photo as a file"))
+            .ok(),
+        _ => None,
+    };
+    if let Some(picture) = picture {
         // SAFETY: the name is Windows' own kind of text, ending in a zero.
         let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
         let mut forms = vec![(u32::from(CF_DIB.0), picture.bitmap())];
@@ -46,7 +52,7 @@ pub fn copy_pictures(paths: &[PathBuf]) -> io::Result<()> {
         }
         return put(&forms);
     }
-    put(&[(u32::from(CF_HDROP.0), file_list(paths))])
+    put(&[(u32::from(CF_HDROP.0), file_list(&paths))])
 }
 
 struct Picture {
