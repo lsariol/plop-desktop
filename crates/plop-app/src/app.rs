@@ -384,6 +384,7 @@ impl Plop {
             self.snapshot.as_ref(),
             self.broken.as_deref(),
             self.preferences.set_up,
+            Instant::now(),
         );
         for kind in over {
             let (group, tag) = notices::alarm_place(kind);
@@ -716,7 +717,12 @@ impl Plop {
     fn standing(&self) -> Standing {
         match (&self.broken, &self.snapshot) {
             (Some(_), _) => Standing::Attention("couldn't start".into()),
-            (None, Some(snapshot)) => present::standing(snapshot, self.preferences.set_up),
+            (None, Some(snapshot)) => match present::standing(snapshot, self.preferences.set_up) {
+                Standing::Connected | Standing::Offline if self.alarms.has_long_lock() => {
+                    Standing::Attention("something can't arrive".into())
+                }
+                standing => standing,
+            },
             (None, None) => Standing::Offline,
         }
     }
@@ -827,6 +833,8 @@ impl Plop {
         if self.broken.is_some() {
             self.start_engine(cx);
         }
+        // Some problems count only once they last.
+        self.look_for_alarms(cx);
         // While File Explorer is down, the icon can't change.
         self.refresh_tray();
         if self.update_checks.is_due(&self.update, Instant::now()) {
