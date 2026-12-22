@@ -2,14 +2,16 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{AnyElement, App, Entity, IntoElement, ParentElement as _, Styled as _, div, px};
-use gpui_component::radio::{Radio, RadioGroup};
+use gpui_component::radio::RadioGroup;
 use gpui_component::switch::Switch;
-use gpui_component::{h_flex, v_flex};
+use gpui_component::{FocusableExt as _, h_flex, v_flex};
 use plop_core::Account;
 use plop_os::startup::Startup;
 
 use super::scroll::reach;
-use super::widgets::{self, card, main_button, plain_button, soft, status_line, strong, title};
+use super::widgets::{
+    self, choice, main_button, plain_button, ringed, row, soft, status_line, strong, title,
+};
 use crate::app::{Asking, Plop};
 use crate::preferences::OnClose;
 use crate::present::Tone;
@@ -21,26 +23,24 @@ pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
     widgets::page(
         "settings",
         v_flex()
-            .gap(px(12.))
-            .child(title("Settings", None).pb(px(8.)))
-            .child(reach(
-                "receive_folder",
-                card(cx).child(receive_folder(plop, cx)),
-            ))
-            .child(reach("startup", card(cx).child(startup(plop, cx))))
-            .child(reach("closing", card(cx).child(closing(plop, cx))))
-            .child(reach(
-                "notifications",
-                card(cx).child(notifications(plop, cx)),
-            ))
-            .child(reach("account", card(cx).child(account(plop, cx))))
-            .child(reach("version", card(cx).child(version(plop, cx)))),
+            .child(title("Settings", None).pb(px(20.)))
+            .children(
+                [
+                    ("receive_folder", receive_folder(plop, cx)),
+                    ("startup", startup(plop, cx)),
+                    ("closing", closing(plop, cx)),
+                    ("notifications", notifications(plop, cx)),
+                    ("account", account(plop, cx)),
+                    ("version", version(plop, cx)),
+                ]
+                .map(|(id, content)| reach(id, row(cx).child(content))),
+            ),
     )
     .into_any_element()
 }
 
 /// A name and what it means, with a control at the right.
-fn row(
+fn setting(
     name: &'static str,
     meaning: impl Into<gpui::SharedString>,
     control: impl IntoElement,
@@ -70,15 +70,16 @@ pub fn receive_folder(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
             let plop = plop.clone();
             move |_, _, cx| plop.update(cx, Plop::choose_receive_folder)
         });
-    row("Files are saved in", folder, button, cx)
+    setting("Files are saved in", folder, button, cx)
 }
 
 pub fn startup(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
     let state = plop.read(cx).startup;
     let plop = plop.clone();
     let control = Switch::new("startup")
+        .focus_ring(false)
         .checked(state == Startup::On)
-        .color(color(cx.colors().link))
+        .color(color(cx.colors().accent))
         .accessibility_label("Start Plop with Windows")
         .on_change(move |on, _, cx| plop.update(cx, |plop, cx| plop.set_startup(*on, cx)));
     let meaning = match state {
@@ -87,7 +88,12 @@ pub fn startup(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
             "This was turned off in Windows' own settings. Turn it on here to use it again."
         }
     };
-    row("Start with Windows", meaning, control, cx)
+    setting(
+        "Start with Windows",
+        meaning,
+        ringed("startup", 10., control),
+        cx,
+    )
 }
 
 fn closing(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
@@ -98,8 +104,11 @@ fn closing(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
         .child(strong("When you close the window"))
         .child(
             RadioGroup::vertical("on-close")
-                .child(Radio::new("keep").label("Keep receiving, with an icon beside the clock"))
-                .child(Radio::new("quit").label("Quit Plop"))
+                .child(choice(
+                    "keep",
+                    "Keep receiving, with an icon beside the clock",
+                ))
+                .child(choice("quit", "Quit Plop"))
                 .selected_index(Some(usize::from(on_close == OnClose::Quit)))
                 .on_change(move |chosen, _, cx| {
                     let on_close = match chosen {
@@ -117,23 +126,24 @@ fn notifications(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
     let blocked = on && !this.is_demo && this.profile.sender.is_turned_off_in_windows();
     let plop = plop.clone();
     let control = Switch::new("notifications")
+        .focus_ring(false)
         .checked(on)
-        .color(color(cx.colors().link))
+        .color(color(cx.colors().accent))
         .accessibility_label("Show notifications")
         .on_change(move |on, _, cx| {
             plop.update(cx, |plop, cx| plop.change(cx, |p| p.notifications = *on));
         });
     v_flex()
         .gap(px(12.))
-        .child(row(
+        .child(setting(
             "Notifications",
             "Tells you when something arrives or a device wants to join.",
-            control,
+            ringed("notifications", 10., control),
             cx,
         ))
         .when(blocked, |s| {
             s.child(status_line(
-                Tone::Bad,
+                Tone::Warning,
                 "Windows is set not to show them. Turn them on for Plop in Windows' notification settings.".into(),
                 cx,
             ))

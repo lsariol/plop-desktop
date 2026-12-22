@@ -59,8 +59,12 @@ $stage = Join-Path (Get-Location) ".dev\package\stage"
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item "target\release\plop.exe" $stage
-cargo about generate -c about.toml scripts/licenses.hbs -o (Join-Path $stage "third-party-licenses.html")
+$notices = Join-Path $stage "third-party-licenses.html"
+cargo about generate -c about.toml scripts/licenses.hbs -o $notices
 if ($LASTEXITCODE -ne 0) { Stop-Packaging "The license notices couldn't be generated. See cargo-about's messages above." }
+# cargo-about only knows crates, so the font's license is filled in here.
+$font = [IO.File]::ReadAllText((Resolve-Path "crates\plop-app\assets\font\OFL.txt"))
+[IO.File]::WriteAllText($notices, [IO.File]::ReadAllText($notices).Replace("FIGTREE-LICENSE", $font))
 
 inlay package --source $stage --version $Version --out $Out
 if ($LASTEXITCODE -ne 0) { Stop-Packaging "Packaging failed. See Inlay's messages above." }

@@ -14,7 +14,7 @@ desktop_shortcut = "off"
 startup = "on"
 custom_location = true
 
-# From crates/plop-app/src/palette.rs.
+# From crates/plop-app/src/palette.rs: the icon and the accent.
 [appearance]
-main_color = "#0E1218"
-accent_color = "#F2A477"
+main_color = "#16171B"
+accent_color = "#0077B8"

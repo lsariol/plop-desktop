@@ -12,7 +12,6 @@ mod welcome;
 mod widgets;
 
 use std::borrow::Cow;
-use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -24,30 +23,29 @@ use gpui_component::{WindowExt as _, h_flex, v_flex};
 
 use crate::app::{Page, Plop, window_number};
 use crate::present::{self, Stage};
+
 use crate::theme::{self, Colors as _, color};
-use crate::{palette, text};
 use ask::Ask;
 use received::Received;
 use welcome::Welcome;
-use widgets::{banner, big, icon, logo, plain_button, status_line};
+use widgets::{banner, big, icon, logo, main_button, plain_button, soft, status_line};
 
 /// Plop's own logo, and the toolkit's icons.
 pub struct Assets;
 
 impl AssetSource for Assets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        let own = path
-            .strip_prefix("logo/")
-            .and_then(|size| size.parse().ok());
-        match own {
-            // GPUI only shrinks pictures well by half, so the size has to be the drawing's own.
-            Some(size) => {
-                let sized = format!(r#"width="{size}" height="{size}" viewBox="#);
-                let svg = palette::icon(size).replacen("viewBox=", &sized, 1);
-                Ok(Some(Cow::Owned(svg.into_bytes())))
-            }
-            None => gpui_kit_assets::AllAssets.load(path),
-        }
+        let (drawing, size) = if let Some(size) = path.strip_prefix("logo/dark/") {
+            (include_str!("../../assets/icon/plop-inverted.svg"), size)
+        } else if let Some(size) = path.strip_prefix("logo/light/") {
+            (include_str!("../../assets/icon/plop.svg"), size)
+        } else {
+            return gpui_kit_assets::AllAssets.load(path);
+        };
+        // GPUI only shrinks pictures well by half, so the size has to be the drawing's own.
+        let sized = format!(r#"width="{size}" height="{size}""#);
+        let svg = drawing.replacen(r#"width="512" height="512""#, &sized, 1);
+        Ok(Some(Cow::Owned(svg.into_bytes())))
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
@@ -146,7 +144,7 @@ impl Shell {
                     .flex_1()
                     .min_w_0()
                     .children(message.map(|(tone, words)| {
-                        div().px(px(28.)).pt(px(20.)).child(banner(tone, words, cx))
+                        div().px(px(32.)).pt(px(24.)).child(banner(tone, words, cx))
                     }))
                     .child(div().flex_1().min_h_0().child(content)),
             )
@@ -160,46 +158,55 @@ impl Shell {
         let connection = snapshot.map(|s| present::connection(&s.connection));
         let item = |to: Page, name: &'static str, picture: &'static str, badge: usize| {
             let is_open = to == page;
-            let label = match badge {
-                0 => name.to_owned(),
-                _ => format!(
-                    "{name}, {} waiting",
-                    text::count(badge, "device", "devices")
-                ),
+            let waits = match badge {
+                0 => None,
+                1 => Some("1 wants to join".to_owned()),
+                _ => Some(format!("{badge} want to join")),
             };
-            h_flex()
+            let label = match &waits {
+                Some(waits) => format!("{name}, {waits}"),
+                None => name.to_owned(),
+            };
+            let (words, detail) = if is_open {
+                (p.on_selected, p.on_selected)
+            } else {
+                (p.text, p.muted)
+            };
+            div()
                 .id(name)
                 .role(gpui::Role::Tab)
                 .aria_label(label)
                 .aria_selected(is_open)
                 .tab_index(0)
-                .h(px(42.))
-                .px(px(12.))
-                .gap(px(12.))
-                .rounded(px(12.))
+                .cursor_pointer()
+                .p(px(2.))
                 .border_2()
                 .border_color(gpui::transparent_black())
-                .cursor_pointer()
-                .text_color(color(p.on_ground))
-                .focus_visible(|s| s.border_color(color(p.link)))
-                .hover(|s| s.bg(theme::faint(p.link, 0.10)))
-                .when(is_open, |s| {
-                    s.bg(color(p.bg)).font_weight(gpui::FontWeight::BOLD)
-                })
-                .child(icon(picture, if is_open { p.link } else { p.soft }, 20.))
-                .child(div().flex_1().child(name))
-                .when(badge > 0, |s| {
-                    s.child(
-                        div()
-                            .px(px(8.))
-                            .rounded_full()
-                            .bg(color(p.drop))
-                            .text_color(color(p.ink))
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::BOLD)
-                            .child(badge.to_string()),
-                    )
-                })
+                .rounded(px(16.))
+                .focus_visible(|s| s.border_color(color(p.accent)))
+                .child(
+                    h_flex()
+                        .min_h(px(42.))
+                        .px(px(12.))
+                        .py(px(8.))
+                        .gap(px(12.))
+                        .rounded(px(12.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(color(words))
+                        .map(|s| {
+                            if is_open {
+                                s.bg(color(p.selected))
+                            } else {
+                                s.hover(|s| s.bg(color(p.background)))
+                            }
+                        })
+                        .child(icon(picture, detail, 20.))
+                        .child(v_flex().child(name).children(waits.map(|w| {
+                            soft(w, cx)
+                                .font_weight(gpui::FontWeight::NORMAL)
+                                .text_color(color(detail))
+                        }))),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.plop.update(cx, |plop, cx| plop.go_to(to, cx));
                 }))
@@ -207,7 +214,7 @@ impl Shell {
         let items = v_flex()
             .id("pages")
             .role(gpui::Role::TabList)
-            .gap(px(4.))
+            .gap(px(2.))
             .child(item(Page::Received, "Received", "inbox", 0))
             .child(item(
                 Page::Devices,
@@ -217,24 +224,26 @@ impl Shell {
             ))
             .child(item(Page::Settings, "Settings", "settings-2", 0));
         v_flex()
-            .w(px(208.))
+            .w(px(216.))
             .flex_none()
-            .p(px(14.))
+            .p(px(12.))
             .gap(px(18.))
-            .bg(color(p.ground))
+            .bg(color(p.surface))
+            .border_r_1()
+            .border_color(color(p.border))
             .child(
                 h_flex()
-                    .px(px(6.))
-                    .pt(px(6.))
-                    .gap(px(10.))
-                    .child(logo(34))
-                    .child(big("Plop", 21.).text_color(color(p.on_ground))),
+                    .px(px(8.))
+                    .pt(px(8.))
+                    .gap(px(12.))
+                    .child(logo(36, cx))
+                    .child(big("plop", 23.)),
             )
             .child(items)
             .child(div().flex_1())
             .children(connection.map(|(tone, words, offer)| {
                 v_flex()
-                    .px(px(8.))
+                    .p(px(8.))
                     .gap(px(10.))
                     .child(status_line(tone, words.to_owned(), cx))
                     .children(offer.map(|offer| {
@@ -255,25 +264,23 @@ impl Shell {
             .items_center()
             .justify_center()
             .gap(px(18.))
-            .child(icon("circle-alert", p.bad, 40.))
+            .child(icon("circle-alert", p.error, 40.))
             .child(big("Plop couldn't start", 24.))
             .child(
                 div()
                     .max_w(px(460.))
                     .text_center()
-                    .text_color(color(p.soft))
+                    .text_color(color(p.muted))
                     .child(why),
             )
             .child(
                 h_flex()
                     .gap(px(10.))
-                    .child(
-                        widgets::main_button("again", "Try again").on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.plop.update(cx, Plop::start_engine);
-                            },
-                        )),
-                    )
+                    .child(main_button("again", "Try again").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.plop.update(cx, Plop::start_engine);
+                        },
+                    )))
                     .child(plain_button("quit", "Quit Plop", cx).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.plop.update(cx, Plop::quit);
@@ -293,7 +300,7 @@ impl Render for Shell {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .child(logo(120))
+                .child(logo(120, cx))
                 .into_any_element(),
             Stage::SignedOut | Stage::Waiting | Stage::Done => {
                 self.welcome.clone().into_any_element()
@@ -303,29 +310,19 @@ impl Render for Shell {
         div()
             .track_focus(&self.focus)
             .size_full()
-            .bg(color(p.bg))
+            .bg(color(p.background))
             .text_color(color(p.text))
             .text_size(px(15.))
             .child(content)
     }
 }
 
-/// The dark title bar and, with a contrast theme, Windows' colors. GPUI sets the title bar after
-/// telling about a change, so this waits for it.
+/// Follows Windows' theme, the title bar too. A contrast theme keeps its own title bar.
 fn look_like_plop(window: &mut Window, cx: &mut gpui::App) {
     if theme::refresh(cx) {
         window.refresh();
     }
-    let number = window_number(window);
-    let bar = cx.colors().ground;
-    let is_plops = bar == palette::PALETTE.ground;
-    cx.spawn(async move |cx| {
-        cx.background_executor()
-            .timer(Duration::from_millis(1))
-            .await;
-        if is_plops {
-            plop_os::window::darken_title_bar(number, bar);
-        }
-    })
-    .detach();
+    let has_contrast = plop_os::window::contrast_theme().is_some();
+    let bar = (!has_contrast).then(|| cx.colors().surface);
+    plop_os::window::color_title_bar(window_number(window), bar);
 }

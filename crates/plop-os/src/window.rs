@@ -4,7 +4,7 @@ use std::mem::size_of;
 
 use windows::Win32::Foundation::{COLORREF, HWND};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT,
@@ -39,19 +39,24 @@ pub fn show_quietly(window: isize) {
     let _ = unsafe { ShowWindow(handle(window), SW_SHOWNOACTIVATE) };
 }
 
-/// Gives a window a dark title bar in a color of its own (0xRRGGBB). Windows 10 shows its own dark.
-pub fn darken_title_bar(window: isize, color: u32) {
-    let dark: i32 = 1;
-    let color = swapped(color);
-    // SAFETY: both values have the type and size their attribute asks for. What Windows doesn't
-    // know, it refuses.
+/// Gives a window a size in pixels, its frame included, without showing it or bringing it forward.
+#[cfg(feature = "test-support")]
+pub fn resize_quietly(window: isize, width: i32, height: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
+    };
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER;
+    // SAFETY: the call checks the handle itself.
+    let _ = unsafe { SetWindowPos(handle(window), None, 0, 0, width, height, flags) };
+}
+
+/// Colors a window's title bar (0xRRGGBB). None gives it Windows' own color again, which Windows 10
+/// always shows.
+pub fn color_title_bar(window: isize, color: Option<u32>) {
+    let color = color.map_or(COLORREF(DWMWA_COLOR_DEFAULT), swapped);
+    // SAFETY: the value has the type and size the attribute asks for. What Windows doesn't know,
+    // it refuses.
     unsafe {
-        let _ = DwmSetWindowAttribute(
-            handle(window),
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark).cast(),
-            size_of::<i32>() as u32,
-        );
         let _ = DwmSetWindowAttribute(
             handle(window),
             DWMWA_CAPTION_COLOR,

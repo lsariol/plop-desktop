@@ -105,11 +105,18 @@ All checks, in PowerShell from the repository folder:
 powershell -File scripts/check.ps1
 ```
 
-After changing `crates/plop-app/assets/plop.svg` or the colors in `crates/plop-app/src/palette.rs`,
-make the icons again:
+Every color is in `crates/plop-app/src/palette.rs`. After changing one, or a drawing in
+`crates/plop-app/assets/icon`, make the icons again:
 
 ```powershell
 cargo run -p plop-app --example icons
+```
+
+This draws every state of the window, in the light, dark and contrast themes, into picture files in
+`.dev\shots`. No window shows up:
+
+```powershell
+cargo test -p plop-app pictures -- --ignored
 ```
 
 This builds the installer and the update files into `.dev\releases`. It says which tools it needs
@@ -136,4 +143,5 @@ agree on.
 
 ## License
 
-Plop is released under the MIT license. See [LICENSE](LICENSE).
+Plop is released under the MIT license. See [LICENSE](LICENSE). Its font, Figtree, is under the
+[SIL Open Font License](crates/plop-app/assets/font/OFL.txt).

@@ -1,4 +1,4 @@
-//! Makes every icon file from `assets/plop.svg` and the palette:
+//! Makes the icon files in `assets/app` from the drawings in `assets/icon`:
 //! cargo run -p plop-app --example icons
 
 #[path = "../src/palette.rs"]
@@ -8,41 +8,38 @@ mod palette;
 use std::fs;
 use std::path::Path;
 
+use palette::LIGHT;
 use resvg::tiny_skia::{Pixmap, Transform};
 use resvg::usvg::{Options, Tree};
 
 const TRAY: [u32; 6] = [16, 20, 24, 32, 40, 48];
 const APP: [u32; 10] = [16, 20, 24, 28, 32, 40, 48, 64, 128, 256];
 
-/// Drawn over the gray icon while Plop is offline: a bar across.
-const OFFLINE: &str = r##"<path d="M96 96L416 416" stroke="#0B0E14" stroke-width="116" stroke-linecap="round"/><path d="M96 96L416 416" stroke="#FFFFFF" stroke-width="56" stroke-linecap="round"/>"##;
-/// Drawn over the icon when Plop needs the person: an exclamation mark.
-const ATTENTION: &str = r##"<circle cx="352" cy="352" r="160" fill="#0B0E14"/><circle cx="352" cy="352" r="136" fill="#FFFFFF"/><path d="M352 270V362" stroke="#A8123A" stroke-width="50" stroke-linecap="round"/><circle cx="352" cy="430" r="29" fill="#A8123A"/>"##;
+/// While Plop is offline: a bar across the splash.
+const OFFLINE: &str = r#"<path d="M58 58L226 226" stroke="{ink}" stroke-width="72" stroke-linecap="round"/><path d="M58 58L226 226" stroke="{paper}" stroke-width="32" stroke-linecap="round"/>"#;
+/// When Plop needs the person: an exclamation mark in a circle.
+const ATTENTION: &str = r#"<circle cx="190" cy="190" r="94" fill="{ink}"/><circle cx="190" cy="190" r="80" fill="{paper}"/><path d="M190 142V194" stroke="{mark}" stroke-width="30" stroke-linecap="round"/><circle cx="190" cy="235" r="17" fill="{mark}"/>"#;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
-    let app = assets.join("app");
+    let app = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/app");
     fs::create_dir_all(&app)?;
 
     // For notifications, which show it small.
-    fs::write(app.join("plop.png"), draw(&palette::icon(48), 128)?)?;
-    fs::write(app.join("plop.ico"), ico(&APP, str::to_owned)?)?;
-    let offline = |svg: &str| overlay(&gray(svg), OFFLINE);
-    fs::write(app.join("offline.ico"), ico(&TRAY, offline)?)?;
-    let attention = |svg: &str| overlay(svg, ATTENTION);
-    fs::write(app.join("attention.ico"), ico(&TRAY, attention)?)?;
+    fs::write(app.join("plop.png"), draw(drawing(128), 128)?)?;
+    fs::write(app.join("plop.ico"), ico(&APP, "")?)?;
+    fs::write(app.join("offline.ico"), ico(&TRAY, OFFLINE)?)?;
+    fs::write(app.join("attention.ico"), ico(&TRAY, ATTENTION)?)?;
     println!("✓ The icons are in {}.", app.display());
     Ok(())
 }
 
-fn overlay(svg: &str, drawing: &str) -> String {
-    svg.replace("</svg>", &format!("{drawing}</svg>"))
-}
-
-fn gray(svg: &str) -> String {
-    let hex = |color: u32| format!("#{color:06X}");
-    svg.replace(&hex(palette::RING), "#646C78")
-        .replace(&hex(palette::PALETTE.drop), "#C3C8CF")
+/// The drawing made for a size in pixels.
+fn drawing(size: u32) -> &'static str {
+    if size < 24 {
+        include_str!("../assets/icon/plop-small.svg")
+    } else {
+        include_str!("../assets/icon/plop.svg")
+    }
 }
 
 fn draw(svg: &str, size: u32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
@@ -57,14 +54,22 @@ fn draw(svg: &str, size: u32) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     Ok(picture.encode_png()?)
 }
 
-/// An .ico file is a small table followed by one PNG per size.
-fn ico(
-    sizes: &[u32],
-    finish: impl Fn(&str) -> String,
-) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+/// An .ico file is a small table followed by one PNG per size. `mark` is drawn over each.
+fn ico(sizes: &[u32], mark: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let mut mark = mark.to_owned();
+    for (name, value) in [
+        ("{ink}", LIGHT.primary),
+        ("{paper}", LIGHT.surface),
+        ("{mark}", LIGHT.error),
+    ] {
+        mark = mark.replace(name, &format!("#{value:06X}"));
+    }
     let pictures = sizes
         .iter()
-        .map(|size| draw(&finish(&palette::icon(*size)), *size))
+        .map(|size| {
+            let svg = drawing(*size).replace("</svg>", &format!("{mark}</svg>"));
+            draw(&svg, *size)
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let mut file = Vec::new();
     for number in [0, 1, u16::try_from(sizes.len())?] {

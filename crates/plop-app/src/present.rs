@@ -46,14 +46,9 @@ pub fn stage(snapshot: Option<&Snapshot>, broken: bool, set_up: bool) -> Stage {
 pub enum Tone {
     Calm,
     Good,
+    /// Something has to change first, but nothing is lost.
+    Warning,
     Bad,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Message,
-    Link,
-    Files,
 }
 
 /// Something a person can do with a transfer.
@@ -70,7 +65,8 @@ pub enum Offer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     pub id: Id,
-    pub kind: Kind,
+    /// The file, how many there are, or that it's a message.
+    pub name: String,
     pub from: String,
     pub at: i64,
     /// As much of the message as there's room for.
@@ -82,8 +78,11 @@ pub struct Card {
     /// Name and size.
     pub files: Vec<(String, String)>,
     pub more_files: usize,
-    /// How it's going, unless it simply arrived.
-    pub status: Option<(Tone, String)>,
+    pub bytes: u64,
+    /// How it's going, in a word or two.
+    pub state: (Tone, String),
+    /// What the state means, if there's more to know.
+    pub why: Option<String>,
     /// From 0 to 1 while it's arriving.
     pub progress: Option<f32>,
     pub offers: Vec<Offer>,
@@ -113,12 +112,11 @@ fn card(transfer: &Transfer, unfolded: bool) -> Card {
         _ => short,
     };
     let found = shown.as_ref().map_or(&[][..], |s| &s.links);
-    let kind = if !transfer.files.is_empty() {
-        Kind::Files
-    } else if found.len() == 1 && text == Some(found[0].as_str()) {
-        Kind::Link
-    } else {
-        Kind::Message
+    let name = match &transfer.files[..] {
+        [] if found.len() == 1 && text == Some(found[0].as_str()) => "Link".to_owned(),
+        [] => "Message".to_owned(),
+        [file] => plain(&file.name),
+        files => files_words(&files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()),
     };
     let arriving = !transfer.state.is_finished();
     let mut offers = Vec::new();
@@ -140,7 +138,7 @@ fn card(transfer: &Transfer, unfolded: bool) -> Card {
     }
     Card {
         id: transfer.id,
-        kind,
+        name,
         from: plain(&transfer.peer_name),
         at: transfer.finished_at.unwrap_or(transfer.added_at),
         is_cut: folded == Some(false) && shown.as_ref().is_some_and(|s| s.is_cut),
@@ -153,7 +151,9 @@ fn card(transfer: &Transfer, unfolded: bool) -> Card {
             .map(|file| (plain(&file.name), size(file.size)))
             .collect(),
         more_files: transfer.files.len().saturating_sub(FILES_SHOWN),
-        status: status(transfer),
+        bytes: transfer.total_bytes,
+        state: state(transfer),
+        why: why(transfer),
         progress: arriving.then(|| fraction(transfer)),
         offers,
     }
@@ -166,35 +166,45 @@ fn fraction(transfer: &Transfer) -> f32 {
     (transfer.done_bytes as f64 / transfer.total_bytes as f64).clamp(0.0, 1.0) as f32
 }
 
-fn status(transfer: &Transfer) -> Option<(Tone, String)> {
+fn state(transfer: &Transfer) -> (Tone, String) {
     if !transfer.state.is_finished()
         && let Some(trouble) = &transfer.trouble
     {
-        let tone = if needs_person(trouble) {
-            Tone::Bad
-        } else {
-            Tone::Calm
+        let words = match trouble {
+            Trouble::DiskFull { .. } => "Low storage",
+            Trouble::FolderMissing { .. } => "Folder missing",
+            Trouble::FileMissing { .. } => "File missing",
+            Trouble::UntrustedSender => "Not opened",
+            Trouble::Other { .. } => "Stuck",
+            _ => return (Tone::Calm, "Waiting".to_owned()),
         };
-        return Some((tone, trouble_words(trouble)));
+        return (Tone::Warning, words.to_owned());
     }
-    let words = match transfer.state {
-        TransferState::Delivered => return None,
-        TransferState::Receiving if transfer.total_bytes == 0 => "Receiving".to_owned(),
-        TransferState::Receiving => format!(
-            "Receiving, {:.0}% of {}",
-            (fraction(transfer) * 100.0).floor(),
-            size(transfer.total_bytes)
-        ),
-        TransferState::Saving => "Saving".to_owned(),
-        TransferState::Sending | TransferState::Sent => "On its way".to_owned(),
-        TransferState::Declined => "You turned this down".to_owned(),
-        TransferState::Canceled => "The sender canceled this".to_owned(),
-        TransferState::Expired => "This waited too long and was removed. Send it again.".to_owned(),
-        TransferState::Failed => {
-            return Some((Tone::Bad, failure_words(transfer.reason.as_deref())));
+    let (tone, words) = match transfer.state {
+        TransferState::Delivered => (Tone::Good, "Delivered"),
+        TransferState::Receiving if transfer.total_bytes > 0 => {
+            let percent = (fraction(transfer) * 100.0).floor();
+            return (Tone::Calm, format!("{percent:.0}%"));
         }
+        TransferState::Receiving => (Tone::Calm, "Receiving"),
+        TransferState::Saving => (Tone::Calm, "Saving"),
+        TransferState::Sending | TransferState::Sent => (Tone::Calm, "On its way"),
+        TransferState::Declined => (Tone::Calm, "Turned down"),
+        TransferState::Canceled => (Tone::Calm, "Canceled"),
+        TransferState::Expired => (Tone::Calm, "Expired"),
+        TransferState::Failed => (Tone::Bad, "Didn't arrive"),
     };
-    Some((Tone::Calm, words))
+    (tone, words.to_owned())
+}
+
+fn why(transfer: &Transfer) -> Option<String> {
+    match transfer.state {
+        TransferState::Canceled => Some("The sender canceled this.".to_owned()),
+        TransferState::Expired => Some("This waited too long. Send it again.".to_owned()),
+        TransferState::Failed => Some(failure_words(transfer.reason.as_deref())),
+        state if state.is_finished() => None,
+        _ => transfer.trouble.as_ref().map(trouble_words),
+    }
 }
 
 pub fn failure_words(reason: Option<&str>) -> String {
@@ -516,14 +526,16 @@ pub mod tests {
         assert_eq!(offers(&arrived(1, Some("hi"), &[])), [Offer::Copy]);
         let link = "https://a.example/x";
         let one = card(&arrived(1, Some(link), &[]), false);
-        assert_eq!(one.kind, Kind::Link);
+        assert_eq!(one.name, "Link");
         assert_eq!(one.offers, [Offer::OpenLink(link.into()), Offer::Copy]);
         let two = arrived(1, Some("https://a.example https://b.example"), &[]);
         assert_eq!(offers(&two), [Offer::Copy]);
         let files = card(&arrived(1, Some("look"), &["a", "b", "c", "d", "e"]), false);
         assert_eq!(files.offers, [Offer::OpenFolder, Offer::Copy]);
         assert_eq!((files.files.len(), files.more_files), (4, 1));
-        assert_eq!(files.status, None);
+        assert_eq!(files.name, "5 files");
+        assert_eq!(files.state, (Tone::Good, "Delivered".into()));
+        assert_eq!(files.why, None);
     }
 
     #[test]
@@ -560,10 +572,7 @@ pub mod tests {
         transfer.done_bytes = 10_485_759;
         let shown = card(&transfer, false);
         // Never 100% before it's done.
-        assert_eq!(
-            shown.status,
-            Some((Tone::Calm, "Receiving, 99% of 10 MB".into()))
-        );
+        assert_eq!(shown.state, (Tone::Calm, "99%".into()));
         assert_eq!(shown.offers, [Offer::Decline]);
 
         transfer.trouble = Some(Trouble::DiskFull {
@@ -571,7 +580,8 @@ pub mod tests {
             free: 1 << 20,
         });
         let shown = card(&transfer, false);
-        assert_eq!(shown.status.unwrap().0, Tone::Bad);
+        assert_eq!(shown.state, (Tone::Warning, "Low storage".into()));
+        assert!(shown.why.unwrap().contains("10 MB"));
         assert_eq!(shown.offers, [Offer::TryAgain, Offer::Decline]);
     }
 

@@ -952,11 +952,12 @@ fn window_options(plop: &Plop, cx: &App) -> WindowOptions {
 
 /// The window's handle as a number, which is all plop-os needs.
 pub fn window_number(window: &Window) -> isize {
+    // Windows doesn't know the windows of tests.
+    if cfg!(test) { 0 } else { handle(window) }
+}
+
+pub fn handle(window: &Window) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    if cfg!(test) {
-        // Windows doesn't know the windows of tests.
-        return 0;
-    }
     match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
         Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
         _ => 0,

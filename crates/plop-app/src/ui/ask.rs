@@ -7,12 +7,14 @@ use gpui::{
     IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::radio::{Radio, RadioGroup};
-use gpui_component::{WindowExt as _, h_flex, v_flex};
+use gpui_component::radio::RadioGroup;
+use gpui_component::{FocusableExt as _, WindowExt as _, h_flex, v_flex};
 use plop_core::{Command, Private, Problem, ProblemKind};
 
 use super::scroll::{reach, scroll};
-use super::widgets::{big, main_button, plain_button, soft, status_line, strong};
+use super::widgets::{
+    big, choice as choice_button, main_button, plain_button, ringed, row, soft, status_line, strong,
+};
 use crate::app::{Asking, Plop};
 use crate::present::{self, Tone};
 use crate::removal::{Choice, Removal};
@@ -48,10 +50,11 @@ impl Ask {
             dialog
                 .w(px(500.))
                 .close_button(false)
-                .bg(color(p.card))
-                .border_color(color(p.edge()))
-                .rounded(px(18.))
-                .child(ask.clone())
+                .bg(color(p.surface))
+                .border_color(color(p.border))
+                .rounded(px(16.))
+                // Room for the ring around the control that has the focus.
+                .child(div().p(px(4.)).child(ask.clone()))
                 .on_close(move |_, _, cx| plop.update(cx, |plop, cx| plop.ask(None, cx)))
         });
     }
@@ -217,13 +220,13 @@ impl Ask {
                         if safest {
                             main_button("stay", stay)
                         } else {
-                            plain_button("stay", stay, cx).h(px(42.))
+                            plain_button("stay", stay, cx)
                         }
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     )
                     .child(
                         if safest {
-                            plain_button("go", go, cx).h(px(42.))
+                            plain_button("go", go, cx)
                         } else {
                             main_button("go", go)
                         }
@@ -239,7 +242,6 @@ impl Ask {
             return div().into_any_element();
         };
         let name = present::device_name(&snapshot, &removal.device);
-        let p = cx.colors();
         let words = if removal.lost.is_empty() {
             "It's signed out and can't send to or receive from your devices any more."
         } else {
@@ -254,39 +256,32 @@ impl Ask {
             .child(
                 scroll(
                     "lost",
-                    v_flex()
-                        .gap(px(12.))
-                        .children(removal.lost.iter().map(|(lost, choice)| {
-                            let id = lost.id;
-                            let row = v_flex()
-                                .p(px(14.))
-                                .gap(px(10.))
-                                .rounded(px(12.))
-                                .bg(color(p.field))
-                                .child(
-                                    v_flex().child(strong(plain(&lost.name)).truncate()).child(
-                                        soft(
-                                            format!(
-                                                "Code {}. {}",
-                                                id.short(),
-                                                present::approved_by(&snapshot, &lost.approved_by)
-                                                    .unwrap_or_default()
-                                            ),
-                                            cx,
-                                        )
-                                        .line_clamp(2),
-                                    ),
-                                )
-                                .child(
-                                    RadioGroup::horizontal(gpui::SharedString::from(format!(
-                                        "choice {id}"
-                                    )))
-                                    .child(Radio::new("keep").label("Keep"))
-                                    .child(Radio::new("remove").label("Remove too"))
-                                    .selected_index(
-                                        choice.map(|c| usize::from(c == Choice::Remove)),
+                    v_flex().children(removal.lost.iter().map(|(lost, choice)| {
+                        let id = lost.id;
+                        let row = row(cx)
+                            .child(
+                                v_flex().child(strong(plain(&lost.name)).truncate()).child(
+                                    soft(
+                                        format!(
+                                            "Code {}. {}",
+                                            id.short(),
+                                            present::approved_by(&snapshot, &lost.approved_by)
+                                                .unwrap_or_default()
+                                        ),
+                                        cx,
                                     )
-                                    .on_change(cx.listener(move |this, chosen: &usize, _, cx| {
+                                    .line_clamp(2),
+                                ),
+                            )
+                            .child(
+                                RadioGroup::horizontal(gpui::SharedString::from(format!(
+                                    "choice {id}"
+                                )))
+                                .child(choice_button("keep", "Keep"))
+                                .child(choice_button("remove", "Remove too"))
+                                .selected_index(choice.map(|c| usize::from(c == Choice::Remove)))
+                                .on_change(cx.listener(
+                                    move |this, chosen: &usize, _, cx| {
                                         let choice = match chosen {
                                             0 => Choice::Keep,
                                             _ => Choice::Remove,
@@ -299,10 +294,11 @@ impl Ask {
                                             }
                                             cx.notify();
                                         });
-                                    })),
-                                );
-                            reach(gpui::SharedString::from(format!("lost {id}")), row)
-                        })),
+                                    },
+                                )),
+                            );
+                        reach(gpui::SharedString::from(format!("lost {id}")), row)
+                    })),
                 )
                 .max_height(room),
             )
@@ -396,13 +392,16 @@ pub fn field(
     let field = v_flex()
         .gap(px(6.))
         .child(soft(name, cx).font_weight(gpui::FontWeight::SEMIBOLD))
-        .child(
+        .child(ringed(
+            name,
+            12.,
             Input::new(state)
                 .aria_label(name)
-                .h(px(42.))
-                .bg(color(cx.colors().field))
-                .rounded(px(11.))
+                .min_h(px(42.))
+                .bg(color(cx.colors().surface))
+                .rounded(px(12.))
+                .focus_ring(false)
                 .when(secret, Input::mask_toggle),
-        );
+        ));
     reach(name, field)
 }

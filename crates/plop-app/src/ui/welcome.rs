@@ -5,7 +5,6 @@ use gpui::{
     AnyElement, AppContext as _, Context, Entity, Focusable as _, IntoElement, ParentElement as _,
     Render, Styled as _, Subscription, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{h_flex, v_flex};
 use plop_core::{Account, Command, Private};
@@ -15,7 +14,7 @@ use super::compare::compare;
 use super::scroll::{reach, scroll};
 use super::settings;
 use super::widgets::{
-    banner, big, card, logo, main_button, plain_button, soft, status_line, strong,
+    banner, big, card, logo, main_button, plain_button, soft, status_line, strong, text_button,
 };
 use crate::app::{Page, Plop};
 use crate::present::{self, Stage, Tone};
@@ -206,7 +205,7 @@ impl Welcome {
                     .pt(px(6.))
                     .gap(px(10.))
                     .child(main_button("sign-in", "Sign in").on_click(go(Way::SignIn)))
-                    .child(plain_button("create", "I have an invite", cx).h(px(42.)).on_click(go(Way::Create))),
+                    .child(plain_button("create", "I have an invite", cx).on_click(go(Way::Create))),
             ))
             .child(reach("more ways",
                 h_flex().child(
@@ -276,7 +275,7 @@ impl Welcome {
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                     )
                     .when(!again, |s| {
-                        s.child(plain_button("back", "Back", cx).h(px(42.)).on_click(
+                        s.child(plain_button("back", "Back", cx).on_click(
                             cx.listener(|this, _, window, cx| this.choose(None, window, cx)),
                         ))
                     }),
@@ -399,11 +398,6 @@ impl Welcome {
     }
 }
 
-/// A quieter button that looks like a link.
-fn text_button(id: &'static str, words: &'static str) -> Button {
-    Button::new(id).link().label(words).px(px(0.)).h(px(32.))
-}
-
 impl Render for Welcome {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.colors();
@@ -423,10 +417,11 @@ impl Render for Welcome {
                     .items_center()
                     .justify_center()
                     .gap(px(14.))
-                    .bg(color(p.ground))
-                    .text_color(color(p.on_ground))
-                    .child(logo(168))
-                    .child(big("Plop", 34.)),
+                    .bg(color(p.surface))
+                    .border_r_1()
+                    .border_color(color(p.border))
+                    .child(logo(128, cx))
+                    .child(big("plop", 38.)),
             )
             .child(
                 div().flex_1().min_w_0().child(scroll(

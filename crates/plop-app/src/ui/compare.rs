@@ -30,10 +30,9 @@ pub fn compare(plop: &Entity<Plop>, comparison: &Comparison, cx: &App) -> impl I
         .children(comparison.number.clone().map(|number| {
             div()
                 .py(px(12.))
-                .rounded(px(14.))
-                .bg(color(p.field))
-                .border_1()
-                .border_color(color(p.border))
+                .rounded(px(12.))
+                .bg(color(p.selected))
+                .text_color(color(p.on_selected))
                 .text_center()
                 .text_size(px(38.))
                 .line_height(px(48.))

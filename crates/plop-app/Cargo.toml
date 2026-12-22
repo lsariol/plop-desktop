@@ -31,6 +31,8 @@ velopack = "=1.3.39-g8d2844f"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+gpui_platform = { workspace = true, features = ["test-support"] }
+plop-os = { workspace = true, features = ["test-support"] }
 resvg = "0.45"
 
 [build-dependencies]

@@ -5,19 +5,24 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Plop: open-source licenses</title>
 <style>
-  :root { color-scheme: dark; }
-  body { margin: 0; background: #0E1218; color: #F3F1ED; font: 15px/1.6 "Segoe UI", system-ui, sans-serif; }
+  :root {
+    color-scheme: light dark;
+    --background: #F5F5F6; --surface: #FFFFFF; --border: #DEDFE3; --text: #16171B; --muted: #5C5F69;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --background: #0E0F12; --surface: #1A1B20; --border: #33353E; --text: #F6F6F8; --muted: #A5A8B3; }
+  }
+  body { margin: 0; background: var(--background); color: var(--text); font: 15px/1.6 Figtree, "Segoe UI", system-ui, sans-serif; }
   main { max-width: 880px; margin: 0 auto; padding: 40px 20px 64px; }
   h1 { font-size: 30px; margin: 0 0 8px; }
   h2 { font-size: 22px; margin: 40px 0 12px; }
   h3 { font-size: 18px; margin: 0 0 8px; }
-  p, li { color: #AEB8C6; }
-  a { color: #A9C8F2; text-decoration: none; }
-  a:hover { text-decoration: underline; }
+  p, li, pre { color: var(--muted); }
+  a { color: var(--text); }
   .overview { columns: 2; padding-left: 20px; }
-  .license { background: #1D2430; border: 1px solid #3C495C; border-radius: 10px; padding: 18px; margin: 16px 0; }
+  .license { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 20px; margin: 16px 0; }
   .used-by { font-size: 13px; padding-left: 20px; columns: 2; }
-  pre { white-space: pre-wrap; background: #0E1218; border-radius: 6px; padding: 12px; font-size: 12px; color: #AEB8C6; }
+  pre { white-space: pre-wrap; border-top: 1px solid var(--border); margin: 0; padding-top: 12px; font-size: 12px; }
   @media (max-width: 600px) { .overview, .used-by { columns: 1; } }
 </style>
 </head>
@@ -30,6 +35,7 @@
 {{#each overview}}
   <li><a href="#{{id}}">{{name}}</a> ({{count}})</li>
 {{/each}}
+  <li><a href="#figtree">SIL Open Font License 1.1</a> (1)</li>
 </ul>
 <h2>License texts</h2>
 {{#each licenses}}
@@ -44,6 +50,14 @@
   <pre>{{text}}</pre>
 </section>
 {{/each}}
+<section class="license">
+  <h3 id="figtree">SIL Open Font License 1.1</h3>
+  <p>Used by:</p>
+  <ul class="used-by">
+    <li><a href="https://github.com/erikdkennedy/figtree">Figtree</a>, the font of Plop's windows</li>
+  </ul>
+  <pre>FIGTREE-LICENSE</pre>
+</section>
 </main>
 </body>
 </html>

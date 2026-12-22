@@ -4,19 +4,18 @@ use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _, Window, div,
-    px,
+    AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px, relative,
 };
-use gpui_component::progress::Progress;
 use gpui_component::{h_flex, v_flex};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use plop_core::{Command, Id};
 
 use super::scroll::reach;
-use super::widgets::{big, card, icon, logo, plain_button, soft, status_line, strong, title};
+use super::widgets::{big, logo, plain_button, row, soft, state, strong, title};
 use crate::app::Plop;
-use crate::present::{self, Card, Kind, Offer};
+use crate::present::{self, Card, Offer, Tone};
 use crate::text;
 use crate::theme::{Colors as _, color};
 
@@ -33,22 +32,35 @@ impl Received {
         }
     }
 
-    fn card(&self, item: &Card, now: i64, zone: &TimeZone, cx: &mut Context<Self>) -> AnyElement {
+    fn row(&self, item: &Card, now: i64, zone: &TimeZone, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.colors();
-        let picture = match item.kind {
-            Kind::Message => "message-square-text",
-            Kind::Link => "link",
-            Kind::Files => "files",
-        };
         let id = item.id;
-        card(cx)
+        let (tone, words) = item.state.clone();
+        let state = state(tone, words, cx)
+            .when(item.progress.is_some() && tone == Tone::Calm, |s| {
+                s.text_color(color(p.text))
+            });
+        let mut detail = format!("From {}", item.from);
+        if !item.files.is_empty() {
+            detail += &format!(", {}", text::size(item.bytes));
+        }
+        detail += &format!(", {}", text::when_in_sentence(item.at, now, zone));
+        row(cx)
             .child(
                 h_flex()
-                    .gap(px(11.))
-                    .child(icon(picture, p.link, 20.))
-                    .child(strong(item.from.clone()).flex_1().min_w_0().truncate())
-                    .child(soft(text::when(item.at, now, zone), cx).flex_none()),
+                    .gap(px(16.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(strong(item.name.clone()).truncate())
+                            .child(soft(detail, cx).line_clamp(2)),
+                    )
+                    .child(state),
             )
+            .children(item.progress.map(|done| progress(&id, done, cx)))
+            .children(item.why.clone().map(|why| soft(why, cx)))
             .children(
                 item.text
                     .as_ref()
@@ -72,19 +84,7 @@ impl Received {
                 ));
                 s.child(reach(("fold row", number(&id)), h_flex().child(fold)))
             })
-            .when(!item.files.is_empty(), |s| s.child(files(item, cx)))
-            .children(
-                item.status
-                    .clone()
-                    .map(|(tone, words)| status_line(tone, words, cx)),
-            )
-            .children(item.progress.map(|done| {
-                Progress::new(("progress", number(&id)))
-                    .value(done * 100.)
-                    .color(color(p.drop))
-                    .accessibility_label("Arrived so far")
-                    .h(px(8.))
-            }))
+            .when(item.files.len() > 1, |s| s.child(files(item, cx)))
             .when(!item.offers.is_empty(), |s| {
                 let offers = item.offers.iter().enumerate();
                 s.child(reach(
@@ -139,14 +139,35 @@ fn number(id: &Id) -> usize {
     usize::from_be_bytes([0, 0, a, b, c, d, e, f])
 }
 
-fn files(item: &Card, cx: &gpui::App) -> impl IntoElement + use<> {
+/// How much has arrived, from 0 to 1.
+fn progress(id: &Id, done: f32, cx: &gpui::App) -> impl IntoElement + use<> {
     let p = cx.colors();
+    div()
+        .id(("progress", number(id)))
+        .role(gpui::Role::ProgressIndicator)
+        .aria_label("Arrived so far")
+        .aria_min_numeric_value(0.)
+        .aria_max_numeric_value(100.)
+        .aria_numeric_value(f64::from(done * 100.))
+        .h(px(6.))
+        .rounded_full()
+        .bg(color(p.track))
+        // A contrast theme has no color of its own for the track.
+        .when(p.track == p.background, |s| {
+            s.border_1().border_color(color(p.border))
+        })
+        .child(
+            div()
+                .h_full()
+                .w(relative(done))
+                .rounded_full()
+                .bg(color(p.primary)),
+        )
+}
+
+fn files(item: &Card, cx: &gpui::App) -> impl IntoElement + use<> {
     v_flex()
-        .rounded(px(12.))
-        .bg(color(p.field))
-        .px(px(12.))
-        .py(px(8.))
-        .gap(px(6.))
+        .gap(px(4.))
         .children(item.files.iter().map(|(name, size)| {
             h_flex()
                 .gap(px(12.))
@@ -177,7 +198,7 @@ impl Render for Received {
                 .py(px(70.))
                 .items_center()
                 .gap(px(16.))
-                .child(logo(128))
+                .child(logo(112, cx))
                 .child(big("Nothing here yet", 20.))
                 .child(
                     soft(
@@ -191,8 +212,7 @@ impl Render for Received {
             let now = Timestamp::now().as_second();
             let zone = TimeZone::system();
             v_flex()
-                .gap(px(12.))
-                .children(cards.iter().map(|item| self.card(item, now, &zone, cx)))
+                .children(cards.iter().map(|item| self.row(item, now, &zone, cx)))
                 .into_any_element()
         };
         super::widgets::page(

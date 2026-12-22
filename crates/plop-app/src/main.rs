@@ -212,6 +212,7 @@ fn run(profile: Rc<Profile>, args: &[String], is_demo: bool) {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
+            theme::load_font(cx);
             theme::refresh(cx);
             let (sender, asks) = unbounded();
             let _ = ASKS.set(sender);
