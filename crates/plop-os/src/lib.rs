@@ -1,6 +1,12 @@
-//! The Windows calls Plop's core needs, and the only `unsafe` code in the project.
+//! Plop's calls into Windows, and the only `unsafe` code in the project.
 
 mod credentials;
+pub mod instance;
+pub mod process;
+pub mod startup;
+pub mod toast;
+pub mod tray;
+pub mod window;
 
 use std::ffi::{OsStr, OsString};
 use std::io;
