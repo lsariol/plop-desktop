@@ -331,6 +331,16 @@ impl Receiving<'_> {
                 return Err(Stop::Failed("chunks_lost"));
             }
             self.core.set_trouble(&self.id, None)?;
+            // A lost report is made again, or the server would keep these for nothing.
+            let unreported = (0..total)
+                .filter(|c| here.contains(*c) && stored.contains(*c) && !received.contains(*c));
+            let unreported = to_ranges(unreported);
+            if !unreported.is_empty() {
+                self.session
+                    .api
+                    .report_received(&self.id, &unreported)
+                    .await?;
+            }
             if here.is_full() {
                 return Ok(());
             }

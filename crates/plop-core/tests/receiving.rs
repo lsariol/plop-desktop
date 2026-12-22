@@ -814,3 +814,29 @@ async fn two_plops_can_share_a_receive_folder() {
     assert_eq!(read(&done.folder.unwrap(), "a.bin"), content);
     assert_eq!(server.count(&format!("GET transfers/{id}/chunks/0")), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_report_is_made_again() {
+    let (server, mut desk) = start().await;
+    server.relay();
+    let phone = Phone::new(&server, &mut desk).await;
+    let mut lost = false;
+    server.judge(
+        move |request| match request.ends_with("/received") && !lost {
+            true => {
+                lost = true;
+                Verdict::Refuse(503, "unavailable")
+            }
+            false => Verdict::Pass,
+        },
+    );
+    let content = noise(2 * CHUNK as usize, 35);
+    let parcel = phone.pack(&desk, None, &[("a.bin", &content)]);
+    phone.create(&parcel);
+    phone.upload(&parcel, [0]);
+    until(|| server.transfer(&parcel.id).unwrap()["received"] == 1).await;
+    assert_eq!(server.stored(&parcel.id), [], "Relay needs the room");
+    phone.upload(&parcel, [1]);
+    phone.complete(&parcel);
+    desk.until_state(&parcel.id, TransferState::Delivered).await;
+}
