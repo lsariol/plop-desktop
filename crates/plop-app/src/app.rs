@@ -858,7 +858,7 @@ impl Plop {
             if crate::start_again() {
                 self.quit(cx);
             } else {
-                self.start_engine(cx);
+                self.go_on(cx);
             }
         }
     }
@@ -903,10 +903,15 @@ impl Plop {
         self.update = Update::Failed(text::plain(problem.trim_start_matches("Updates: ")));
         self.update_checks.checked(&self.update, Instant::now());
         if !self.is_demo {
-            self.start_engine(cx);
-            crate::show_tray(self);
+            self.go_on(cx);
         }
         cx.notify();
+    }
+
+    /// Takes up again what `let_go` ended, when Plop doesn't end after all.
+    fn go_on(&mut self, cx: &mut Context<Self>) {
+        self.start_engine(cx);
+        crate::show_tray(self);
     }
 }
 
