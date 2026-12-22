@@ -6,6 +6,8 @@ mod devices;
 mod received;
 mod scroll;
 mod settings;
+#[cfg(all(test, debug_assertions))]
+mod tests;
 mod welcome;
 mod widgets;
 

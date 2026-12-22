@@ -68,7 +68,7 @@ pub fn current(snapshot: Option<&Snapshot>, broken: Option<&str>, set_up: bool) 
     };
     if let Account::SignedOut { why } = snapshot.account {
         let title = match why {
-            Some(SignedOut::Removed) => "This PC was removed from your account",
+            Some(SignedOut::Removed) => "This PC isn't in your account",
             Some(SignedOut::Expired | SignedOut::KeysLost) => "You were signed out",
             // The person did it, or is in the middle of it.
             Some(SignedOut::TooManyAttempts) | None => return vec![],
@@ -236,7 +236,7 @@ mod tests {
         };
         assert_eq!(
             told(Some(SignedOut::Removed), true),
-            Some("This PC was removed from your account")
+            Some("This PC isn't in your account")
         );
         assert_eq!(
             told(Some(SignedOut::Expired), true),

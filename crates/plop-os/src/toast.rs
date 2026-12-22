@@ -88,7 +88,7 @@ impl Sender {
 
     pub fn show(&self, toast: &Toast) -> io::Result<()> {
         let document = XmlDocument::new()?;
-        document.LoadXml(&HSTRING::from(xml(toast)))?;
+        document.LoadXml(&HSTRING::from(toast.xml()))?;
         let notification = ToastNotification::CreateToastNotification(&document)?;
         notification.SetTag(&HSTRING::from(toast.tag.as_str()))?;
         notification.SetGroup(&HSTRING::from(toast.group))?;
@@ -151,29 +151,32 @@ impl Sender {
     }
 }
 
-fn xml(toast: &Toast) -> String {
-    let buttons: String = toast
-        .buttons
-        .iter()
-        .map(|(label, sends)| {
-            format!(
-                r#"<action content="{}" arguments="{}"/>"#,
-                escape(label),
-                escape(sends)
-            )
-        })
-        .collect();
-    let audio = if toast.silent {
-        r#"<audio silent="true"/>"#
-    } else {
-        ""
-    };
-    format!(
-        r#"<toast launch="{}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual><actions>{buttons}</actions>{audio}</toast>"#,
-        escape(&toast.click),
-        escape(&toast.title),
-        escape(&toast.body),
-    )
+impl Toast {
+    /// What Windows is given. It refuses more than about 12,000 characters.
+    pub fn xml(&self) -> String {
+        let buttons: String = self
+            .buttons
+            .iter()
+            .map(|(label, sends)| {
+                format!(
+                    r#"<action content="{}" arguments="{}"/>"#,
+                    escape(label),
+                    escape(sends)
+                )
+            })
+            .collect();
+        let audio = if self.silent {
+            r#"<audio silent="true"/>"#
+        } else {
+            ""
+        };
+        format!(
+            r#"<toast launch="{}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual><actions>{buttons}</actions>{audio}</toast>"#,
+            escape(&self.click),
+            escape(&self.title),
+            escape(&self.body),
+        )
+    }
 }
 
 /// Text for XML. Characters XML can't hold at all are left out.
@@ -255,7 +258,7 @@ mod tests {
             buttons: vec![("Copy".into(), "copy:1&2".into())],
             silent: true,
         };
-        let text = xml(&toast);
+        let text = toast.xml();
         let document = XmlDocument::new().unwrap();
         document.LoadXml(&HSTRING::from(&text)).unwrap();
         let found = |name: &str| {

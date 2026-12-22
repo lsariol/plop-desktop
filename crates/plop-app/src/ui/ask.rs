@@ -1,10 +1,10 @@
-//! Questions in front of everything else: removing a device, signing out, a new password, and
-//! quitting while something is arriving.
+//! Questions in front of everything else: renaming or removing a device, signing out, a new
+//! password, and ending Plop while something is arriving.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::radio::{Radio, RadioGroup};
@@ -23,6 +23,8 @@ pub struct Ask {
     plop: Entity<Plop>,
     password: Entity<InputState>,
     again: Entity<InputState>,
+    /// A device's name.
+    name: Entity<InputState>,
     busy: bool,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -31,8 +33,13 @@ pub struct Ask {
 impl Ask {
     pub fn open(plop: Entity<Plop>, window: &mut Window, cx: &mut App) {
         let ask = cx.new(|cx| Self::new(plop.clone(), window, cx));
-        if matches!(plop.read(cx).asking, Some(Asking::ChangePassword)) {
-            let field = ask.read(cx).password.focus_handle(cx);
+        let first = match plop.read(cx).asking {
+            Some(Asking::ChangePassword) => Some(&ask.read(cx).password),
+            Some(Asking::Rename(_)) => Some(&ask.read(cx).name),
+            _ => None,
+        };
+        if let Some(field) = first {
+            let field = field.focus_handle(cx);
             window.defer(cx, move |window, cx| field.focus(window, cx));
         }
         window.open_dialog(cx, move |dialog, _, cx| {
@@ -50,12 +57,25 @@ impl Ask {
     }
 
     fn new(plop: Entity<Plop>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut field = || cx.new(|cx| InputState::new(window, cx).masked(true));
-        let (password, again) = (field(), field());
+        let name = match (&plop.read(cx).asking, &plop.read(cx).snapshot) {
+            (Some(Asking::Rename(id)), Some(s)) => {
+                let device = s.devices.iter().find(|d| d.id == *id);
+                device.map(|d| plain(&d.name)).unwrap_or_default()
+            }
+            _ => String::new(),
+        };
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
+        let mut secret = || cx.new(|cx| InputState::new(window, cx).masked(true));
+        let (password, again) = (secret(), secret());
         let mut subscriptions = vec![cx.observe(&plop, |_, _, cx| cx.notify())];
-        for field in [&password, &again] {
-            subscriptions.push(cx.subscribe(field, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::PressEnter { .. }) {
+        for field in [&password, &again, &name] {
+            subscriptions.push(cx.subscribe(field, |this, field, event: &InputEvent, cx| {
+                if !matches!(event, InputEvent::PressEnter { .. }) {
+                    return;
+                }
+                if field == this.name {
+                    this.rename(cx);
+                } else {
                     this.change_password(cx);
                 }
             }));
@@ -64,6 +84,7 @@ impl Ask {
             plop,
             password,
             again,
+            name,
             busy: false,
             error: None,
             _subscriptions: subscriptions,
@@ -131,6 +152,24 @@ impl Ask {
         );
     }
 
+    fn rename(&mut self, cx: &mut Context<Self>) {
+        let Some(Asking::Rename(device)) = self.plop.read(cx).asking else {
+            return;
+        };
+        let name = self.name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.error = Some("Type a name.".into());
+            cx.notify();
+            return;
+        }
+        self.run(
+            Command::Rename { device, name },
+            "The device has a new name.",
+            |_, _, _| {},
+            cx,
+        );
+    }
+
     fn remove(&mut self, cx: &mut Context<Self>) {
         let Some(Asking::Remove(removal)) = &self.plop.read(cx).asking else {
             return;
@@ -171,6 +210,7 @@ impl Ask {
             )
             .child(
                 h_flex()
+                    .debug_selector(|| "buttons".into())
                     .justify_end()
                     .gap(px(10.))
                     .child(
@@ -193,7 +233,7 @@ impl Ask {
             )
     }
 
-    fn removal(&self, removal: &Removal, cx: &mut Context<Self>) -> AnyElement {
+    fn removal(&self, removal: &Removal, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let snapshot = self.plop.read(cx).snapshot.clone();
         let Some(snapshot) = snapshot else {
             return div().into_any_element();
@@ -201,15 +241,15 @@ impl Ask {
         let name = present::device_name(&snapshot, &removal.device);
         let p = cx.colors();
         let words = if removal.lost.is_empty() {
-            format!("{name} is signed out and can't send to or receive from your devices any more.")
+            "It's signed out and can't send to or receive from your devices any more."
         } else {
-            format!(
-                "{name} approved the devices below, so your devices would stop trusting them too. Keep only those you know."
-            )
+            "It approved the devices below, so your devices would stop trusting them too. Keep only those you know."
         };
+        // Everything else in the dialog has to stay visible, the buttons above all.
+        let room = (window.viewport_size().height - px(300.)).clamp(px(120.), px(280.));
         v_flex()
             .gap(px(16.))
-            .child(big(format!("Remove {name}?"), 21.))
+            .child(big(format!("Remove {name}?"), 21.).truncate())
             .child(div().line_height(px(22.)).child(words))
             .child(
                 scroll(
@@ -224,11 +264,18 @@ impl Ask {
                                 .rounded(px(12.))
                                 .bg(color(p.field))
                                 .child(
-                                    v_flex().child(strong(plain(&lost.name))).child(soft(
-                                        present::approved_by(&snapshot, &lost.approved_by)
-                                            .unwrap_or_default(),
-                                        cx,
-                                    )),
+                                    v_flex().child(strong(plain(&lost.name)).truncate()).child(
+                                        soft(
+                                            format!(
+                                                "Code {}. {}",
+                                                id.short(),
+                                                present::approved_by(&snapshot, &lost.approved_by)
+                                                    .unwrap_or_default()
+                                            ),
+                                            cx,
+                                        )
+                                        .line_clamp(2),
+                                    ),
                                 )
                                 .child(
                                     RadioGroup::horizontal(gpui::SharedString::from(format!(
@@ -257,7 +304,7 @@ impl Ask {
                             reach(gpui::SharedString::from(format!("lost {id}")), row)
                         })),
                 )
-                .max_height(px(280.)),
+                .max_height(room),
             )
             .child(self.buttons("Cancel", "Remove", Self::remove, cx))
             .into_any_element()
@@ -265,7 +312,7 @@ impl Ask {
 }
 
 impl Render for Ask {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let question = |title: &'static str, words: &'static str| {
             v_flex()
                 .gap(px(16.))
@@ -277,7 +324,7 @@ impl Render for Ask {
             _ => None,
         };
         if let Some(removal) = removal {
-            return self.removal(&removal, cx);
+            return self.removal(&removal, window, cx);
         }
         match &self.plop.read(cx).asking {
             Some(Asking::Quit) => question(
@@ -325,6 +372,13 @@ impl Render for Ask {
             .child(field("New password", &self.password, true, cx))
             .child(field("The same again", &self.again, true, cx))
             .child(self.buttons("Cancel", "Change password", Self::change_password, cx))
+            .into_any_element(),
+            Some(Asking::Rename(_)) => question(
+                "Rename this device",
+                "All your devices show the new name.",
+            )
+            .child(field("Name", &self.name, false, cx))
+            .child(self.buttons("Cancel", "Rename", Self::rename, cx))
             .into_any_element(),
             Some(Asking::Remove(_)) | None => div().into_any_element(),
         }

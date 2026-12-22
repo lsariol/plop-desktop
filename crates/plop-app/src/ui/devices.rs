@@ -5,14 +5,14 @@ use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, Styled
 use gpui_component::{h_flex, v_flex};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use plop_core::{Command, Device, Snapshot};
+use plop_core::{Command, Device, Id, Snapshot};
 
 use super::compare::compare;
 use super::scroll::reach;
 use super::widgets::{
     self, card, icon, main_button, plain_button, soft, status_line, strong, title,
 };
-use crate::app::Plop;
+use crate::app::{Asking, Plop};
 use crate::present::{self, Tone};
 use crate::text::{plain, when_in_sentence};
 use crate::theme::{Colors as _, color};
@@ -100,6 +100,12 @@ fn waiting_card(plop: &Entity<Plop>, snapshot: &Snapshot, device: &Device, cx: &
 
 fn device_card(plop: &Entity<Plop>, snapshot: &Snapshot, device: &Device, cx: &App) -> AnyElement {
     let id = device.id;
+    let ask = |question: fn(&mut Plop, Id, &mut gpui::Context<Plop>)| {
+        let plop = plop.clone();
+        move |_: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut App| {
+            plop.update(cx, |plop, cx| question(plop, id, cx));
+        }
+    };
     let approved = present::approved_by(snapshot, &device.approved_by);
     let state = if device.this_device {
         soft("This PC", cx)
@@ -118,20 +124,31 @@ fn device_card(plop: &Entity<Plop>, snapshot: &Snapshot, device: &Device, cx: &A
     card(cx)
         .child(
             h_flex()
+                .flex_wrap()
                 .gap(px(12.))
-                .child(heading(device, plain(&device.name), cx).flex_1().min_w_0())
-                .when(!device.this_device, |s| {
-                    s.child(
-                        plain_button(name("remove", device), "Remove", cx)
-                            .accessibility_label(format!("Remove {}", plain(&device.name)))
-                            .on_click({
-                                let plop = plop.clone();
-                                move |_, _, cx| {
-                                    plop.update(cx, |plop, cx| plop.ask_to_remove(id, cx));
-                                }
-                            }),
-                    )
-                }),
+                .child(
+                    heading(device, plain(&device.name), cx)
+                        .flex_1()
+                        .min_w(px(180.)),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(10.))
+                        .children(device.trusted.then(|| {
+                            plain_button(name("rename", device), "Rename", cx)
+                                .accessibility_label(format!("Rename {}", plain(&device.name)))
+                                .on_click(ask(|plop, id, cx| {
+                                    plop.ask(Some(Asking::Rename(id)), cx);
+                                }))
+                        }))
+                        .when(!device.this_device, |s| {
+                            s.child(
+                                plain_button(name("remove", device), "Remove", cx)
+                                    .accessibility_label(format!("Remove {}", plain(&device.name)))
+                                    .on_click(ask(Plop::ask_to_remove)),
+                            )
+                        }),
+                ),
         )
         .child(
             v_flex()
@@ -164,10 +181,7 @@ fn heading(device: &Device, words: String, cx: &App) -> gpui::Div {
             v_flex()
                 .min_w_0()
                 .child(strong(words).truncate())
-                .child(soft(
-                    format!("{kind}, code {}", present::short_id(&device.id)),
-                    cx,
-                )),
+                .child(soft(format!("{kind}, code {}", device.id.short()), cx)),
         )
 }
 

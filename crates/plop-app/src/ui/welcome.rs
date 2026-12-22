@@ -324,7 +324,7 @@ impl Welcome {
                         .gap(px(4.))
                         .child(strong(plain(&this.device_name)))
                         .child(soft(
-                            format!("Windows PC, code {}", present::short_id(&this.device)),
+                            format!("Windows PC, code {}", this.device.short()),
                             cx,
                         )),
                 )

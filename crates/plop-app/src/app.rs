@@ -59,6 +59,8 @@ pub enum Asking {
     Install,
     SignOut,
     ChangePassword,
+    /// Another name for a device.
+    Rename(Id),
     Remove(Removal),
 }
 
@@ -242,13 +244,15 @@ impl Plop {
                 snapshot.apply(&event);
                 for device in notices::no_longer_waiting(&before, &snapshot.devices) {
                     let tag = notices::tag(&device);
-                    self.profile.sender.withdraw(notices::WAITING, &tag);
+                    if !self.is_demo {
+                        self.profile.sender.withdraw(notices::WAITING, &tag);
+                    }
                 }
             }
             None => {
                 if let Event::Everything(snapshot) = &event {
                     self.snapshot = Some((**snapshot).clone());
-                    if !snapshot.devices.iter().any(|device| device.waiting) {
+                    if !self.is_demo && !snapshot.devices.iter().any(|device| device.waiting) {
                         // Left from before Plop was closed.
                         self.profile.sender.withdraw_group(notices::WAITING);
                     }
@@ -383,7 +387,9 @@ impl Plop {
         );
         for kind in over {
             let (group, tag) = notices::alarm_place(kind);
-            self.profile.sender.withdraw(group, tag);
+            if !self.is_demo {
+                self.profile.sender.withdraw(group, tag);
+            }
         }
         let is_seen = self.opening || (self.window.is_some() && cx.active_window() == self.window);
         for alarm in new {
@@ -627,9 +633,11 @@ impl Plop {
                             "Plop's window couldn't open ({e:#}). Plop keeps receiving. Restart Windows if this happens again."
                         );
                         // The message waits for the person, and Plop goes on meanwhile.
-                        std::thread::spawn(move || {
-                            plop_os::process::tell_plainly("Plop", &words);
-                        });
+                        if !this.is_demo {
+                            std::thread::spawn(move || {
+                                plop_os::process::tell_plainly("Plop", &words);
+                            });
+                        }
                     }
                 }
                 cx.notify();
@@ -945,8 +953,147 @@ fn window_options(plop: &Plop, cx: &App) -> WindowOptions {
 /// The window's handle as a number, which is all plop-os needs.
 pub fn window_number(window: &Window) -> isize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if cfg!(test) {
+        // Windows doesn't know the windows of tests.
+        return 0;
+    }
     match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
         Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
         _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::channel::mpsc::{UnboundedSender, unbounded};
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::present::tests::{arrived, id, ready};
+
+    struct Silent;
+
+    impl Engine for Silent {
+        fn run(&self, _: Command) -> Answer {
+            async { Ok(Reply::Done) }.boxed()
+        }
+    }
+
+    /// A Plop that shows nothing on the real screen, and the ways into it.
+    fn started(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Plop>, UnboundedSender<Ask>, UnboundedSender<Event>) {
+        let mut profile = Profile::find().unwrap();
+        profile.settings = std::env::temp_dir().join("plop-test-no-settings");
+        let (asks, asked) = unbounded();
+        let (tell, events) = unbounded();
+        let plop = cx.update(|cx| Plop::start(Rc::new(profile), asked, cx));
+        plop.update(cx, |plop, cx| {
+            plop.is_demo = true;
+            plop.use_engine(Rc::new(Silent), events, cx);
+        });
+        (plop, asks, tell)
+    }
+
+    fn everything(transfers: Vec<Transfer>) -> Event {
+        let mut snapshot = ready();
+        snapshot.transfers = transfers;
+        // A folder can't be made inside a file.
+        snapshot.settings.receive_folder = std::env::current_exe().unwrap().join("Plop");
+        Event::Everything(Box::new(snapshot))
+    }
+
+    #[gpui::test]
+    fn a_click_that_starts_plop_waits_for_the_engine_and_works_once(cx: &mut TestAppContext) {
+        let (plop, asks, tell) = started(cx);
+        let mut message = arrived(1, Some("Milk and eggs"), &[]);
+        let mut link = arrived(2, Some("https://a.example/1"), &[]);
+        let mut files = arrived(3, None, &["a.jpg", "b.jpg"]);
+        files.folder = Some(r"C:\no such folder\1".into());
+        for click in [
+            Click::Copy(message.id),
+            Click::OpenLink(link.id),
+            Click::OpenFolder(files.id),
+        ] {
+            asks.unbounded_send(Ask::Click(click)).unwrap();
+        }
+        cx.run_until_parked();
+        assert_eq!(cx.read_from_clipboard(), None);
+        assert_eq!(cx.opened_url(), None);
+        let told = |cx: &mut TestAppContext| {
+            plop.update(cx, |plop, _| plop.message.take().map(|(_, words)| words))
+        };
+        assert_eq!(told(cx), None);
+
+        let all = vec![message.clone(), link.clone(), files.clone()];
+        tell.unbounded_send(everything(all)).unwrap();
+        cx.run_until_parked();
+        let copied = |cx: &mut TestAppContext| cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied(cx).as_deref(), Some("Milk and eggs"));
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.example/1"));
+        assert_eq!(
+            told(cx).as_deref(),
+            Some(r"C:\no such folder\1 isn't there any more.")
+        );
+
+        // More news from the engine doesn't do it again.
+        message.text = Some("Bread".into());
+        link.text = Some("https://a.example/2".into());
+        let all = vec![message, link, files];
+        tell.unbounded_send(everything(all)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(copied(cx).as_deref(), Some("Milk and eggs"));
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.example/1"));
+        assert_eq!(told(cx), None);
+    }
+
+    #[gpui::test]
+    fn a_click_for_something_that_is_gone_leads_to_the_list(cx: &mut TestAppContext) {
+        let (plop, asks, tell) = started(cx);
+        tell.unbounded_send(everything(vec![])).unwrap();
+        cx.run_until_parked();
+        for click in [Click::Copy(id(1)), Click::OpenLink(id(1))] {
+            plop.update(cx, |plop, _| plop.page = Page::Settings);
+            asks.unbounded_send(Ask::Click(click)).unwrap();
+            cx.run_until_parked();
+            plop.update(cx, |plop, _| assert_eq!(plop.page, Page::Received));
+        }
+        assert_eq!(cx.read_from_clipboard(), None);
+        assert_eq!(cx.opened_url(), None);
+
+        // Without the transfer, the folder with everything received is next best, if it's there.
+        asks.unbounded_send(Ask::Click(Click::OpenFolder(id(1))))
+            .unwrap();
+        cx.run_until_parked();
+        plop.update(cx, |plop, _| {
+            let (tone, words) = plop.message.clone().unwrap();
+            assert_eq!(tone, Tone::Bad);
+            assert!(words.ends_with(r"\Plop isn't there any more."), "{words}");
+        });
+    }
+
+    #[gpui::test]
+    fn a_click_opens_the_window_even_when_the_engine_cannot_start(cx: &mut TestAppContext) {
+        let (plop, asks, _tell) = started(cx);
+        plop.update(cx, |plop, _| plop.broken = Some("Why.".into()));
+        asks.unbounded_send(Ask::Click(Click::Settings)).unwrap();
+        asks.unbounded_send(Ask::Click(Click::Copy(id(1)))).unwrap();
+        cx.run_until_parked();
+        plop.update(cx, |plop, _| {
+            assert_eq!(plop.page, Page::Settings);
+            // Nothing waits that would surprise the person much later.
+            assert!(plop.clicks.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn signing_in_again_suggests_the_server_used_before(cx: &mut TestAppContext) {
+        let (plop, _asks, tell) = started(cx);
+        let before = plop.update(cx, |plop, _| plop.server());
+        tell.unbounded_send(everything(vec![])).unwrap();
+        cx.run_until_parked();
+        let after = plop.update(cx, |plop, _| plop.server());
+        assert_ne!(before, after);
+        assert_eq!(after, "https://plop.example/");
     }
 }

@@ -201,7 +201,9 @@ pub fn failure_words(reason: Option<&str>) -> String {
     match reason {
         Some("sender_revoked") => "The device that sent this was removed from your account.",
         Some("destination_revoked") => "This PC was removed from the account before it arrived.",
-        Some("chunks_lost" | "digest_mismatch" | "bad_content") => {
+        // Also when another program kept removing files while they arrived.
+        Some("chunks_lost") => "Part of this got lost. Send it again.",
+        Some("digest_mismatch" | "bad_content") => {
             "Part of this was damaged on the way. Send it again."
         }
         _ => "This didn't arrive. Send it again.",
@@ -331,18 +333,18 @@ pub fn device_kind(device: &Device) -> &'static str {
     }
 }
 
-/// The start of a device's ID, as `3F9A 02C7`. The server chooses the name a device is shown
-/// with, but can't choose this.
-pub fn short_id(id: &Id) -> String {
-    let [a, b, c, d, ..] = id.0;
-    format!("{a:02X}{b:02X} {c:02X}{d:02X}")
-}
-
+/// A device's name, with its short code when another device has the same one.
 pub fn device_name(snapshot: &Snapshot, id: &Id) -> String {
-    snapshot.devices.iter().find(|d| d.id == *id).map_or_else(
-        || format!("a removed device ({})", short_id(id)),
-        |d| plain(&d.name),
-    )
+    let Some(device) = snapshot.devices.iter().find(|d| d.id == *id) else {
+        return format!("a removed device ({})", id.short());
+    };
+    let name = plain(&device.name);
+    let has_double = |d: &Device| d.id != *id && plain(&d.name) == name;
+    if snapshot.devices.iter().any(has_double) {
+        format!("{name} ({})", id.short())
+    } else {
+        name
+    }
 }
 
 /// Who approved a device: `Approved by this PC and iPhone`.
@@ -362,7 +364,7 @@ pub fn signed_out_words(why: Option<SignedOut>) -> Option<&'static str> {
     Some(match why? {
         SignedOut::Expired => "You were signed out. Sign in again to keep receiving.",
         SignedOut::Removed => {
-            "This PC was removed from the account. Sign in to add it again. Files you already received are still here."
+            "Another device removed this PC from the account or turned it away. Sign in to add it. Files you already received are still here."
         }
         SignedOut::KeysLost => {
             "Windows lost this PC's sign-in, so it has to be added again. Files you already received are still here."
@@ -492,6 +494,7 @@ pub mod tests {
         Snapshot {
             account: Account::Ready(SignedIn {
                 server: "https://plop.example/".into(),
+                username: "sam".into(),
                 account: id(9),
                 device: id(1),
                 device_name: "Desk".into(),
@@ -642,13 +645,16 @@ pub mod tests {
     #[test]
     fn devices_are_described_in_plain_words() {
         let snapshot = ready();
-        assert_eq!(short_id(&id(0xab)), "ABAB ABAB");
         assert_eq!(device_kind(&snapshot.devices[1]), "iPhone");
         assert_eq!(
             approved_by(&snapshot, &[id(1), id(2)]).as_deref(),
             Some("Approved by this PC and iPhone")
         );
         assert_eq!(approved_by(&snapshot, &[]), None);
+        let mut doubled = snapshot.clone();
+        doubled.devices.push(device(0xab, "iPhone"));
+        assert_eq!(device_name(&doubled, &id(0xab)), "iPhone (ABAB ABAB)");
+        assert_eq!(device_name(&doubled, &id(1)), "Desk");
         assert_eq!(files_words(&["a.JPG", "b.heic"]), "2 photos");
         assert_eq!(files_words(&["a.jpg", "b.pdf"]), "2 files");
     }

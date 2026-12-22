@@ -159,7 +159,7 @@ fn account(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
             format!(
                 "Signed in to {} as {}",
                 plain(server),
-                plain(&signed_in.device_name)
+                plain(&signed_in.username)
             ),
             cx,
         )))

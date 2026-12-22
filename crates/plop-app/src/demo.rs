@@ -48,7 +48,7 @@ pub fn answer(line: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             .is_some_and(|scene| show(scene, plop, cx))
 }
 
-fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
+pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     let mut page = Page::Received;
     let mut asking = None;
     let mut set_up = true;
@@ -106,6 +106,25 @@ fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             removal.choose(&id(LAPTOP), Choice::Keep);
             asking = Some(Asking::Remove(removal));
         }
+        "rename" => {
+            page = Page::Devices;
+            asking = Some(Asking::Rename(id(PHONE)));
+        }
+        "long-names" => {
+            page = Page::Devices;
+            let long = "A name that somebody typed without thinking of small windows ".repeat(3);
+            for device in &mut s.devices {
+                device.name = long.clone();
+            }
+            asking = Some(Asking::Remove(Removal::new(
+                id(PHONE),
+                lost(&s, &id(PHONE)),
+            )));
+        }
+        "long-text" => {
+            let huge = "Somebody pasted a whole log file here.\n".repeat(87_000);
+            s.transfers.insert(0, transfer(21, 30, Some(&huge), &[]));
+        }
         "settings" => page = Page::Settings,
         "update" => {
             page = Page::Settings;
@@ -116,9 +135,13 @@ fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             page = Page::Settings;
             asking = Some(Asking::ChangePassword);
         }
-        "quit" => {
+        "quit" | "install" => {
             s.transfers.insert(0, receiving(0.64));
-            asking = Some(Asking::Quit);
+            asking = Some(if scene == "quit" {
+                Asking::Quit
+            } else {
+                Asking::Install
+            });
         }
         "broken" => {
             broken = Some("Another program is using Plop's data. Close it, then try again.".into());
@@ -246,6 +269,11 @@ impl Demo {
                 s.devices
                     .retain(|d| d.id != device && !remove.contains(&d.id));
             }),
+            Command::Rename { device, name } => self.change(200, move |s| {
+                if let Some(renamed) = s.devices.iter_mut().find(|d| d.id == device) {
+                    renamed.name = name;
+                }
+            }),
             Command::Decline { transfer } => self.change(100, move |s| {
                 for t in s.transfers.iter_mut().filter(|t| t.id == transfer) {
                     t.state = TransferState::Declined;
@@ -320,6 +348,7 @@ fn joining() -> Device {
 fn signed_in() -> SignedIn {
     SignedIn {
         server: "https://plop.example.com/".into(),
+        username: "sam".into(),
         account: id(9),
         device: id(THIS),
         device_name: "Desk PC".into(),

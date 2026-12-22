@@ -14,6 +14,9 @@ use crate::text::{count, plain, shorten, show};
 const TOGETHER: Duration = Duration::from_secs(4);
 /// How much of a message a notification shows.
 const PREVIEW: usize = 200;
+/// Names come from other devices and may be long. Windows refuses notifications that are too big.
+const LONGEST_TITLE: usize = 120;
+const LONGEST_BODY: usize = 500;
 /// Windows shows about four lines of 50 characters. A link is offered only if it's surely seen
 /// whole, so it has to end within these lines and characters.
 const SEEN: (usize, usize) = (3, 120);
@@ -78,8 +81,8 @@ fn toast(
     Toast {
         group,
         tag,
-        title,
-        body,
+        title: shorten(&title, LONGEST_TITLE),
+        body: shorten(&body, LONGEST_BODY),
         click: click.encode(),
         buttons: buttons
             .iter()
@@ -471,6 +474,44 @@ mod tests {
             "2 things didn't arrive"
         );
         assert_eq!(lost(&[]), None);
+    }
+
+    #[test]
+    fn even_the_biggest_notification_is_far_below_what_windows_takes() {
+        // A name can be about this long before the server refuses it, and each `"` needs six
+        // characters.
+        for filler in ["\"", "\u{1F986}", "W"] {
+            let endless = filler.repeat(5_000);
+            let mut transfer = arrived(1, Some(&endless), &["a", "b", "c"]);
+            transfer.peer_name = endless.clone();
+            for file in &mut transfer.files {
+                file.name = endless.clone();
+            }
+            let mut other = transfer.clone();
+            other.id = id(2);
+            let mut snapshot = ready();
+            snapshot.devices[1].name = endless.clone();
+            let mut toasts = vec![single(&transfer)];
+            toasts.push(together("t".into(), &[transfer.clone(), other]));
+            transfer.files.clear();
+            toasts.push(single(&transfer));
+            toasts.extend(lost(&[transfer]));
+            toasts.extend(announce(
+                &Notice::DeviceAdded {
+                    device: id(3),
+                    name: endless.clone(),
+                    by: id(2),
+                },
+                &snapshot,
+            ));
+            let alarms = alarms::current(None, Some(&endless), true);
+            toasts.push(alarm(&alarms[0]));
+            for toast in toasts {
+                let size = toast.xml().encode_utf16().count();
+                assert!(size < 6_000, "{size}");
+                assert!(!toast.title.is_empty() && toast.tag.len() <= 64);
+            }
+        }
     }
 
     #[test]
