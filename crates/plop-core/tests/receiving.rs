@@ -144,6 +144,55 @@ async fn a_restart_goes_on_where_it_stopped() {
     assert_eq!(again, [counts[0], counts[1] + 1, counts[2], counts[3]]);
 }
 
+/// Stops halfway through a file with the message's own name, and returns what it's called after.
+async fn message_file_after_a_restart(relay: bool, text: Option<&str>) -> Vec<String> {
+    let (server, mut desk) = start().await;
+    if relay {
+        server.relay();
+    }
+    let phone = Phone::new(&server, &mut desk).await;
+    let content = noise(3 * CHUNK as usize, 5);
+    let parcel = phone.pack(&desk, text, &[("message.txt", &content)]);
+    phone.create(&parcel);
+    phone.upload(&parcel, [0, 1]);
+    let id = parcel.id;
+    until(|| server.transfer(&id).unwrap()["received"] == 2).await;
+    desk.stop();
+    phone.upload(&parcel, [2]);
+    phone.complete(&parcel);
+    desk.start();
+    let done = desk
+        .until_transfer(&id, "its end", |t| t.state.is_finished())
+        .await;
+    assert_eq!(done.state, TransferState::Delivered, "{:?}", done.reason);
+    let folder = done.folder.unwrap();
+    assert_eq!(read(&folder, &done.files[0].name), content);
+    assert_eq!(server.count(&format!("GET transfers/{id}/chunks/0")), 1);
+    if let Some(text) = text {
+        assert_eq!(read(&folder, "message.txt"), text.as_bytes());
+    }
+    let files = std::fs::read_dir(folder).unwrap();
+    let mut names: Vec<String> = files
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_called_like_the_message_survives_a_restart() {
+    for relay in [false, true] {
+        assert_eq!(
+            message_file_after_a_restart(relay, None).await,
+            ["message.txt"]
+        );
+        assert_eq!(
+            message_file_after_a_restart(relay, Some("hi")).await,
+            ["message (2).txt", "message.txt"]
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lost_connections_are_tried_again() {
     let (server, mut desk) = start().await;

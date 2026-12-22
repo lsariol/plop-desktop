@@ -270,8 +270,8 @@ fn keep_only(folder: &Path, names: &[String]) -> io::Result<HashSet<String>> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         match entry.file_name().into_string() {
-            Ok(name) if name == MESSAGE => {}
             Ok(name) if names.contains(&name) => _ = there.insert(name),
+            Ok(name) if name == MESSAGE => {}
             _ if entry.file_type()?.is_dir() => fs::remove_dir_all(entry.path())?,
             _ => fs::remove_file(entry.path())?,
         }
