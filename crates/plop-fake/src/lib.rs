@@ -184,6 +184,11 @@ impl FakeServer {
         code
     }
 
+    pub fn set_password(&self, username: &str, password: &str) {
+        let id = self.fake.account_named(username).expect("it exists");
+        self.fake.state().account(&id).password = Some(password.to_owned());
+    }
+
     /// Adds a trusted device without its taking part, as if it had been introduced before.
     pub fn add_device(&self, account: &Id, name: &str, keys: KeyStatement, codecs: &[&str]) -> Id {
         let id = plop_protocol::device_id(&keys.sign_pub);

@@ -33,6 +33,7 @@ Devices
   invite                                Show a link and a short code, and wait for a device
   approve [device]                      Compare a number with a waiting device
   reject <device>                       Turn a waiting device away
+  rename <device> <name>                Give a device another name
   revoke <device>                       Remove a device, and those it brought
 
 Transfers
@@ -131,6 +132,15 @@ pub async fn run(engine: &Engine, command: &str, args: &Args, name: &str) -> Res
             let device = find(&now.devices, &word("reject <device>")?)?.id;
             plop.run(Command::Reject { device }).await?;
             done("Turned away.")
+        }
+        "rename" => {
+            let form = "rename <device> <name>";
+            let now = plop.connect().await?;
+            let device = find(&now.devices, &word(form)?)?.id;
+            let name = args.words.get(2).cloned();
+            let name = name.ok_or(format!("Usage: plop-dev {form}"))?;
+            plop.run(Command::Rename { device, name }).await?;
+            done("Renamed.")
         }
         "revoke" => plop.revoke(&word("revoke <device>")?).await,
         "send" => {
@@ -249,7 +259,7 @@ impl Plop<'_> {
         let now = self.connect().await?;
         if let Account::Waiting(me) | Account::Ready(me) = &now.account {
             println!("Server:   {}", me.server);
-            println!("Account:  {}", me.account);
+            println!("Account:  {} ({})", me.username, me.account);
             println!("Device:   {} ({})", me.device_name, me.device.short());
         }
         println!("Files:    {}", now.settings.receive_folder.display());

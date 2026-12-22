@@ -10,7 +10,7 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -41,6 +41,7 @@ pub(crate) fn router(fake: Arc<Fake>) -> Router {
         .route("/account", get(account))
         .route("/devices", get(devices).post(register_device))
         .route("/devices/self", delete(delete_self))
+        .route("/devices/{id}", patch(rename))
         .route("/devices/self/keys", put(put_keys))
         .route("/devices/statements", post(post_statements))
         .route("/pairings", post(create_pairing))
@@ -223,7 +224,9 @@ struct Credentials {
 
 fn start_session(fake: &Fake, account: Id) -> Answer {
     let token = encode_b64(&plop_protocol::random::<32>());
-    fake.state().sessions.insert(
+    let mut state = fake.state();
+    let username = state.account(&account).username.clone();
+    state.sessions.insert(
         token.clone(),
         Session {
             account,
@@ -232,7 +235,7 @@ fn start_session(fake: &Fake, account: Id) -> Answer {
             challenge: None,
         },
     );
-    Ok(Json(json!({ "token": token })))
+    Ok(Json(json!({ "username": username, "token": token })))
 }
 
 async fn register(Shared(fake): Shared<Arc<Fake>>, Json(new): Json<Credentials>) -> Answer {
@@ -389,21 +392,23 @@ async fn register_device(
     let known = state.account(&account);
     let device_state = match known.devices.get(&id) {
         Some(known) if known.state == DeviceState::Revoked => return refuse(403, "device_revoked"),
-        Some(known) => known.state,
-        None if known
+        Some(known) if known.state == DeviceState::Trusted => DeviceState::Trusted,
+        _ if known
             .devices
             .values()
             .all(|d| d.state == DeviceState::Pending) =>
         {
             DeviceState::Trusted
         }
-        None => DeviceState::Pending,
+        _ => DeviceState::Pending,
     };
+    // One that returns keeps the name it was given here.
+    let name = known.devices.get(&id).map(|d| d.name.clone());
     let device = Device {
         state: device_state,
         kind: new.kind,
         platform: new.platform,
-        name: new.name,
+        name: name.unwrap_or(new.name),
         keys: new.keys,
         capabilities: new.capabilities,
         last_seen_at: None,
@@ -456,8 +461,30 @@ async fn devices(Shared(fake): Shared<Arc<Fake>>, who: Registered) -> Answer {
 async fn delete_self(Shared(fake): Shared<Arc<Fake>>, who: Registered) -> StatusCode {
     let mut state = fake.state();
     state.revoke(&who.account, &who.device);
+    state.forget(&who.account, &who.device);
     state.tell_trusted(&who.account, &json!({"type": "devices"}));
     StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+struct NewName {
+    name: String,
+}
+
+async fn rename(
+    Shared(fake): Shared<Arc<Fake>>,
+    who: Trusted,
+    Path(device): Path<String>,
+    Json(new): Json<NewName>,
+) -> Answer {
+    let device = read_id(&device)?;
+    let mut state = fake.state();
+    match state.account(&who.account).devices.get_mut(&device) {
+        Some(known) => known.name = new.name,
+        None => return refuse(404, "not_found"),
+    }
+    state.tell_trusted(&who.account, &json!({"type": "devices"}));
+    Ok(Json(state.describe_device(&who.account, &device)))
 }
 
 #[derive(Deserialize)]
@@ -603,9 +630,6 @@ async fn post_step(
             pairing.used = true;
         }
     }
-    if name == "reject" {
-        state.revoke(&who.account, &joining);
-    }
     if !step["approval"].is_null() {
         let approval = serde_json::from_value(step["approval"].clone());
         let approval = approval.map_err(|_| Refusal::new(400, "invalid_request"))?;
@@ -614,6 +638,11 @@ async fn post_step(
     let event = json!({"type": "pairing", "step": name});
     state.tell(&joining, event.clone());
     state.tell_trusted(&who.account, &event);
+    let known = &state.account(&who.account).devices[&joining];
+    if name == "reject" && known.state == DeviceState::Pending {
+        state.forget(&who.account, &joining);
+        state.tell_trusted(&who.account, &json!({"type": "devices"}));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

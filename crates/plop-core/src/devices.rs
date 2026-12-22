@@ -17,8 +17,8 @@ pub(crate) async fn refresh(core: &Arc<Core>, session: &Arc<Session>) -> Result<
     let _refreshing = session.refreshing.lock().await;
     let listing = session.api.devices().await?;
     let mine = listing.devices.iter().find(|d| d.id == session.me);
-    let (my_state, my_key_no) = match mine {
-        Some(device) => (device.state, device.keys.key_no),
+    let (my_state, my_key_no, my_name) = match mine {
+        Some(device) => (device.state, device.keys.key_no, device.name.clone()),
         None => return Err(Error::BadAnswer("this device isn't in its list".into())),
     };
     let lost_its_place = my_state == DeviceState::Pending && session.is_trusted();
@@ -46,6 +46,7 @@ pub(crate) async fn refresh(core: &Arc<Core>, session: &Arc<Session>) -> Result<
     if my_state == DeviceState::Trusted {
         session.becomes_trusted(core)?;
     }
+    session.is_called(core, my_name)?;
     recompute(core, session)?;
     if my_key_no < session.identity().key_no() {
         // Replacing the key was interrupted before the server had it.
@@ -231,6 +232,20 @@ fn would_lose(session: &Session, statements: &[Statement], devices: &[Id]) -> Ha
     let mut lost: HashSet<Id> = before.difference(&after).copied().collect();
     lost.retain(|id| !devices.contains(id));
     lost
+}
+
+/// Gives any of the account's devices another name, for everyone.
+pub(crate) async fn rename(core: &Arc<Core>, device: Id, name: &str) -> Result<()> {
+    let session = core.session()?;
+    if !session.is_trusted() {
+        return Err(Error::refused("This device isn't part of the account yet."));
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(Error::refused("Give the device a name."));
+    }
+    session.api.rename_device(&device, name).await?;
+    refresh(core, &session).await
 }
 
 pub(crate) fn plan_revoke(core: &Core, device: Id) -> Result<Vec<LostDevice>> {

@@ -239,6 +239,24 @@ impl State {
         }
     }
 
+    /// Removes a device and its sign-ins, unless another one revoked it: then it stays known.
+    pub fn forget(&mut self, account: &Id, device: &Id) {
+        self.sessions.retain(|_, s| s.device != Some(*device));
+        self.steps.remove(device);
+        if let Some((_, socket)) = self.sockets.remove(device) {
+            let _ = socket.send(Tell::Close(4002));
+        }
+        let known = self.account(account);
+        let revokes = |s: &Statement| s.kind == StatementKind::Revocation && s.subject == *device;
+        if !known
+            .statements
+            .iter()
+            .any(|s| revokes(s) && s.by != *device)
+        {
+            known.devices.remove(device);
+        }
+    }
+
     pub fn revoke(&mut self, account: &Id, device: &Id) {
         let known = self.account(account);
         let Some(found) = known.devices.get_mut(device) else {

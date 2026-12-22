@@ -184,6 +184,13 @@ pub(crate) struct NewDevice<'a> {
     pub capabilities: Capabilities,
 }
 
+/// A sign-in that can do nothing but register a device.
+#[derive(Deserialize)]
+pub(crate) struct NewSession {
+    pub username: String,
+    pub token: String,
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Registered {
     pub device: DeviceRecord,
@@ -377,15 +384,10 @@ impl Api {
         read_body(response, MAX_ANSWER).await
     }
 
-    pub async fn sign_in(&self, how: &SignIn<'_>) -> Result<Zeroizing<String>> {
-        #[derive(Deserialize)]
-        struct Session {
-            token: String,
-        }
+    pub async fn sign_in(&self, how: &SignIn<'_>) -> Result<NewSession> {
         let (path, mut body) = how.request();
         body["transport"] = "bearer".into();
-        let session: Session = self.call(Method::POST, path, Some(&body)).await?;
-        Ok(Zeroizing::new(session.token))
+        self.call(Method::POST, path, Some(&body)).await
     }
 
     pub async fn challenge(&self) -> Result<Challenge> {
@@ -431,10 +433,19 @@ impl Api {
         Ok(())
     }
 
-    pub async fn delete_self(&self) -> Result<()> {
-        self.exchange(Method::DELETE, "devices/self", NOTHING)
-            .await?;
+    pub async fn rename_device(&self, device: &Id, name: &str) -> Result<()> {
+        let path = format!("devices/{device}");
+        let body = Some(&json!({ "name": name }));
+        self.exchange(Method::PATCH, &path, body).await?;
         Ok(())
+    }
+
+    /// Removes this device from the account. It's fine if it was gone already.
+    pub async fn delete_self(&self) -> Result<()> {
+        match self.exchange(Method::DELETE, "devices/self", NOTHING).await {
+            Err(e) if !matches!(e.code(), Some(Code::SignedOut | Code::DeviceRevoked)) => Err(e),
+            _ => Ok(()),
+        }
     }
 
     pub async fn create_pairing(&self, pairing: &Id, join_token: &Hash) -> Result<NewPairing> {

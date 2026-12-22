@@ -74,7 +74,7 @@ pub enum Command {
         device_name: String,
     },
     /// Ends the sign-in, also offline. This device's keys and history stay, so signing in again
-    /// needs no approval.
+    /// needs no approval, unless it was still waiting for one.
     SignOut,
     /// Asks which devices would lose touch with each other if this one left.
     PlanLeave,
@@ -109,6 +109,11 @@ pub enum Command {
         device: Id,
         keep: Vec<Id>,
         remove: Vec<Id>,
+    },
+    /// Gives any of the account's devices another name, on all of them.
+    Rename {
+        device: Id,
+        name: String,
     },
     /// Replaces this device's encryption key.
     ReplaceKey,
@@ -328,6 +333,7 @@ pub enum Account {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignedIn {
     pub server: String,
+    pub username: String,
     pub account: Id,
     pub device: Id,
     pub device_name: String,
@@ -338,11 +344,12 @@ pub struct SignedIn {
 pub enum SignedOut {
     /// The server ended the sign-in. Signing in again needs no approval.
     Expired,
-    /// Another device removed this one, or the account was reset. It returns as a new device.
+    /// Another device removed this one or turned it away, or the account was reset. It returns as a
+    /// new device.
     Removed,
     /// Credential Manager no longer has this device's keys.
     KeysLost,
-    /// The comparison failed three times.
+    /// The numbers were compared three times. It returns as a new device.
     TooManyAttempts,
 }
 
