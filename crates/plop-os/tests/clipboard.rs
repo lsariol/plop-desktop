@@ -145,6 +145,13 @@ fn pictures_can_be_pasted() {
     assert!(is_near(pasted_picture(60, 30).1, BLUE));
     assert!(pasted(png_format).is_none() && pasted_files().is_empty());
 
+    let slashes = PathBuf::from(photo.to_str().unwrap().replace('\\', "/"));
+    copy_pictures(std::slice::from_ref(&slashes)).unwrap();
+    assert_eq!(pasted_picture(5, 5).0, (64, 32));
+    copy_pictures(&[slashes, photo.clone()]).unwrap();
+    assert_eq!(pasted_files(), [photo.clone(), photo.clone()]);
+    assert!(!pasted_files()[0].to_str().unwrap().contains('/'));
+
     // As a phone held upright saves it: lying on its side, with a note to turn it clockwise.
     let upright = file("upright.jpg");
     make(&upright, jpeg, RED, BLUE, Some(6));

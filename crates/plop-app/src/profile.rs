@@ -48,7 +48,7 @@ impl Profile {
         if !is_debug && install_folder(&exe).is_some() {
             return Self::installed(exe);
         }
-        let folder = dev_folder.unwrap_or_else(|| repository(&exe).join(".dev/run"));
+        let folder = dev_folder.unwrap_or_else(|| repository(&exe).join(".dev").join("run"));
         Ok(Self::development(folder, exe))
     }
 
