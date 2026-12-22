@@ -533,56 +533,56 @@ mod tests {
 
     use super::*;
 
+    /// A flush between the mark and the write would leave the piece out for good.
     #[test]
-    fn a_file_counts_as_unflushed_only_once_the_piece_is_in_it() {
-        const SIZE: usize = 16 << 20;
+    fn a_file_is_marked_unflushed_only_after_the_write() {
         let folder = std::env::temp_dir().join(format!("plop-test-flush-{}", std::process::id()));
         fs::create_dir_all(&folder).unwrap();
-        let sealer = Sealer::new(Id::random(), &ContentKey::random());
+        let path = folder.join("a");
+        fs::write(&path, b"").unwrap();
         let manifest = Manifest {
             v: 1,
             created_at: 1,
             text: None,
             tags: vec![],
-            chunk_size: SIZE as u64,
+            chunk_size: 4 << 20,
             files: vec![FileEntry {
                 name: "a".into(),
-                size: SIZE as u64,
+                size: 7,
                 media_type: None,
                 modified_at: None,
             }],
         };
-        let (_, file) = make_file(&folder, "a", &mut Names::default());
-        let partial = Partial {
+        let mut partial = Partial {
             root: folder.clone(),
             folder: folder.clone(),
             names: vec!["a".into()],
-            files: vec![file.unwrap()],
+            // Open for reading only, so the write fails.
+            files: vec![File::open(&path).unwrap()],
             unflushed: vec![AtomicBool::new(false)],
             first_chunks: manifest.first_chunks(),
             content: Content {
-                sealer,
+                sealer: Sealer::new(Id::random(), &ContentKey::random()),
                 manifest,
                 manifest_hash: plop_protocol::Fixed([0; 32]),
             },
         };
-        let coded = encode_piece(Codec::Zstd, &vec![7; SIZE]);
-        let sealed = partial
-            .content
-            .sealer
-            .seal_chunk(&partial.piece(0).place, &coded);
-        std::thread::scope(|scope| {
-            let writing = scope.spawn(|| partial.write(0, sealed).is_ok());
-            while !partial.unflushed[0].load(Ordering::Acquire) {
-                std::hint::spin_loop();
-            }
-            let mut end = [0];
-            let there = read_at(&partial.files[0], &mut end, SIZE as u64 - 1);
-            assert!(writing.join().unwrap());
-            assert!(there.unwrap() && end == [7], "marked before it was written");
-        });
+        let coded = encode_piece(Codec::Zstd, b"content");
+        let place = partial.piece(0).place;
+        let sealed = partial.content.sealer.seal_chunk(&place, &coded);
+        assert!(partial.write(0, sealed.clone()).is_err());
+        assert!(!partial.unflushed[0].load(Ordering::Acquire));
+
+        partial.files = vec![File::options().write(true).open(&path).unwrap()];
+        assert!(partial.write(0, sealed).is_ok());
+        assert!(partial.unflushed[0].load(Ordering::Acquire));
         partial.flush().unwrap();
         assert!(!partial.unflushed[0].load(Ordering::Acquire));
+        // One that failed to flush is tried again.
+        partial.unflushed[0].store(true, Ordering::Release);
+        partial.files = vec![File::open(&path).unwrap()];
+        assert!(partial.flush().is_err());
+        assert!(partial.unflushed[0].load(Ordering::Acquire));
         drop(partial);
         fs::remove_dir_all(&folder).unwrap();
     }
