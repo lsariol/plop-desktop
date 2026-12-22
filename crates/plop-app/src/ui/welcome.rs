@@ -7,12 +7,12 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{InputEvent, InputState};
-use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
 use plop_core::{Account, Command, Private};
 
 use super::ask::field;
 use super::compare::compare;
+use super::scroll::{reach, scroll};
 use super::settings;
 use super::widgets::{
     banner, big, card, logo, main_button, plain_button, soft, status_line, strong,
@@ -200,18 +200,18 @@ impl Welcome {
                     .line_height(px(23.))
                     .child("Send messages, photos and files from your phone, and they land on this PC. Only your own devices can read them."),
             )
-            .child(
+            .child(reach("ways",
                 v_flex()
                     .pt(px(6.))
                     .gap(px(10.))
                     .child(main_button("sign-in", "Sign in").on_click(go(Way::SignIn)))
                     .child(plain_button("create", "I have an invite", cx).h(px(42.)).on_click(go(Way::Create))),
-            )
-            .child(
+            ))
+            .child(reach("more ways",
                 h_flex().child(
                     text_button("reset", "I have a reset code").on_click(go(Way::Reset)),
                 ),
-            )
+            ))
             .into_any_element()
     }
 
@@ -264,7 +264,8 @@ impl Welcome {
                     .clone()
                     .map(|words| status_line(Tone::Bad, words, cx)),
             )
-            .child(
+            .child(reach(
+                "act",
                 h_flex()
                     .pt(px(4.))
                     .gap(px(10.))
@@ -278,8 +279,9 @@ impl Welcome {
                             cx.listener(|this, _, window, cx| this.choose(None, window, cx)),
                         ))
                     }),
-            )
-            .child(
+            ))
+            .child(reach(
+                "more",
                 h_flex()
                     .flex_wrap()
                     .gap_x(px(18.))
@@ -295,7 +297,7 @@ impl Welcome {
                             )),
                         )
                     }),
-            )
+            ))
             .into_any_element()
     }
 
@@ -340,8 +342,9 @@ impl Welcome {
                     .clone()
                     .map(|(tone, words)| banner(tone, words, cx)),
             )
-            .child(words)
-            .child(
+            .child(reach("approving", words))
+            .child(reach(
+                "leave",
                 h_flex().child(
                     text_button("cancel", "Use another account").on_click(cx.listener(
                         |this, _, _, cx| {
@@ -350,7 +353,7 @@ impl Welcome {
                         },
                     )),
                 ),
-            )
+            ))
             .into_any_element()
     }
 
@@ -369,9 +372,16 @@ impl Welcome {
                     .filter(|(tone, _)| *tone == Tone::Bad)
                     .map(|(tone, words)| banner(tone, words, cx)),
             )
-            .child(card(cx).child(settings::receive_folder(&self.plop, cx)))
-            .child(card(cx).child(settings::startup(&self.plop, cx)))
-            .child(
+            .child(reach(
+                "folder",
+                card(cx).child(settings::receive_folder(&self.plop, cx)),
+            ))
+            .child(reach(
+                "start",
+                card(cx).child(settings::startup(&self.plop, cx)),
+            ))
+            .child(reach(
+                "finish",
                 h_flex()
                     .pt(px(4.))
                     .child(main_button("open", "Open Plop").on_click(cx.listener(
@@ -383,7 +393,7 @@ impl Welcome {
                             });
                         },
                     ))),
-            )
+            ))
             .into_any_element()
     }
 }
@@ -418,19 +428,14 @@ impl Render for Welcome {
                     .child(big("Plop", 34.)),
             )
             .child(
-                div().flex_1().min_w_0().child(
+                div().flex_1().min_w_0().child(scroll(
+                    "welcome",
                     v_flex()
-                        .size_full()
-                        .child(
-                            v_flex()
-                                .min_h_full()
-                                .justify_center()
-                                .px(px(44.))
-                                .py(px(32.))
-                                .child(v_flex().w_full().max_w(px(440.)).child(step)),
-                        )
-                        .overflow_y_scrollbar(),
-                ),
+                        .justify_center()
+                        .px(px(44.))
+                        .py(px(32.))
+                        .child(v_flex().w_full().max_w(px(440.)).child(step)),
+                )),
             )
     }
 }

@@ -3,12 +3,12 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{AnyElement, App, Entity, IntoElement, ParentElement as _, Styled as _, div, px};
 use gpui_component::radio::{Radio, RadioGroup};
-use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::switch::Switch;
 use gpui_component::{h_flex, v_flex};
 use plop_core::Account;
 use plop_os::startup::Startup;
 
+use super::scroll::reach;
 use super::widgets::{self, card, main_button, plain_button, soft, status_line, strong, title};
 use crate::app::{Asking, Plop};
 use crate::preferences::OnClose;
@@ -19,17 +19,23 @@ use crate::updates::Update;
 
 pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
     widgets::page(
+        "settings",
         v_flex()
             .gap(px(12.))
             .child(title("Settings", None).pb(px(8.)))
-            .child(card(cx).child(receive_folder(plop, cx)))
-            .child(card(cx).child(startup(plop, cx)))
-            .child(card(cx).child(closing(plop, cx)))
-            .child(card(cx).child(notifications(plop, cx)))
-            .child(card(cx).child(account(plop, cx)))
-            .child(card(cx).child(version(plop, cx))),
+            .child(reach(
+                "receive_folder",
+                card(cx).child(receive_folder(plop, cx)),
+            ))
+            .child(reach("startup", card(cx).child(startup(plop, cx))))
+            .child(reach("closing", card(cx).child(closing(plop, cx))))
+            .child(reach(
+                "notifications",
+                card(cx).child(notifications(plop, cx)),
+            ))
+            .child(reach("account", card(cx).child(account(plop, cx))))
+            .child(reach("version", card(cx).child(version(plop, cx)))),
     )
-    .overflow_y_scrollbar()
     .into_any_element()
 }
 

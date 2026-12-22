@@ -7,6 +7,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{h_flex, v_flex};
 
+use super::scroll::{Scroll, scroll};
 use crate::present::Tone;
 use crate::theme::{Colors as _, color, faint};
 
@@ -127,10 +128,10 @@ pub fn banner(tone: Tone, words: String, cx: &App) -> impl IntoElement + use<> {
 }
 
 /// A page that scrolls when it's longer than the window.
-pub fn page(content: Div) -> Div {
-    div()
-        .size_full()
+pub fn page(id: &'static str, content: Div) -> Scroll {
+    let content = div()
         .px(px(28.))
         .py(px(24.))
-        .child(content.w_full().max_w(px(720.)).pb(px(24.)))
+        .child(content.w_full().max_w(px(720.)).pb(px(24.)));
+    scroll(id, content)
 }

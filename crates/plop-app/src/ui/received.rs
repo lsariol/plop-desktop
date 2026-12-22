@@ -8,12 +8,12 @@ use gpui::{
     px,
 };
 use gpui_component::progress::Progress;
-use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use plop_core::{Command, Id};
 
+use super::scroll::reach;
 use super::widgets::{big, card, icon, logo, plain_button, soft, status_line, strong, title};
 use crate::app::Plop;
 use crate::present::{self, Card, Kind, Offer};
@@ -64,16 +64,15 @@ impl Received {
             }))
             .when(item.text.as_deref().is_some_and(is_long), |s| {
                 let words = if unfolded { "Show less" } else { "Show all" };
-                s.child(
-                    h_flex().child(plain_button(("fold", number(&id)), words, cx).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if !this.unfolded.remove(&id) {
-                                this.unfolded.insert(id);
-                            }
-                            cx.notify();
-                        }),
-                    )),
-                )
+                let fold = plain_button(("fold", number(&id)), words, cx).on_click(cx.listener(
+                    move |this, _, _, cx| {
+                        if !this.unfolded.remove(&id) {
+                            this.unfolded.insert(id);
+                        }
+                        cx.notify();
+                    },
+                ));
+                s.child(reach(("fold row", number(&id)), h_flex().child(fold)))
             })
             .when(!item.files.is_empty(), |s| s.child(files(item, cx)))
             .children(
@@ -89,14 +88,14 @@ impl Received {
                     .h(px(8.))
             }))
             .when(!item.offers.is_empty(), |s| {
-                s.child(
-                    h_flex().flex_wrap().gap(px(8.)).children(
-                        item.offers
-                            .iter()
-                            .enumerate()
-                            .map(|(n, offer)| self.offer(id, n, offer.clone(), cx)),
-                    ),
-                )
+                let offers = item.offers.iter().enumerate();
+                s.child(reach(
+                    ("offers", number(&id)),
+                    h_flex()
+                        .flex_wrap()
+                        .gap(px(8.))
+                        .children(offers.map(|(n, offer)| self.offer(id, n, offer.clone(), cx))),
+                ))
             })
             .into_any_element()
     }
@@ -199,11 +198,11 @@ impl Render for Received {
                 .into_any_element()
         };
         super::widgets::page(
+            "received",
             v_flex()
                 .gap(px(20.))
-                .child(title("Received", Some(folder)))
+                .child(reach("title", title("Received", Some(folder))))
                 .child(content),
         )
-        .overflow_y_scrollbar()
     }
 }

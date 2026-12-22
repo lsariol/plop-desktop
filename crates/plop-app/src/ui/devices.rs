@@ -2,13 +2,13 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, Styled as _, div, px};
-use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{h_flex, v_flex};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use plop_core::{Command, Device, Snapshot};
 
 use super::compare::compare;
+use super::scroll::reach;
 use super::widgets::{
     self, card, icon, main_button, plain_button, soft, status_line, strong, title,
 };
@@ -33,12 +33,13 @@ pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
     let others = of(|d| !d.waiting && !d.this_device);
     let alone = others.is_empty() && waiting.is_empty();
     widgets::page(
+        "devices",
         v_flex()
             .gap(px(12.))
             .child(title("Devices", None).pb(px(8.)))
-            .children(waiting.iter().map(|d| waiting_card(plop, snapshot, d, cx)))
-            .children(this.iter().map(|d| device_card(plop, snapshot, d, cx)))
-            .children(others.iter().map(|d| device_card(plop, snapshot, d, cx)))
+            .children(waiting.iter().map(|d| reach(name("waiting", d), waiting_card(plop, snapshot, d, cx))))
+            .children(this.iter().map(|d| reach(name("device", d), device_card(plop, snapshot, d, cx))))
+            .children(others.iter().map(|d| reach(name("device", d), device_card(plop, snapshot, d, cx))))
             .when(alone, |s| {
                 s.child(
                     soft(
@@ -49,7 +50,6 @@ pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
                 )
             }),
     )
-    .overflow_y_scrollbar()
     .into_any_element()
 }
 

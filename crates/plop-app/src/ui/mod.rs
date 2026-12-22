@@ -4,6 +4,7 @@ mod ask;
 mod compare;
 mod devices;
 mod received;
+mod scroll;
 mod settings;
 mod welcome;
 mod widgets;
