@@ -1,0 +1,536 @@
+//! Sending a transfer: from the person's files to the destination's signed receipt.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+
+use plop_protocol::limits::DEFAULT_CHUNK_SIZE;
+use plop_protocol::{
+    Bytes, Codec, ContentKey, FileDigest, FileEntry, Hash, Id, Manifest, Outcome, Piece, Route,
+    SEAL_OVERHEAD, Sealer, Trailer, encode_piece, piece_hash, seal_key, sha256, sign_transfer,
+    verify_receipt,
+};
+use tokio::sync::watch;
+use tokio::task::{JoinSet, spawn_blocking};
+
+use crate::account::Session;
+use crate::api::{Code, NewTransfer as ServerTransfer, ServerState, TransferRecord};
+use crate::chunks::ChunkSet;
+use crate::devices;
+use crate::engine::{Backoff, Core};
+use crate::error::{Error, Result};
+use crate::events::retry_after;
+use crate::partial::read_at;
+use crate::store::{KnownDevice, NewTransfer, Outgoing, StoredTransfer, now};
+use crate::transfers::{AT_ONCE, Hint, Progress, Stop};
+use crate::view::{Notice, TransferState, Trouble};
+
+/// Checks and records a transfer, ready to be sent.
+pub(crate) fn prepare(
+    core: &Core,
+    session: &Session,
+    to: Id,
+    text: Option<String>,
+    tags: Vec<String>,
+    files: Vec<PathBuf>,
+) -> Result<Id> {
+    let destination = destination(session, &to)?;
+    let mut paths = Vec::with_capacity(files.len());
+    let mut entries = Vec::with_capacity(files.len());
+    for file in files {
+        let path = std::path::absolute(&file).map_err(Error::disk(&file))?;
+        let entry = describe(&path)?;
+        let limit = destination.capabilities.max_file_bytes;
+        if limit.is_some_and(|limit| entry.size > limit) {
+            return Err(Error::refused(format!(
+                "{} is too large for {} to receive.",
+                entry.name, destination.name
+            )));
+        }
+        paths.push(path);
+        entries.push(entry);
+    }
+    let manifest = Manifest {
+        v: 1,
+        created_at: now(),
+        text: text.filter(|t| !t.is_empty()),
+        tags,
+        chunk_size: DEFAULT_CHUNK_SIZE,
+        files: entries,
+    };
+    let id = Id::random();
+    let sealed = seal(session, &id, &destination, &manifest)?;
+    core.store.add_transfer(&NewTransfer {
+        id,
+        account: session.account,
+        peer: to,
+        peer_name: &destination.name,
+        key_no: destination.keys.key_no,
+        manifest: &manifest,
+        manifest_hash: sha256(&sealed.sealed_manifest),
+        outgoing: Some((&sealed, &paths)),
+    })?;
+    Ok(id)
+}
+
+/// The destination, if it may be sent anything.
+fn destination(session: &Session, id: &Id) -> Result<KnownDevice> {
+    let device = session
+        .device(id)
+        .filter(|d| session.trusts(&d.id) && d.id != session.me)
+        .ok_or_else(|| Error::refused("That device isn't one of your trusted devices."))?;
+    if device.keys_refused {
+        return Err(Error::refused(format!(
+            "The server gave keys for {} that contradict earlier ones, so nothing is sent to it. \
+             Remove it and add it again.",
+            device.name
+        )));
+    }
+    if !device.capabilities.receive {
+        return Err(Error::refused(format!(
+            "{} can't receive anything.",
+            device.name
+        )));
+    }
+    Ok(device)
+}
+
+fn describe(path: &Path) -> Result<FileEntry> {
+    let found = std::fs::metadata(path).map_err(Error::disk(path))?;
+    if !found.is_file() {
+        return Err(Error::refused(format!(
+            "{} isn't a file. To send a folder, choose the files in it.",
+            path.display()
+        )));
+    }
+    let name = path.to_str().and(path.file_name()).and_then(|n| n.to_str());
+    let name = name.ok_or_else(|| {
+        Error::refused(format!(
+            "{} has a name that can't be sent. Rename it first.",
+            path.display()
+        ))
+    })?;
+    Ok(FileEntry {
+        name: name.to_owned(),
+        size: found.len(),
+        media_type: None,
+        modified_at: modified_at(&found),
+    })
+}
+
+fn modified_at(file: &std::fs::Metadata) -> Option<i64> {
+    let since = file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_secs()).ok()
+}
+
+/// Seals a manifest under a new content key for the destination, and signs it.
+fn seal(
+    session: &Session,
+    id: &Id,
+    destination: &KnownDevice,
+    manifest: &Manifest,
+) -> Result<Outgoing> {
+    let route = Route {
+        account: session.account,
+        transfer: *id,
+        sender: session.me,
+        destination: destination.id,
+        key_no: destination.keys.key_no,
+    };
+    let key = ContentKey::random();
+    let sealed_key = seal_key(&route, &destination.keys.enc_pub, &key)?;
+    let sealed_manifest = manifest.seal(&Sealer::new(*id, &key))?;
+    let signature = sign_transfer(&session.identity(), &route, &sealed_key, &sealed_manifest);
+    Ok(Outgoing {
+        key,
+        sealed_key,
+        sealed_manifest,
+        signature,
+    })
+}
+
+/// Does whatever a transfer still needs, until the destination signed for it or it failed.
+pub(crate) async fn work(
+    core: &Arc<Core>,
+    session: &Arc<Session>,
+    id: Id,
+    hint: &mut watch::Receiver<Hint>,
+) -> Result<(), Stop> {
+    let Some(known) = core.store.transfer(&id)? else {
+        return Ok(());
+    };
+    let sending = Sending {
+        core,
+        session,
+        id,
+        destination: known.view.peer,
+        known: &known,
+    };
+    match known.view.state {
+        TransferState::Sending => sending.send(hint).await,
+        TransferState::Sent => sending.wait_for_receipt(hint).await,
+        _ => sending.withdraw().await,
+    }
+}
+
+/// One attempt at sending a transfer.
+struct Sending<'a> {
+    core: &'a Arc<Core>,
+    session: &'a Arc<Session>,
+    id: Id,
+    destination: Id,
+    known: &'a StoredTransfer,
+}
+
+impl Sending<'_> {
+    async fn send(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
+        self.check_destination()?;
+        let sealed = self.core.store.outgoing(&self.id)?;
+        let sealed = sealed.ok_or(Stop::Failed("signed_out"))?;
+        let sealer = Sealer::new(self.id, &sealed.key);
+        let manifest = Manifest::open(&sealer, &sealed.sealed_manifest).map_err(Error::from)?;
+        let record = match self.create(&sealed, &manifest).await {
+            Err(Stop::Error(error)) if error.is(Code::StaleKey) => {
+                return self.reseal(&manifest).await;
+            }
+            record => record?,
+        };
+        if record.state.is_final() {
+            return self.conclude(&record);
+        }
+        self.core.set_trouble(&self.id, None)?;
+
+        let destination = self.session.device(&self.destination);
+        let files = self.known.view.files.iter();
+        let source = Arc::new(Source {
+            paths: files.map(|f| f.path.clone()).collect(),
+            first_chunks: manifest.first_chunks(),
+            codec: destination.map_or(Codec::Gzip, |d| d.capabilities.codec()),
+            sealer,
+            manifest,
+        });
+        if record.state == ServerState::Open {
+            self.upload(&source, hint).await?;
+            let record = self.complete(&source).await?;
+            if record.state.is_final() {
+                return self.conclude(&record);
+            }
+        }
+        let (sending, sent) = (TransferState::Sending, TransferState::Sent);
+        self.core.store.advance(&self.id, sending, sent)?;
+        self.core.show(&self.id)?;
+        Err(Stop::Changed)
+    }
+
+    fn check_destination(&self) -> Result<(), Stop> {
+        if self.session.trusts(&self.destination) {
+            Ok(())
+        } else {
+            Err(Stop::Failed("destination_revoked"))
+        }
+    }
+
+    /// Creating it again repeats the same bytes, so an answer that got lost does no harm.
+    async fn create(&self, sealed: &Outgoing, manifest: &Manifest) -> Result<TransferRecord, Stop> {
+        // Each piece grows by its codec byte and what sealing adds.
+        let added = 1 + SEAL_OVERHEAD as u64;
+        let new = ServerTransfer {
+            id: self.id,
+            destination_id: self.destination,
+            key_no: self.known.key_no,
+            sealed_key: Bytes(sealed.sealed_key.clone()),
+            sealed_manifest: Bytes(sealed.sealed_manifest.clone()),
+            signature: sealed.signature,
+            chunks: manifest.chunks(),
+            bytes: manifest.total_size() + manifest.chunks() * added,
+            direct: false,
+        };
+        let created = self.session.api.create_transfer(&new).await;
+        created.map_err(|error| match error.code() {
+            Some(Code::DestinationRevoked) => Stop::Failed("destination_revoked"),
+            Some(Code::DestinationOffline) => Stop::Failed("destination_offline"),
+            Some(Code::TooLarge) => Stop::Failed("too_large"),
+            Some(Code::Conflict) => Stop::Failed("conflict"),
+            _ => error.into(),
+        })
+    }
+
+    /// The destination replaced its key before the transfer reached the server.
+    async fn reseal(&self, manifest: &Manifest) -> Result<(), Stop> {
+        devices::refresh(self.core, self.session).await?;
+        self.check_destination()?;
+        let destination = destination(self.session, &self.destination)?;
+        if destination.keys.key_no == self.known.key_no {
+            return Err(Stop::Wait(Trouble::ServerBusy, None));
+        }
+        let sealed = seal(self.session, &self.id, &destination, manifest)?;
+        let hash = sha256(&sealed.sealed_manifest);
+        let key_no = destination.keys.key_no;
+        self.core.store.reseal(&self.id, key_no, &hash, &sealed)?;
+        Err(Stop::Changed)
+    }
+
+    /// Uploads the chunks the server doesn't have.
+    async fn upload(
+        &self,
+        source: &Arc<Source>,
+        hint: &mut watch::Receiver<Hint>,
+    ) -> Result<(), Stop> {
+        let total = source.manifest.chunks();
+        if total == 0 {
+            return Ok(());
+        }
+        let status = self.session.api.chunks(&self.id).await?;
+        let there = [status.stored, status.received].concat();
+        let mut there = ChunkSet::from_ranges(total, &there);
+        // One this device never read can't be there, whatever the server says.
+        let read = self.core.store.pieces(&self.id)?;
+        there.keep_only(&ChunkSet::of(total, read.iter().map(|(chunk, _)| *chunk)));
+
+        let done = (0..total).filter(|chunk| there.contains(*chunk));
+        let done = done.map(|chunk| source.piece(chunk).size).sum();
+        let mut progress = Progress::new(self.core, self.id, done);
+        let uploaded = self.upload_all(source, &there, &mut progress, hint).await;
+        self.core.store.set_done(&self.id, progress.done)?;
+        uploaded
+    }
+
+    async fn upload_all(
+        &self,
+        source: &Arc<Source>,
+        there: &ChunkSet,
+        progress: &mut Progress<'_>,
+        hint: &mut watch::Receiver<Hint>,
+    ) -> Result<(), Stop> {
+        let mut missing = there.missing();
+        let mut running = JoinSet::new();
+        loop {
+            while running.len() < AT_ONCE
+                && let Some(chunk) = missing.next()
+            {
+                let (core, session) = (self.core.clone(), self.session.clone());
+                running.spawn(upload_one(core, session, source.clone(), self.id, chunk));
+            }
+            tokio::select! {
+                next = running.join_next() => match next {
+                    Some(next) => progress.add(next.expect("uploading doesn't panic")?),
+                    None => return Ok(()),
+                },
+                news = hint.changed() => {
+                    let state = hint.borrow_and_update().state;
+                    if news.is_err() || state.is_some_and(ServerState::is_final) {
+                        return Err(Stop::Changed);
+                    }
+                    self.check_destination()?;
+                }
+            }
+        }
+    }
+
+    async fn complete(&self, source: &Source) -> Result<TransferRecord, Stop> {
+        let manifest = &source.manifest;
+        let pieces = self.core.store.pieces(&self.id)?;
+        let mut pieces = pieces.iter();
+        let digests = manifest.files.iter().map(|file| {
+            let mut digest = FileDigest::new(file.size, manifest.chunk_size);
+            let count = file.size.div_ceil(manifest.chunk_size) as usize;
+            pieces
+                .by_ref()
+                .take(count)
+                .for_each(|(_, hash)| digest.add(hash));
+            digest.finish()
+        });
+        let trailer = Trailer {
+            v: 1,
+            digests: digests.collect(),
+        };
+        let sealed = trailer.seal(&source.sealer);
+        let completed = self.session.api.complete(&self.id, sealed).await;
+        completed.map_err(|error| match error.code() {
+            // The next attempt asks which ones.
+            Some(Code::MissingChunks) => Stop::Wait(Trouble::ServerBusy, None),
+            Some(Code::WrongState) => Stop::Changed,
+            _ => error.into(),
+        })
+    }
+
+    /// Nothing is left to do but hear from the destination, so this asks only when there's news.
+    async fn wait_for_receipt(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
+        loop {
+            self.check_destination()?;
+            match self.session.api.transfer(&self.id).await {
+                Ok(record) if record.state.is_final() => return self.conclude(&record),
+                Ok(_) => {}
+                Err(error) if error.is(Code::NotFound) => {
+                    return self.end(TransferState::Expired, None);
+                }
+                Err(error) => return Err(error.into()),
+            }
+            self.core.set_trouble(&self.id, None)?;
+            if hint.changed().await.is_err() {
+                return Err(Stop::Changed);
+            }
+        }
+    }
+
+    /// The transfer is over here; makes sure the server knows, and hears if it was delivered
+    /// before that.
+    async fn withdraw(&self) -> Result<(), Stop> {
+        let answer = match self.session.api.cancel(&self.id).await {
+            Err(error) if matches!(error.code(), Some(Code::WrongState | Code::Conflict)) => {
+                self.session.api.transfer(&self.id).await
+            }
+            answer => answer,
+        };
+        match answer {
+            Ok(record) => self.conclude(&record),
+            Err(error) if error.is(Code::NotFound) => Ok(self.core.store.settle(&self.id)?),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// Records how the server says it ended. "Delivered" takes the destination's signature.
+    fn conclude(&self, record: &TransferRecord) -> Result<(), Stop> {
+        match record.state {
+            ServerState::Delivered if self.has_receipt(record, Outcome::Delivered) => {
+                let id = &self.id;
+                if self.core.store.finish(id, TransferState::Delivered, None)? {
+                    self.core.store.set_done(id, self.known.view.total_bytes)?;
+                } else {
+                    self.core.store.deliver_late(id)?;
+                }
+                self.core.store.settle(id)?;
+                self.core.show(id)?;
+                self.core.tell(Notice::Delivered { transfer: *id });
+                Ok(())
+            }
+            ServerState::Delivered if self.known.view.state.is_finished() => {
+                tracing::warn!(transfer = %self.id, "a delivery without a valid receipt");
+                Ok(self.core.store.settle(&self.id)?)
+            }
+            ServerState::Delivered => Err(Stop::Hold(Trouble::UnverifiedReceipt)),
+            ServerState::Canceled if self.has_receipt(record, Outcome::Declined) => {
+                self.end(TransferState::Declined, None)
+            }
+            ServerState::Canceled => self.end(TransferState::Canceled, None),
+            ServerState::Expired => self.end(TransferState::Expired, None),
+            ServerState::Failed => self.end(TransferState::Failed, record.reason.as_deref()),
+            // The server didn't cancel it after all: ask again.
+            ServerState::Open | ServerState::Ready => Err(Stop::Wait(Trouble::ServerBusy, None)),
+        }
+    }
+
+    fn end(&self, state: TransferState, reason: Option<&str>) -> Result<(), Stop> {
+        let is_news = self.core.store.finish(&self.id, state, reason)?;
+        self.core.store.settle(&self.id)?;
+        self.core.show(&self.id)?;
+        if is_news {
+            self.core.tell(Notice::Failed { transfer: self.id });
+        }
+        Ok(())
+    }
+
+    /// Whether the destination itself signed this outcome.
+    fn has_receipt(&self, record: &TransferRecord, outcome: Outcome) -> bool {
+        let Some(receipt) = &record.receipt else {
+            return false;
+        };
+        let Some(destination) = self.session.device(&self.destination) else {
+            return false;
+        };
+        let route = Route {
+            account: self.known.account,
+            transfer: self.id,
+            sender: self.session.me,
+            destination: self.destination,
+            key_no: self.known.key_no,
+        };
+        let (key, manifest) = (&destination.keys.sign_pub, &self.known.manifest_hash);
+        verify_receipt(&route, key, manifest, outcome, receipt).is_ok()
+    }
+}
+
+/// The files being sent.
+struct Source {
+    paths: Vec<Option<PathBuf>>,
+    first_chunks: Vec<u64>,
+    codec: Codec,
+    sealer: Sealer,
+    manifest: Manifest,
+}
+
+impl Source {
+    fn piece(&self, chunk: u64) -> Piece {
+        self.manifest
+            .piece(&self.first_chunks, chunk)
+            .expect("only chunks the manifest has are asked for")
+    }
+
+    /// Reads a piece, unless its file isn't what the manifest describes any more.
+    fn read(&self, piece: &Piece) -> Result<Vec<u8>, Stop> {
+        let at = piece.place.file as usize;
+        let entry = &self.manifest.files[at];
+        let path = self.paths[at].as_ref();
+        let path = path.expect("a transfer to send has a path for each file");
+        let read = || {
+            let file = File::open(path)?;
+            let now = file.metadata()?;
+            if now.len() != entry.size || modified_at(&now) != entry.modified_at {
+                return Ok(None);
+            }
+            let mut data = vec![0; piece.size as usize];
+            Ok(read_at(&file, &mut data, piece.offset)?.then_some(data))
+        };
+        let data = read().map_err(Error::disk(path))?;
+        data.ok_or(Stop::Failed("file_changed"))
+    }
+
+    /// Reads and seals a chunk. Its hash is recorded before the server can have it.
+    fn seal(&self, core: &Core, id: &Id, chunk: u64) -> Result<Vec<u8>, Stop> {
+        let piece = self.piece(chunk);
+        let data = self.read(&piece)?;
+        let hash = piece_hash(&data);
+        match core.store.piece(id, chunk)? {
+            Some(before) if before != hash => return Err(Stop::Failed("file_changed")),
+            Some(_) => {}
+            None => core.store.add_pieces(id, &[(chunk, hash)])?,
+        }
+        let coded = encode_piece(self.codec, &data);
+        drop(data);
+        Ok(self.sealer.seal_chunk(&piece.place, &coded))
+    }
+}
+
+/// Uploads one chunk, slowing down when the server asks for it. Returns the piece's size.
+async fn upload_one(
+    core: Arc<Core>,
+    session: Arc<Session>,
+    source: Arc<Source>,
+    id: Id,
+    chunk: u64,
+) -> Result<u64, Stop> {
+    let size = source.piece(chunk).size;
+    let mut backoff = Backoff::new(&core.options.timing);
+    loop {
+        let budget = session.chunk_budget.clone();
+        let permit = budget.acquire_many_owned(size.div_ceil(1 << 10) as u32);
+        let permit = permit.await.expect("the budget is never closed");
+        let (core, source) = (core.clone(), source.clone());
+        let seal = move || {
+            let sealed = source.seal(&core, &id, chunk)?;
+            let hash = sha256(&sealed);
+            Ok::<(Vec<u8>, Hash), Stop>((sealed, hash))
+        };
+        let (sealed, hash) = spawn_blocking(seal).await.expect("sealing doesn't panic")?;
+        match session.api.put_chunk(&id, chunk, sealed, &hash).await {
+            Err(error) if matches!(error.code(), Some(Code::BufferFull | Code::RateLimited)) => {
+                drop(permit);
+                let wait = retry_after(&error).unwrap_or_else(|| backoff.next());
+                tokio::time::sleep(wait).await;
+            }
+            Err(error) if error.is(Code::WrongState) => return Err(Stop::Changed),
+            result => return Ok(result.map(|()| size)?),
+        }
+    }
+}

@@ -7,10 +7,19 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+plop-os.workspace = true
 plop-protocol.workspace = true
+base64 = "0.23"
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+jiff = { version = "1.1", features = ["serde"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tracing.workspace = true
 zeroize.workspace = true
 
 [lints]

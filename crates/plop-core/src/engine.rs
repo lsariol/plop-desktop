@@ -1,0 +1,418 @@
+//! The engine an interface holds, and the state its parts share.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::Duration;
+
+use plop_protocol::Id;
+use tokio::runtime::Handle;
+use tokio::sync::broadcast;
+use tokio::sync::broadcast::error::RecvError;
+
+use crate::error::{Error, Result};
+use crate::secrets::{SecretStore, Vault};
+use crate::store::Store;
+use crate::view::{
+    Account, Command, Connection, Event, Notice, Problem, Reply, Settings, Snapshot, Trouble,
+};
+use crate::{account, devices, pairing, transfers};
+
+/// How many events an interface may fall behind before it gets the whole snapshot instead.
+const EVENT_BACKLOG: usize = 256;
+const RECEIVE_FOLDER: &str = "receive_folder";
+
+/// Where an engine keeps things, and as what it introduces itself.
+#[derive(Clone)]
+pub struct Options {
+    /// Holds the database.
+    pub data_folder: PathBuf,
+    /// Where received files go until the person chooses another folder.
+    pub receive_folder: PathBuf,
+    /// What the server is told, such as `desktop/0.1.0`.
+    pub client: String,
+    pub secrets: Arc<dyn SecretStore>,
+    pub timing: Timing,
+    /// How many bytes a folder's drive has left. Only tests change this.
+    pub free_space: fn(&Path) -> io::Result<u64>,
+}
+
+impl Options {
+    /// Options for the `desktop` client at `version`.
+    pub fn new(
+        data_folder: PathBuf,
+        receive_folder: PathBuf,
+        secrets: Arc<dyn SecretStore>,
+        version: &str,
+    ) -> Self {
+        Self {
+            data_folder,
+            receive_folder,
+            client: format!("desktop/{version}"),
+            secrets,
+            timing: Timing::default(),
+            free_space: plop_os::free_space,
+        }
+    }
+}
+
+/// How long things may take. Only tests change these.
+#[derive(Clone, Copy, Debug)]
+pub struct Timing {
+    /// The event connection is dropped after hearing nothing for this long.
+    pub silence: Duration,
+    /// Retries wait this long at first, then twice as long each time.
+    pub first_retry: Duration,
+    pub longest_retry: Duration,
+    /// How long a QR code can be used.
+    pub pairing: Duration,
+    /// How long a transfer waits for news before asking.
+    pub poll: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            silence: Duration::from_secs(75),
+            first_retry: Duration::from_secs(1),
+            longest_retry: Duration::from_secs(60),
+            pairing: Duration::from_secs(600),
+            poll: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Plop without an interface. It works until it's dropped, in the Tokio runtime it was started
+/// in. Dropping it at any moment is safe: what was unfinished goes on at the next start.
+pub struct Engine {
+    core: Arc<Core>,
+    runtime: Handle,
+}
+
+impl Engine {
+    /// Opens the database, and connects if this device is signed in. Must be called inside a
+    /// Tokio runtime; everything else can be called from any thread and awaited anywhere.
+    pub fn start(options: Options) -> Result<Self, Problem> {
+        let core = Core::open(options)?;
+        account::resume(&core)?;
+        Ok(Self {
+            core,
+            runtime: Handle::current(),
+        })
+    }
+
+    /// Carries out a command. It goes on even if the caller stops waiting for the answer.
+    pub async fn run(&self, command: Command) -> Result<Reply, Problem> {
+        let core = self.core.clone();
+        let running = self
+            .runtime
+            .spawn(async move { carry_out(&core, command).await });
+        match running.await {
+            Ok(result) => Ok(result?),
+            Err(_) => {
+                Err(Error::refused("Plop is closing, or ran into a mistake of its own.").into())
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        self.core.view().snapshot.clone()
+    }
+
+    /// Follows what happens, starting with everything as it is now.
+    pub fn events(&self) -> Events {
+        let view = self.core.view();
+        Events {
+            first: Some(Event::Everything(Box::new(view.snapshot.clone()))),
+            receiver: view.sender.subscribe(),
+            core: Arc::downgrade(&self.core),
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.core.end_session();
+    }
+}
+
+/// A stream of events. It ends when the engine is dropped.
+pub struct Events {
+    first: Option<Event>,
+    receiver: broadcast::Receiver<Event>,
+    core: Weak<Core>,
+}
+
+impl Events {
+    pub async fn next(&mut self) -> Option<Event> {
+        if let Some(first) = self.first.take() {
+            return Some(first);
+        }
+        match self.receiver.recv().await {
+            Ok(event) => Some(event),
+            Err(RecvError::Closed) => None,
+            Err(RecvError::Lagged(_)) => {
+                let core = self.core.upgrade()?;
+                let view = core.view();
+                self.receiver = view.sender.subscribe();
+                Some(Event::Everything(Box::new(view.snapshot.clone())))
+            }
+        }
+    }
+}
+
+async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
+    use Command as C;
+    match command {
+        C::Register {
+            server,
+            invite,
+            username,
+            password,
+            device_name,
+        } => account::register(core, &server, &invite, &username, &password, &device_name).await?,
+        C::SignIn {
+            server,
+            username,
+            password,
+            device_name,
+        } => account::sign_in(core, &server, &username, &password, &device_name).await?,
+        C::ResetPassword {
+            server,
+            username,
+            code,
+            password,
+            device_name,
+        } => {
+            account::reset_password(core, &server, &username, &code, &password, &device_name)
+                .await?;
+        }
+        C::ChangePassword { password } => account::change_password(core, &password).await?,
+        C::JoinLink { link, device_name } => {
+            account::join_by_link(core, &link, &device_name).await?;
+        }
+        C::JoinCode {
+            server,
+            code,
+            device_name,
+        } => account::join_by_code(core, &server, &code, &device_name).await?,
+        C::SignOut => account::sign_out(core).await?,
+        C::PlanLeave => return Ok(Reply::WouldLose(account::plan_leave(core)?)),
+        C::Leave => account::leave(core).await?,
+        C::Connect => core.session()?.reconnect.notify_one(),
+        C::Invite => pairing::invite(core).await?,
+        C::CancelInvite => pairing::cancel_invite(core).await?,
+        C::Compare { device } => pairing::compare(core, device).await?,
+        C::NumbersMatch => pairing::numbers_match(core).await?,
+        C::NumbersDiffer => pairing::numbers_differ(core).await?,
+        C::Reject { device } => pairing::reject(core, device).await?,
+        C::PlanRevoke { device } => {
+            return Ok(Reply::WouldLose(devices::plan_revoke(core, device)?));
+        }
+        C::Revoke {
+            device,
+            keep,
+            remove,
+        } => devices::revoke(core, device, &keep, &remove).await?,
+        C::ReplaceKey => devices::replace_key(core).await?,
+        C::Send {
+            to,
+            text,
+            tags,
+            files,
+        } => {
+            return Ok(Reply::Sending(
+                transfers::send(core, to, text, tags, files).await?,
+            ));
+        }
+        C::SendAgain { transfer } => {
+            return Ok(Reply::Sending(transfers::send_again(core, transfer).await?));
+        }
+        C::Cancel { transfer } => transfers::cancel(core, transfer).await?,
+        C::Decline { transfer } => transfers::decline(core, transfer).await?,
+        C::Retry { transfer } => transfers::retry(core, transfer)?,
+        C::SetReceiveFolder { folder } => core.set_receive_folder(folder)?,
+    }
+    Ok(Reply::Done)
+}
+
+/// What every part of the engine shares.
+pub(crate) struct Core {
+    pub options: Options,
+    pub store: Store,
+    pub vault: Vault,
+    view: Mutex<View>,
+    session: Mutex<Option<Arc<crate::account::Session>>>,
+    /// Held by a command that changes who is signed in.
+    pub signing: tokio::sync::Mutex<()>,
+}
+
+struct View {
+    snapshot: Snapshot,
+    sender: broadcast::Sender<Event>,
+}
+
+impl Core {
+    fn open(options: Options) -> Result<Arc<Self>> {
+        let store = Store::open(&options.data_folder.join("plop.db"))?;
+        let receive_folder = store.setting(RECEIVE_FOLDER)?;
+        let snapshot = Snapshot {
+            account: Account::SignedOut { why: None },
+            connection: Connection::Offline,
+            devices: vec![],
+            invite: None,
+            comparison: None,
+            transfers: store.recent_transfers()?,
+            settings: Settings {
+                receive_folder: receive_folder.unwrap_or_else(|| options.receive_folder.clone()),
+            },
+        };
+        Ok(Arc::new(Self {
+            vault: Vault(options.secrets.clone()),
+            options,
+            store,
+            view: Mutex::new(View {
+                snapshot,
+                sender: broadcast::Sender::new(EVENT_BACKLOG),
+            }),
+            session: Mutex::new(None),
+            signing: tokio::sync::Mutex::new(()),
+        }))
+    }
+
+    fn view(&self) -> MutexGuard<'_, View> {
+        lock(&self.view)
+    }
+
+    /// Changes the snapshot and tells the interface, in the same order for everyone.
+    pub fn emit(&self, event: Event) {
+        let mut view = self.view();
+        let news = match &event {
+            Event::Devices(devices) => view.snapshot.devices != *devices,
+            Event::Connection(connection) => view.snapshot.connection != *connection,
+            Event::Invite(invite) => view.snapshot.invite != *invite,
+            Event::Comparison(comparison) => view.snapshot.comparison != *comparison,
+            _ => true,
+        };
+        if news {
+            view.snapshot.apply(&event);
+            // No receivers is fine: nobody is looking.
+            let _ = view.sender.send(event);
+        }
+    }
+
+    pub fn tell(&self, notice: Notice) {
+        self.emit(Event::Notice(notice));
+    }
+
+    /// Records what a transfer waits for, or that nothing is in its way.
+    pub fn set_trouble(&self, id: &Id, trouble: Option<&Trouble>) -> Result<()> {
+        if self.store.set_trouble(id, trouble)? {
+            self.show(id)?;
+        }
+        Ok(())
+    }
+
+    /// Shows a transfer as it's recorded now.
+    pub fn show(&self, id: &Id) -> Result<()> {
+        if let Some(transfer) = self.store.transfer(id)? {
+            self.emit(Event::Transfer(Box::new(transfer.view)));
+        }
+        Ok(())
+    }
+
+    pub fn receive_folder(&self) -> PathBuf {
+        self.view().snapshot.settings.receive_folder.clone()
+    }
+
+    fn set_receive_folder(&self, folder: PathBuf) -> Result<()> {
+        if !folder.is_absolute() {
+            return Err(Error::refused(
+                "The folder must be a full path, like C:\\Users\\You\\Documents\\Plop.",
+            ));
+        }
+        if folder.starts_with(&self.options.data_folder) {
+            return Err(Error::refused(
+                "That folder holds Plop's own data. Choose another one.",
+            ));
+        }
+        if folder.to_str().is_none() {
+            return Err(Error::refused(
+                "That folder's name can't be written as text.",
+            ));
+        }
+        self.store.set(RECEIVE_FOLDER, &folder)?;
+        self.emit(Event::Settings(Settings {
+            receive_folder: folder,
+        }));
+        if let Ok(session) = self.session() {
+            session.transfers.hint_all();
+        }
+        Ok(())
+    }
+
+    pub fn session(&self) -> Result<Arc<crate::account::Session>> {
+        lock(&self.session).clone().ok_or(Error::SignedOut)
+    }
+
+    pub fn set_session(&self, session: Arc<crate::account::Session>) {
+        *lock(&self.session) = Some(session);
+    }
+
+    /// Stops everything that uses the sign-in. Transfers stay recorded and can go on later.
+    pub fn end_session(&self) {
+        if let Some(session) = lock(&self.session).take() {
+            session.stop();
+        }
+    }
+}
+
+/// Locks a mutex even if a panic left it locked: every value guarded this way is whole between
+/// statements.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Waits that double, with up to half as much again added at random.
+pub(crate) struct Backoff {
+    first: Duration,
+    longest: Duration,
+    next: Duration,
+}
+
+impl Backoff {
+    pub fn new(timing: &Timing) -> Self {
+        Self {
+            first: timing.first_retry,
+            longest: timing.longest_retry,
+            next: timing.first_retry,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.next = self.first;
+    }
+
+    pub fn next(&mut self) -> Duration {
+        let wait = self.next;
+        self.next = (wait * 2).min(self.longest);
+        let random = u16::from_be_bytes(plop_protocol::random());
+        wait + wait.mul_f64(f64::from(random) / f64::from(u16::MAX) / 2.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waits_double_up_to_a_minute_with_some_chance() {
+        let mut backoff = Backoff::new(&Timing::default());
+        for want in [1, 2, 4, 8, 16, 32, 60, 60] {
+            let wait = backoff.next().as_secs_f64();
+            assert!((want as f64..=want as f64 * 1.5).contains(&wait), "{wait}");
+        }
+        backoff.reset();
+        assert!(backoff.next() <= Duration::from_millis(1500));
+    }
+}
