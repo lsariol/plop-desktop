@@ -269,9 +269,7 @@ fn start_session(
         tasks: Mutex::default(),
     });
     devices::recompute(core, &session)?;
-    if let Err(error) = partial::sweep(core) {
-        tracing::warn!(err = %error, "couldn't remove what's left of old transfers");
-    }
+    partial::sweep(core);
     core.set_session(session.clone());
     core.emit(Event::Account(session.view()));
     *lock(&session.tasks) = vec![
@@ -501,7 +499,7 @@ async fn become_device(
 
 /// Proves to the server that this device holds its keys, and gets the device's own sign-in.
 async fn register_device(
-    core: &Core,
+    core: &Arc<Core>,
     api: &Api,
     name: &str,
 ) -> Result<(Id, crate::api::Registered)> {
@@ -618,7 +616,7 @@ pub(crate) fn end_later(core: &Arc<Core>, session: &Arc<Session>, why: SignedOut
     });
 }
 
-fn end(core: &Core, why: Option<SignedOut>) -> Result<()> {
+fn end(core: &Arc<Core>, why: Option<SignedOut>) -> Result<()> {
     let waiting = core.session().is_ok_and(|s| !s.is_trusted());
     let why = match why {
         // That's all a waiting device hears when it's turned away.
@@ -644,9 +642,10 @@ fn end(core: &Core, why: Option<SignedOut>) -> Result<()> {
 }
 
 /// This device isn't part of the account any more: it must return as a new one, trusting nobody.
-fn forget_keys(core: &Core) -> Result<()> {
+fn forget_keys(core: &Arc<Core>) -> Result<()> {
     core.vault.forget_keys()?;
     core.store.forget_account()?;
+    partial::sweep(core);
     core.store.unset(PASSWORD_SEEN)?;
     core.store.unset(ACCOUNT)
 }

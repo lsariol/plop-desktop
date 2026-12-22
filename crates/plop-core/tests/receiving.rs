@@ -590,6 +590,34 @@ async fn a_missing_folder_is_shown_and_waited_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn leaving_clears_every_folder_that_was_ever_used() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let folders = ["gone", "one", "two"].map(|name| desk.folder.0.join(name));
+    let content = noise(2 * CHUNK as usize, 6);
+    for folder in folders.clone() {
+        desk.run(Command::SetReceiveFolder { folder }).await;
+        let parcel = phone.pack(&desk, None, &[("a.bin", &content)]);
+        phone.create(&parcel);
+        phone.upload(&parcel, [0]);
+        until(|| server.transfer(&parcel.id).unwrap()["received"] == 1).await;
+    }
+    let [gone, one, two] = folders;
+    let partial = |folder: &Path| folder.join(".plop-partial");
+    assert!(partial(&one).exists() && partial(&two).exists());
+    // As good as a drive that isn't there.
+    std::fs::remove_dir_all(&gone).unwrap();
+    let anothers = partial(&one).join("another Plop").join("its transfer");
+    std::fs::create_dir_all(&anothers).unwrap();
+
+    desk.run(Command::Leave).await;
+    until(|| !partial(&two).exists()).await;
+    until(|| std::fs::read_dir(partial(&one)).unwrap().count() == 1).await;
+    assert!(anothers.exists());
+    assert!(!gone.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn chunks_lost_after_reporting_them_end_the_transfer() {
     let (server, mut desk) = start().await;
     server.relay();

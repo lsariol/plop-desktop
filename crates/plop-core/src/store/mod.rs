@@ -512,6 +512,16 @@ impl Store {
         Ok(())
     }
 
+    /// Every folder transfers were received in.
+    pub fn roots(&self) -> Result<Vec<PathBuf>> {
+        let db = self.db();
+        let mut query = db.prepare("SELECT DISTINCT root FROM transfers WHERE root IS NOT NULL")?;
+        let found = query
+            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<Result<_, _>>()?;
+        Ok(found)
+    }
+
     /// Marks a transfer as over for the server too, and drops what only sending it needed.
     pub fn settle(&self, id: &Id) -> Result<()> {
         let mut db = self.db();
