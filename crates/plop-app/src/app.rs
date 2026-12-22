@@ -1,7 +1,8 @@
 //! Plop while it runs: follows the engine, and looks after the tray icon, notifications, the
 //! window and updates.
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -23,7 +24,7 @@ use crate::alarms::{self, Alarms};
 use crate::engine::{self, Answer, Engine, Events};
 use crate::notices::{self, Arrivals, Click};
 use crate::preferences::{OnClose, Placement, Preferences, folder_problem};
-use crate::present::{self, Stage, Standing, Tone};
+use crate::present::{self, Part, Stage, Standing, Tone};
 use crate::profile::Profile;
 use crate::removal::Removal;
 use crate::ui::Shell;
@@ -77,7 +78,7 @@ pub struct Plop {
     /// Something to tell on the page that's open.
     pub message: Option<(Tone, String)>,
     /// What was copied a moment ago.
-    pub copied: Option<Id>,
+    pub copied: Option<(Id, Part)>,
     pub asking: Option<Asking>,
     engine: Option<Rc<dyn Engine>>,
     arrivals: Arrivals,
@@ -440,8 +441,8 @@ impl Plop {
             Click::Received | Click::Devices | Click::Settings => {}
             Click::OpenReceiveFolder => self.open_receive_folder(cx),
             // An older one may have left the list by now. Then the list is the best there is.
-            Click::Copy(id) => match find(id) {
-                Some(transfer) => self.copy(&transfer, cx),
+            Click::Copy(id, part) => match find(id) {
+                Some(transfer) => self.copy(&transfer, part, cx),
                 None => self.open(Some(Page::Received), cx),
             },
             Click::OpenLink(id) => match find(id).and_then(|t| notices::link(&t)) {
@@ -457,18 +458,52 @@ impl Plop {
 
     // What the person does with things
 
-    pub fn copy(&mut self, transfer: &Transfer, cx: &mut Context<Self>) {
-        let Some(text) = transfer.text.clone() else {
-            return;
-        };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        let id = transfer.id;
-        self.copied = Some(id);
+    pub fn copy(&mut self, transfer: &Transfer, part: Part, cx: &mut Context<Self>) {
+        let copied = (transfer.id, part);
+        if part == Part::Photos {
+            let paths: Option<Vec<PathBuf>> =
+                transfer.files.iter().map(|f| f.path.clone()).collect();
+            let paths = paths.unwrap_or_default();
+            let words = if paths.len() > 1 {
+                "The photos"
+            } else {
+                "The photo"
+            };
+            let copying = cx
+                .background_executor()
+                .spawn(async move { plop_os::clipboard::copy_pictures(&paths) });
+            cx.spawn(async move |this, cx| {
+                let result = copying.await;
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(()) => this.show_copied(copied, cx),
+                    Err(e) => {
+                        tracing::warn!(err = %e, "photos couldn't be copied");
+                        let why = match e.kind() {
+                            io::ErrorKind::NotFound => {
+                                "couldn't be copied: something was moved or deleted."
+                            }
+                            _ => "couldn't be copied. Try again, or open the folder.",
+                        };
+                        this.go_to(Page::Received, cx);
+                        this.message = Some((Tone::Bad, format!("{words} {why}")));
+                        this.open(None, cx);
+                    }
+                });
+            })
+            .detach();
+        } else if let Some(text) = transfer.text.clone() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.show_copied(copied, cx);
+        }
+    }
+
+    fn show_copied(&mut self, copied: (Id, Part), cx: &mut Context<Self>) {
+        self.copied = Some(copied);
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(COPIED_SHOWN).await;
             let _ = this.update(cx, |this, cx| {
-                if this.copied == Some(id) {
+                if this.copied == Some(copied) {
                     this.copied = None;
                     cx.notify();
                 }
@@ -1025,7 +1060,7 @@ mod tests {
         let mut files = arrived(3, None, &["a.jpg", "b.jpg"]);
         files.folder = Some(r"C:\no such folder\1".into());
         for click in [
-            Click::Copy(message.id),
+            Click::Copy(message.id, Part::Text),
             Click::OpenLink(link.id),
             Click::OpenFolder(files.id),
         ] {
@@ -1062,11 +1097,33 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_photo_that_was_deleted_is_told_in_the_list(cx: &mut TestAppContext) {
+        let (plop, asks, tell) = started(cx);
+        let mut photo = arrived(1, None, &["a.jpg"]);
+        photo.files[0].path = Some(r"C:\no such folder\a.jpg".into());
+        tell.unbounded_send(everything(vec![photo])).unwrap();
+        plop.update(cx, |plop, _| plop.page = Page::Settings);
+        let click = Click::Copy(id(1), Part::Photos);
+        asks.unbounded_send(Ask::Click(click)).unwrap();
+        cx.run_until_parked();
+        plop.update(cx, |plop, _| {
+            assert_eq!(plop.page, Page::Received);
+            let (_, words) = plop.message.take().unwrap();
+            assert!(words.starts_with("The photo couldn't be copied"), "{words}");
+            assert_eq!(plop.copied, None);
+        });
+    }
+
+    #[gpui::test]
     fn a_click_for_something_that_is_gone_leads_to_the_list(cx: &mut TestAppContext) {
         let (plop, asks, tell) = started(cx);
         tell.unbounded_send(everything(vec![])).unwrap();
         cx.run_until_parked();
-        for click in [Click::Copy(id(1)), Click::OpenLink(id(1))] {
+        for click in [
+            Click::Copy(id(1), Part::Text),
+            Click::Copy(id(1), Part::Photos),
+            Click::OpenLink(id(1)),
+        ] {
             plop.update(cx, |plop, _| plop.page = Page::Settings);
             asks.unbounded_send(Ask::Click(click)).unwrap();
             cx.run_until_parked();
@@ -1091,7 +1148,8 @@ mod tests {
         let (plop, asks, _tell) = started(cx);
         plop.update(cx, |plop, _| plop.broken = Some("Why.".into()));
         asks.unbounded_send(Ask::Click(Click::Settings)).unwrap();
-        asks.unbounded_send(Ask::Click(Click::Copy(id(1)))).unwrap();
+        let copy = Click::Copy(id(1), Part::Text);
+        asks.unbounded_send(Ask::Click(copy)).unwrap();
         cx.run_until_parked();
         plop.update(cx, |plop, _| {
             assert_eq!(plop.page, Page::Settings);

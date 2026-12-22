@@ -87,12 +87,13 @@ impl Received {
             .when(item.files.len() > 1, |s| s.child(files(item, cx)))
             .when(!item.offers.is_empty(), |s| {
                 let offers = item.offers.iter().enumerate();
+                let copies = item.offers.iter().filter(|o| matches!(o, Offer::Copy(_)));
+                let copy = (item.files.len() + item.more_files, copies.count() == 1);
                 s.child(reach(
                     ("offers", number(&id)),
-                    h_flex()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .children(offers.map(|(n, offer)| self.offer(id, n, offer.clone(), cx))),
+                    h_flex().flex_wrap().gap(px(8.)).children(
+                        offers.map(|(n, offer)| self.offer(id, n, offer.clone(), copy, cx)),
+                    ),
                 ))
             })
             .into_any_element()
@@ -103,12 +104,13 @@ impl Received {
         id: Id,
         n: usize,
         offer: Offer,
+        copy: (usize, bool),
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let words = match &offer {
             Offer::OpenLink(_) => "Open link",
-            Offer::Copy if self.plop.read(cx).copied == Some(id) => "Copied",
-            Offer::Copy => "Copy",
+            Offer::Copy(part) if self.plop.read(cx).copied == Some((id, *part)) => "Copied",
+            Offer::Copy(part) => present::copy_words(*part, copy.0, copy.1),
             Offer::OpenFolder => "Open folder",
             Offer::TryAgain => "Try again",
             Offer::Decline => "Don't receive",
@@ -122,11 +124,11 @@ impl Received {
                     .and_then(|s| s.transfers.iter().find(|t| t.id == id).cloned());
                 match (&offer, transfer) {
                     (Offer::OpenLink(link), _) => cx.open_url(link),
-                    (Offer::Copy, Some(transfer)) => plop.copy(&transfer, cx),
+                    (Offer::Copy(part), Some(transfer)) => plop.copy(&transfer, *part, cx),
                     (Offer::OpenFolder, Some(transfer)) => plop.open_folder_of(&transfer, cx),
                     (Offer::TryAgain, _) => plop.run_and_tell(Command::Retry { transfer: id }, cx),
                     (Offer::Decline, _) => plop.run_and_tell(Command::Decline { transfer: id }, cx),
-                    (Offer::Copy | Offer::OpenFolder, None) => {}
+                    (Offer::Copy(_) | Offer::OpenFolder, None) => {}
                 }
             });
         }))

@@ -7,7 +7,7 @@ use plop_core::{Device, Id, Notice, Snapshot, Transfer};
 use plop_os::toast::Toast;
 
 use crate::alarms::Alarm;
-use crate::present::{device_name, failure_words, files_words};
+use crate::present::{Part, are_photos, copy_words, device_name, failure_words, files_words};
 use crate::text::{count, links_within, plain, shorten, show};
 
 /// Arrivals closer together than this share one notification.
@@ -35,7 +35,7 @@ pub enum Click {
     /// Shows the devices, where a waiting one can be approved.
     Devices,
     Settings,
-    Copy(Id),
+    Copy(Id, Part),
     OpenLink(Id),
     OpenFolder(Id),
     /// Opens the folder that holds everything received.
@@ -48,7 +48,8 @@ impl Click {
             Self::Received => "received".into(),
             Self::Devices => "devices".into(),
             Self::Settings => "settings".into(),
-            Self::Copy(id) => format!("copy {id}"),
+            Self::Copy(id, Part::Text) => format!("copy {id}"),
+            Self::Copy(id, Part::Photos) => format!("photos {id}"),
             Self::OpenLink(id) => format!("link {id}"),
             Self::OpenFolder(id) => format!("folder {id}"),
             Self::OpenReceiveFolder => "received-files".into(),
@@ -61,7 +62,8 @@ impl Click {
         match (what, id.parse().ok()) {
             ("devices", _) => Self::Devices,
             ("settings", _) => Self::Settings,
-            ("copy", Some(id)) => Self::Copy(id),
+            ("copy", Some(id)) => Self::Copy(id, Part::Text),
+            ("photos", Some(id)) => Self::Copy(id, Part::Photos),
             ("link", Some(id)) => Self::OpenLink(id),
             ("folder", Some(id)) => Self::OpenFolder(id),
             ("received-files", _) => Self::OpenReceiveFolder,
@@ -275,7 +277,7 @@ fn single(transfer: &Transfer) -> Toast {
         let link = link(transfer);
         let is_link = link.as_deref() == Some(text);
         let title = format!("{} from {from}", if is_link { "Link" } else { "Message" });
-        let mut buttons = vec![("Copy", Click::Copy(id))];
+        let mut buttons = vec![("Copy", Click::Copy(id, Part::Text))];
         if link.is_some() {
             buttons.push(("Open link", Click::OpenLink(id)));
         }
@@ -290,12 +292,17 @@ fn single(transfer: &Transfer) -> Toast {
     }
     let names: Vec<String> = transfer.files.iter().map(|f| plain(&f.name)).collect();
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-    let mut buttons = vec![("Open folder", Click::OpenFolder(id))];
+    let mut buttons = Vec::new();
     let mut body = shorten(&names.join(", "), PREVIEW);
+    if are_photos(&transfer.files) {
+        let words = copy_words(Part::Photos, names.len(), text.is_empty());
+        buttons.push((words, Click::Copy(id, Part::Photos)));
+    }
     if !text.is_empty() {
-        buttons.push(("Copy text", Click::Copy(id)));
+        buttons.push(("Copy text", Click::Copy(id, Part::Text)));
         body = format!("{}\n{body}", preview(text));
     }
+    buttons.push(("Open folder", Click::OpenFolder(id)));
     toast(
         NEWS,
         tag(&id),
@@ -374,7 +381,8 @@ mod tests {
             Click::Received,
             Click::Devices,
             Click::Settings,
-            Click::Copy(id(1)),
+            Click::Copy(id(1), Part::Text),
+            Click::Copy(id(1), Part::Photos),
             Click::OpenLink(id(2)),
             Click::OpenFolder(id(3)),
             Click::OpenReceiveFolder,
@@ -411,7 +419,12 @@ mod tests {
 
         let both = single(&arrived(1, Some("Us"), &["a.jpg"]));
         assert_eq!(both.title, "1 photo from iPhone");
-        assert_eq!(labels(&both), ["Open folder", "Copy text"]);
+        assert_eq!(labels(&both), ["Copy photo", "Copy text", "Open folder"]);
+
+        let photo = single(&arrived(1, None, &["a.HEIC"]));
+        assert_eq!(labels(&photo), ["Copy", "Open folder"]);
+        let photos = single(&arrived(1, Some("Us"), &["a.jpg", "b.png"]));
+        assert_eq!(labels(&photos), ["Copy photos", "Copy text", "Open folder"]);
     }
 
     #[test]
