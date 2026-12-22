@@ -8,7 +8,7 @@ use plop_os::toast::Toast;
 
 use crate::alarms::Alarm;
 use crate::present::{device_name, failure_words, files_words};
-use crate::text::{count, plain, shorten, show};
+use crate::text::{count, links_within, plain, shorten, show};
 
 /// Arrivals closer together than this share one notification.
 const TOGETHER: Duration = Duration::from_secs(4);
@@ -18,8 +18,8 @@ const PREVIEW: usize = 200;
 const LONGEST_TITLE: usize = 120;
 const LONGEST_BODY: usize = 500;
 /// Windows shows about four lines of 50 characters. A link is offered only if it's surely seen
-/// whole, so it has to end within these lines and characters.
-const SEEN: (usize, usize) = (3, 120);
+/// whole, so it has to end within these lines of this many characters.
+const SEEN: (usize, usize) = (4, 40);
 
 // Groups of notifications that are withdrawn together.
 const NEWS: &str = "news";
@@ -223,7 +223,7 @@ pub fn stays_closed() -> Toast {
 
 /// The link a notification for this transfer opens, if it has one.
 pub fn link(transfer: &Transfer) -> Option<String> {
-    let mut shown = show(transfer.text.as_deref()?, SEEN.0, SEEN.1).links;
+    let mut shown = links_within(transfer.text.as_deref()?, SEEN.0, SEEN.1);
     shown.pop().filter(|_| shown.is_empty())
 }
 
@@ -422,9 +422,18 @@ mod tests {
             assert_eq!(link(&message).is_some(), labels(&shown).len() == 2);
             link(&message)
         };
-        let long = "a word or two ".repeat(9);
+        let long = "a word or two ".repeat(11);
         assert_eq!(offers_link(&format!("{long}https://a.example")), None);
-        assert_eq!(offers_link("1\n2\n3\n4\nhttps://a.example"), None);
+        for end in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let after = |lines| offers_link(&format!(".{}https://a.example", end.repeat(lines)));
+            assert!(after(3).is_some(), "{end:?}");
+            assert!(after(4).is_none(), "{end:?}");
+        }
+        // Lines that wrap count as often as they do.
+        let wrapped = "a word and another\n".repeat(2) + &"x".repeat(41);
+        assert_eq!(offers_link(&format!("{wrapped}\nhttps://a.example")), None);
+        let wide = "\u{1F986}".repeat(75);
+        assert_eq!(offers_link(&format!("{wide} https://a.example")), None);
         let endless = format!("https://a.example/{}", "x".repeat(200));
         assert_eq!(offers_link(&endless), None);
         assert_eq!(offers_link("https://a.example@evil.example"), None);

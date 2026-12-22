@@ -688,6 +688,8 @@ pub mod tests {
         let mut doubled = snapshot.clone();
         doubled.devices.push(device(0xab, "iPhone"));
         assert_eq!(device_name(&doubled, &id(0xab)), "iPhone (ABAB ABAB)");
+        doubled.devices[1].name = "iPhone\u{200b}".into();
+        assert_eq!(device_name(&doubled, &id(0xab)), "iPhone (ABAB ABAB)");
         assert_eq!(device_name(&doubled, &id(1)), "Desk");
         assert_eq!(files_words(&["a.JPG", "b.heic"]), "2 photos");
         assert_eq!(files_words(&["a.jpg", "b.pdf"]), "2 files");

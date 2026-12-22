@@ -9,10 +9,31 @@ fn turns_text(c: char) -> bool {
     matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
+/// Characters nobody sees, which would let two names look the same.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}' | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200d}' | '\u{2060}'..='\u{206f}' | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}'
+    )
+}
+
+fn ends_line(c: char) -> bool {
+    matches!(c, '\n'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Where the lines of a text end. A carriage return and a line feed are one end together.
+fn line_ends(text: &str) -> impl Iterator<Item = usize> {
+    text.char_indices()
+        .filter(|(at, c)| ends_line(*c) && !text[*at..].starts_with("\r\n"))
+        .map(|(at, _)| at)
+}
+
 /// A name from another device, made safe to show on one line.
 pub fn plain(name: &str) -> String {
     name.chars()
-        .filter(|c| !turns_text(*c))
+        .filter(|c| !turns_text(*c) && !is_invisible(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .trim()
@@ -48,7 +69,7 @@ pub fn show(text: &str, lines: usize, characters: usize) -> Shown {
     let text = text.trim();
     let ends = [
         text.char_indices().nth(characters).map(|(at, _)| at),
-        text.match_indices('\n').nth(lines - 1).map(|(at, _)| at),
+        line_ends(text).nth(lines - 1),
     ];
     let end = ends.into_iter().flatten().min();
     let safe = |part: &str| part.chars().filter(|c| !turns_text(*c)).collect::<String>();
@@ -78,6 +99,30 @@ pub fn show(text: &str, lines: usize, characters: usize) -> Shown {
             safe(if whole.len() > end / 2 { whole } else { shown }.trim_end())
         ),
     }
+}
+
+/// The web addresses that can be seen whole where `lines` lines fit, each with at least `width`
+/// characters.
+pub fn links_within(text: &str, lines: usize, width: usize) -> Vec<String> {
+    let text = text.trim();
+    let (mut line, mut column, mut before) = (1, 0, ' ');
+    let fits = text.chars().take_while(|c| {
+        if ends_line(*c) {
+            if (before, *c) != ('\r', '\n') {
+                (line, column) = (line + 1, 0);
+            }
+        } else {
+            // Other scripts and symbols can be twice as wide.
+            let wide = if c.is_ascii() { 1 } else { 2 };
+            column += wide;
+            if column > width {
+                (line, column) = (line + 1, wide);
+            }
+        }
+        before = *c;
+        line <= lines
+    });
+    show(text, lines, fits.count()).links
 }
 
 /// The web addresses in a text, in order. Only `http` and `https`: opening anything else could
@@ -219,6 +264,9 @@ mod tests {
     fn names_cannot_disguise_themselves() {
         assert_eq!(plain("photo\u{202e}gpj.exe"), "photogpj.exe");
         assert_eq!(plain(" two\nlines "), "two lines");
+        for hidden in ['\u{200b}', '\u{200d}', '\u{feff}', '\u{ad}', '\u{fe0f}'] {
+            assert_eq!(plain(&format!("iPh{hidden}one{hidden}")), "iPhone");
+        }
     }
 
     #[test]
@@ -228,6 +276,11 @@ mod tests {
         assert_eq!(show("one\ntwo\nthree", 2, 20).text, "one\ntwo…");
         assert_eq!(show("ääääää", 2, 4).text, "ääää…");
         assert_eq!(show("a\u{202e}b", 2, 4).text, "ab");
+
+        for end in ["\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let text = ["one", "two", "three"].join(end);
+            assert_eq!(show(&text, 2, 20).text, format!("one{end}two…"));
+        }
 
         let huge = "a line\n".repeat(87_000);
         assert_eq!(show(&huge, 6, 400).text.lines().count(), 6);
