@@ -4,7 +4,7 @@ mod common;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use common::{CHUNK, Desk, Phone, noise, until};
 use plop_core::{Command, Direction, Notice, TransferState, Trouble};
@@ -561,6 +561,36 @@ async fn chunks_lost_after_reporting_them_end_the_transfer() {
     std::fs::remove_dir_all(desk.received()).unwrap();
     desk.start();
     fails(&server, &mut desk, &parcel, "chunks_lost").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_the_server_lost_ends_the_transfer() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let content = noise(3 * CHUNK as usize, 9);
+    let parcel = phone.pack(&desk, None, &[("a.bin", &content)]);
+    let missed = Arc::new(AtomicBool::new(false));
+    let miss = missed.clone();
+    server.judge(move |request| {
+        if request.starts_with("GET") && request.ends_with("chunks/1") {
+            miss.store(true, Ordering::SeqCst);
+            return Verdict::RefuseFor(404, "not_found", 1);
+        }
+        Verdict::Pass
+    });
+    phone.create(&parcel);
+    phone.upload(&parcel, [0, 1, 2]);
+    until(|| missed.load(Ordering::SeqCst)).await;
+    // Without news of it, only the next request tells.
+    server.judge(|request| match request.rsplit('/').nth(1) {
+        Some("chunks") => Verdict::Refuse(409, "wrong_state"),
+        _ => Verdict::Pass,
+    });
+    server.end_transfer(&parcel.id, "failed", Some("content_lost"));
+    let failed = desk.until_state(&parcel.id, TransferState::Failed).await;
+    assert_eq!(failed.reason.as_deref(), Some("content_lost"));
+    assert_eq!(failed.trouble, None);
+    assert!(desk.has_no_leftovers());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -51,6 +51,7 @@ impl From<Error> for Stop {
                     Self::Wait(Trouble::ServerBusy, wait)
                 }
                 Code::QuotaFull => Self::Wait(Trouble::QuotaFull, wait),
+                Code::WrongState => Self::Changed,
                 _ => Self::Error(error),
             },
             Error::Disk { path, source } => Self::Wait(disk_trouble(path, &source), None),
