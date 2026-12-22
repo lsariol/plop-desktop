@@ -3,8 +3,9 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::radio::{Radio, RadioGroup};
@@ -209,37 +210,52 @@ impl Ask {
             .gap(px(16.))
             .child(big(format!("Remove {name}?"), 21.))
             .child(div().line_height(px(22.)).child(words))
-            .children(removal.lost.iter().map(|(lost, choice)| {
-                let id = lost.id;
+            .child(
                 v_flex()
-                    .p(px(14.))
-                    .gap(px(10.))
-                    .rounded(px(12.))
-                    .bg(color(p.field))
-                    .child(v_flex().child(strong(plain(&lost.name))).child(soft(
-                        present::approved_by(&snapshot, &lost.approved_by).unwrap_or_default(),
-                        cx,
-                    )))
-                    .child(
-                        RadioGroup::horizontal(gpui::SharedString::from(format!("choice {id}")))
-                            .child(Radio::new("keep").label("Keep"))
-                            .child(Radio::new("remove").label("Remove too"))
-                            .selected_index(choice.map(|c| usize::from(c == Choice::Remove)))
-                            .on_change(cx.listener(move |this, chosen: &usize, _, cx| {
-                                let choice = match chosen {
-                                    0 => Choice::Keep,
-                                    _ => Choice::Remove,
-                                };
-                                this.error = None;
-                                this.plop.update(cx, |plop, cx| {
-                                    if let Some(Asking::Remove(removal)) = &mut plop.asking {
-                                        removal.choose(&id, choice);
-                                    }
-                                    cx.notify();
-                                });
-                            })),
-                    )
-            }))
+                    .id("lost")
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .gap(px(12.))
+                    .children(removal.lost.iter().map(|(lost, choice)| {
+                        let id = lost.id;
+                        v_flex()
+                            .p(px(14.))
+                            .gap(px(10.))
+                            .rounded(px(12.))
+                            .bg(color(p.field))
+                            .child(
+                                v_flex().child(strong(plain(&lost.name))).child(soft(
+                                    present::approved_by(&snapshot, &lost.approved_by)
+                                        .unwrap_or_default(),
+                                    cx,
+                                )),
+                            )
+                            .child(
+                                RadioGroup::horizontal(gpui::SharedString::from(format!(
+                                    "choice {id}"
+                                )))
+                                .child(Radio::new("keep").label("Keep"))
+                                .child(Radio::new("remove").label("Remove too"))
+                                .selected_index(choice.map(|c| usize::from(c == Choice::Remove)))
+                                .on_change(cx.listener(
+                                    move |this, chosen: &usize, _, cx| {
+                                        let choice = match chosen {
+                                            0 => Choice::Keep,
+                                            _ => Choice::Remove,
+                                        };
+                                        this.error = None;
+                                        this.plop.update(cx, |plop, cx| {
+                                            if let Some(Asking::Remove(removal)) = &mut plop.asking
+                                            {
+                                                removal.choose(&id, choice);
+                                            }
+                                            cx.notify();
+                                        });
+                                    },
+                                )),
+                            )
+                    })),
+            )
             .child(self.buttons("Cancel", "Remove", Self::remove, cx))
             .into_any_element()
     }
