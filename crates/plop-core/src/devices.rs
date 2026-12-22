@@ -210,7 +210,7 @@ pub(crate) fn lost_devices(session: &Session, lost: &HashSet<Id>) -> Vec<LostDev
     let known = session.known();
     let name = |id: &Id| {
         let device = known.devices.iter().find(|d| d.id == *id);
-        device.map_or_else(|| id.to_string(), |d| d.name.clone())
+        device.map_or_else(|| id.short(), |d| d.name.clone())
     };
     let mut lost: Vec<LostDevice> = lost
         .iter()

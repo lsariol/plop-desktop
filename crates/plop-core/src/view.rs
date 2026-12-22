@@ -366,7 +366,7 @@ pub enum Connection {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
     pub id: Id,
-    /// The server chooses what name is shown, so screens about trust also show part of the ID.
+    /// The server chooses what name is shown, so screens about trust also show `id.short()`.
     pub name: String,
     pub kind: String,
     pub platform: String,
