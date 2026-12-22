@@ -215,6 +215,14 @@ impl Desk {
         !self.received().join(".plop-partial").exists()
     }
 
+    /// The folder a transfer's files are in until it's complete.
+    pub fn partial(&self, id: &Id) -> PathBuf {
+        let name = id.0.map(|b| format!("{b:02x}")).concat();
+        let all = std::fs::read_dir(self.received().join(".plop-partial")).unwrap();
+        let mut folders = all.map(|own| own.unwrap().path().join(&name));
+        folders.find(|f| f.is_dir()).expect("it's being received")
+    }
+
     pub fn file(&self, name: &str, content: &[u8]) -> PathBuf {
         let path = self.folder.0.join(name);
         std::fs::write(&path, content).unwrap();

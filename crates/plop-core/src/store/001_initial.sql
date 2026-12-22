@@ -64,7 +64,7 @@ CREATE INDEX transfers_unsettled ON transfers (id) WHERE settled = 0;
 CREATE TABLE files (
     transfer    BLOB NOT NULL REFERENCES transfers (id),
     position    INTEGER NOT NULL,
-    name        TEXT NOT NULL, -- as the sender named it
+    name        TEXT NOT NULL, -- on this PC's disk
     size        INTEGER NOT NULL,
     media_type  TEXT,
     modified_at INTEGER,

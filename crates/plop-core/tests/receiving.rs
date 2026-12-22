@@ -128,14 +128,7 @@ async fn a_restart_goes_on_where_it_stopped() {
     assert!(fetched > 0);
 
     // Someone damaged one of the pieces while Plop was closed.
-    let partial = std::fs::read_dir(desk.received().join(".plop-partial"));
-    let file = partial
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
-        .join("a.bin");
+    let file = desk.partial(&id).join("a.bin");
     let mut bytes = std::fs::read(&file).unwrap();
     bytes[CHUNK as usize + 5] ^= 1;
     std::fs::write(&file, bytes).unwrap();
@@ -387,10 +380,8 @@ async fn hostile_names_stay_inside_the_folder() {
         assert_eq!(read(&folder, name), content);
     }
     assert_eq!(std::fs::read_dir(&folder).unwrap().count(), names.len());
-    assert_eq!(
-        done.files[0].name, files[0].0,
-        "the history keeps the sender's name"
-    );
+    let shown: Vec<&str> = done.files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(shown, names, "what's shown is what's on disk");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -679,4 +670,147 @@ async fn a_replaced_key_still_opens_what_was_sealed_to_the_old_one() {
     let secrets: Arc<dyn plop_core::SecretStore> = desk.options.secrets.clone();
     until(|| secrets.load("keys").unwrap().unwrap().len() == 33 + 40).await;
     assert_eq!(desk.identity().key_no(), 2);
+}
+
+/// Sends two files whose names could be one file, with a restart in between, and expects both.
+async fn two_files_stay_two(first: &str, second: &str) {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let contents = [noise(2 * CHUNK as usize, 30), noise(2 * CHUNK as usize, 31)];
+    let files: [(&str, &[u8]); 2] = [(first, &contents[0]), (second, &contents[1])];
+    let parcel = phone.pack(&desk, None, &files);
+    phone.create(&parcel);
+    phone.upload(&parcel, [0, 2]);
+    until(|| server.transfer(&parcel.id).unwrap()["received"] == 2).await;
+    desk.stop();
+    // One of them has to be made again.
+    let begun = std::fs::read_dir(desk.partial(&parcel.id)).unwrap();
+    let mut begun: Vec<_> = begun.map(|f| f.unwrap().path()).collect();
+    begun.sort();
+    assert_eq!(begun.len(), 2, "{begun:?}");
+    std::fs::remove_file(&begun[0]).unwrap();
+    desk.start();
+    phone.upload(&parcel, [1, 3]);
+    phone.complete(&parcel);
+    let done = desk.until_state(&parcel.id, TransferState::Delivered).await;
+    for (file, content) in done.files.iter().zip(&contents) {
+        let path = file.path.as_ref().unwrap();
+        assert!(path.ends_with(&file.name));
+        assert_eq!(std::fs::read(path).unwrap(), *content, "{}", file.name);
+    }
+    let saved = std::fs::read_dir(done.folder.unwrap()).unwrap();
+    assert_eq!(saved.count(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cut_names_dont_become_one_file() {
+    let long = "a".repeat(199);
+    two_files_stay_two(&format!("{long}.{}", "b".repeat(50)), &long).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_that_is_anothers_short_name_gets_its_own_file() {
+    two_files_stay_two("long file name.txt", "LONGFI~1.TXT").await;
+    two_files_stay_two("LONGFI~1.TXT", "long file name.txt").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_disappears_is_received_again() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let content = noise(2 * CHUNK as usize, 32);
+    let parcel = phone.pack(&desk, Some("text"), &[("a.exe", &content), ("b.txt", b"b")]);
+    phone.create(&parcel);
+    phone.upload(&parcel, 0..3);
+    until(|| server.transfer(&parcel.id).unwrap()["received"] == 3).await;
+    std::fs::remove_file(desk.partial(&parcel.id).join("a.exe")).unwrap();
+    phone.complete(&parcel);
+    let done = desk.until_state(&parcel.id, TransferState::Delivered).await;
+    let folder = done.folder.unwrap();
+    assert_eq!(read(&folder, "a.exe"), content);
+    assert_eq!(read(&folder, "b.txt"), b"b");
+    assert_eq!(read(&folder, "message.txt"), b"text");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_keeps_disappearing_ends_the_transfer() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let parcel = phone.pack(&desk, None, &[("a.exe", &noise(CHUNK as usize, 33))]);
+    phone.create(&parcel);
+    phone.upload(&parcel, [0]);
+    until(|| server.transfer(&parcel.id).unwrap()["received"] == 1).await;
+    // Gone each time just before the transfer would be moved into place.
+    let scanned = desk.partial(&parcel.id).join("a.exe");
+    server.judge(move |request| {
+        if request == "GET devices" {
+            let _ = std::fs::remove_file(&scanned);
+        }
+        Verdict::Pass
+    });
+    phone.complete(&parcel);
+    let mut explained = 0;
+    while let Some(event) = desk.events.next().await {
+        let plop_core::Event::Transfer(transfer) = event else {
+            continue;
+        };
+        if let Some(Trouble::Other { message }) = &transfer.trouble {
+            explained += usize::from(message.contains("removed \"a.exe\""));
+        }
+        if transfer.state.is_finished() {
+            break;
+        }
+    }
+    assert_eq!(explained, 2, "before each new try");
+    fails(&server, &mut desk, &parcel, "chunks_lost").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_move_that_isnt_flushed_isnt_reported() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let parcel = phone.pack(&desk, None, &[("a.bin", b"content")]);
+    phone.create(&parcel);
+    phone.upload(&parcel, [0]);
+    until(|| server.transfer(&parcel.id).unwrap()["received"] == 1).await;
+    // Nothing can flush a file that can't be written.
+    let set_read_only = |file: &Path, on: bool| {
+        let mut permissions = std::fs::metadata(file).unwrap().permissions();
+        permissions.set_readonly(on);
+        std::fs::set_permissions(file, permissions).unwrap();
+    };
+    set_read_only(&desk.partial(&parcel.id).join("a.bin"), true);
+    phone.complete(&parcel);
+    let in_the_way = |t: &plop_core::Transfer| t.trouble.is_some();
+    let waiting = desk.until_transfer(&parcel.id, "trouble", in_the_way).await;
+    assert_eq!(waiting.state, TransferState::Saving);
+    let Some(Trouble::FileLocked { path }) = waiting.trouble else {
+        panic!("{waiting:?}")
+    };
+    assert_eq!(server.transfer(&parcel.id).unwrap()["state"], "ready");
+    set_read_only(&path, false);
+    let done = desk.until_state(&parcel.id, TransferState::Delivered).await;
+    assert_eq!(read(&done.folder.unwrap(), "a.bin"), b"content");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_plops_can_share_a_receive_folder() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let content = noise(3 * CHUNK as usize, 34);
+    let parcel = phone.pack(&desk, None, &[("a.bin", &content)]);
+    phone.create(&parcel);
+    phone.upload(&parcel, [0, 1]);
+    let id = parcel.id;
+    until(|| server.transfer(&id).unwrap()["received"] == 2).await;
+
+    let shared = desk.received().to_owned();
+    let other_server = FakeServer::start().await;
+    let mut other = Desk::with(|o| o.receive_folder = shared);
+    other.register(&other_server).await;
+    phone.upload(&parcel, [2]);
+    phone.complete(&parcel);
+    let done = desk.until_state(&id, TransferState::Delivered).await;
+    assert_eq!(read(&done.folder.unwrap(), "a.bin"), content);
+    assert_eq!(server.count(&format!("GET transfers/{id}/chunks/0")), 1);
 }

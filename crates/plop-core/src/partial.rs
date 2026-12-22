@@ -1,8 +1,10 @@
 //! What a transfer being received looks like on disk.
 //!
 //! Its files are made in a hidden folder on the drive where they will stay. That folder moves into
-//! place in one step, once everything in it was checked.
+//! place in one step, once everything in it was checked. Each Plop has its own folder for these,
+//! since several may share a receive folder: other accounts of this PC, or a synced one's others.
 
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::fs::FileExt;
@@ -21,7 +23,7 @@ use crate::store::StoredTransfer;
 use crate::transfers::Stop;
 use crate::view::{Notice, TransferState, Trouble};
 
-/// Holds transfers that aren't complete, one folder each.
+/// Holds a folder for each Plop, with one in it for each transfer that isn't complete.
 const PARTIAL: &str = ".plop-partial";
 const MESSAGE: &str = "message.txt";
 /// Left free on the drive, so receiving never fills it to the last byte.
@@ -53,14 +55,16 @@ pub(crate) fn remove_partial(folder: &Path) -> Result<()> {
         Err(error) if !is_absent(&error) => return Err(Error::disk(folder)(error)),
         _ => {}
     }
-    // Goes too when this was the last one.
-    let _ = folder.parent().map(fs::remove_dir);
+    // These go too when this was the last one.
+    for above in folder.ancestors().skip(1).take(2) {
+        let _ = fs::remove_dir(above);
+    }
     Ok(())
 }
 
 /// Removes what's left of transfers that are over, after a sign-in ended in the middle of one.
 pub(crate) fn sweep(core: &Core) -> Result<()> {
-    let Ok(folders) = fs::read_dir(core.receive_folder().join(PARTIAL)) else {
+    let Ok(folders) = fs::read_dir(core.receive_folder().join(PARTIAL).join(&core.partials)) else {
         return Ok(());
     };
     let found: Vec<PathBuf> = folders.flatten().map(|f| f.path()).collect();
@@ -68,7 +72,7 @@ pub(crate) fn sweep(core: &Core) -> Result<()> {
     let root = core.receive_folder();
     let in_use: Vec<PathBuf> = unsettled
         .iter()
-        .map(|(id, _)| partial_folder(&root, id))
+        .map(|(id, _)| partial_folder(core, &root, id))
         .collect();
     for folder in found.iter().filter(|f| !in_use.contains(f)) {
         remove_partial(folder)?;
@@ -76,12 +80,12 @@ pub(crate) fn sweep(core: &Core) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn partial_folder(root: &Path, id: &Id) -> PathBuf {
-    root.join(PARTIAL).join(hex(&id.0))
+pub(crate) fn partial_folder(core: &Core, root: &Path, id: &Id) -> PathBuf {
+    root.join(PARTIAL).join(&core.partials).join(hex(&id.0))
 }
 
 /// The ID so that it stays unique where upper and lower case are the same.
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -94,6 +98,7 @@ fn is_absent(error: &io::Error) -> bool {
 
 /// A transfer's files while they're being received.
 pub(crate) struct Partial {
+    root: PathBuf,
     folder: PathBuf,
     names: Vec<String>,
     files: Vec<File>,
@@ -104,16 +109,19 @@ pub(crate) struct Partial {
 }
 
 impl Partial {
-    /// Makes the files, or opens the ones an interrupted run left. Also returns the files that
-    /// had to be made anew.
+    /// Makes the files, or opens the ones an earlier run left if it `began`. Also returns the
+    /// files that had to be made anew.
     fn open(
         core: &Core,
-        root: &Path,
-        id: &Id,
+        root: PathBuf,
+        known: &StoredTransfer,
         content: Content,
+        began: bool,
     ) -> Result<(Self, Vec<bool>), Stop> {
-        let folder = partial_folder(root, id);
-        let names = file_names(&content.manifest);
+        let id = &known.view.id;
+        let folder = partial_folder(core, &root, id);
+        let recorded = known.view.files.iter().map(|f| f.name.clone());
+        let mut names: Vec<String> = recorded.collect();
         let sizes = content.manifest.files.iter().map(|f| f.size);
         let on_disk = |name| fs::metadata(folder.join(name)).map_or(0, |m| m.len());
         let needed: u64 = names
@@ -123,44 +131,68 @@ impl Partial {
             .sum();
         let missing = |error| {
             tracing::warn!(err = %error, "the receive folder can't be used");
-            Stop::Wait(
-                Trouble::FolderMissing {
-                    folder: root.to_owned(),
-                },
-                None,
-            )
+            let folder = root.clone();
+            Stop::Wait(Trouble::FolderMissing { folder }, None)
         };
-        let free = (core.options.free_space)(root).map_err(missing)?;
+        let free = (core.options.free_space)(&root).map_err(missing)?;
         if needed > 0 && free < needed.saturating_add(SPARE_SPACE) {
             return Err(Stop::Wait(Trouble::DiskFull { needed, free }, None));
+        }
+        if !began {
+            remove_partial(&folder)?;
         }
         fs::create_dir_all(&folder).map_err(Error::disk(&folder))?;
         let _ = plop_os::hide(&root.join(PARTIAL));
 
+        let there = keep_only(&folder, &names).map_err(Error::disk(&folder))?;
+        let mut taken = Names::default();
+        if has_message(&content.manifest) {
+            taken.claim(MESSAGE);
+            let path = folder.join(MESSAGE);
+            let make = File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path);
+            make.map_err(Error::disk(&path))?;
+        }
+        names.iter().for_each(|name| drop(taken.claim(name)));
         let mut files = Vec::with_capacity(names.len());
         let mut anew = Vec::with_capacity(names.len());
-        for (name, entry) in names.iter().zip(&content.manifest.files) {
-            let path = folder.join(name);
-            let open = || {
-                let file = File::options()
+        let mut renamed = false;
+        for (name, entry) in names.iter_mut().zip(&content.manifest.files) {
+            let file = if there.contains(name) {
+                File::options()
                     .read(true)
                     .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&path)?;
-                let is_new = file.metadata()?.len() != entry.size;
+                    .open(folder.join(&name))
+            } else {
+                let (made, file) = make_file(&folder, name, &mut taken);
+                renamed |= made != *name;
+                *name = made;
+                file
+            };
+            let open = || {
+                let file = file?;
+                let is_new = !there.contains(name) || file.metadata()?.len() != entry.size;
                 if is_new {
                     file.set_len(entry.size)?;
                 }
                 Ok((file, is_new))
             };
-            let (file, is_new) = open().map_err(Error::disk(&path))?;
+            let (file, is_new) = open().map_err(Error::disk(&folder.join(&name)))?;
             files.push(file);
             anew.push(is_new);
+        }
+        if renamed {
+            // Before any piece is recorded, so what's recorded is always in the file of that name.
+            core.store.set_names(id, &names)?;
+            core.show(id)?;
         }
         let partial = Self {
             unflushed: files.iter().map(|_| AtomicBool::new(false)).collect(),
             first_chunks: content.manifest.first_chunks(),
+            root,
             folder,
             names,
             files,
@@ -191,17 +223,19 @@ impl Partial {
         );
         let data = data.map_err(wrong)?;
         let file = piece.place.file as usize;
-        self.unflushed[file].store(true, Ordering::Relaxed);
         write_at(&self.files[file], &data, piece.offset).map_err(Error::disk(&self.path(file)))?;
+        // Only now: a flush in between would leave out what was written after it.
+        self.unflushed[file].store(true, Ordering::Release);
         Ok((piece_hash(&data), piece.size))
     }
 
     pub fn flush(&self) -> Result<()> {
         for (at, unflushed) in self.unflushed.iter().enumerate() {
-            if unflushed.swap(false, Ordering::Relaxed) {
-                self.files[at]
-                    .sync_data()
-                    .map_err(Error::disk(&self.path(at)))?;
+            if unflushed.swap(false, Ordering::Acquire)
+                && let Err(error) = self.files[at].sync_data()
+            {
+                unflushed.store(true, Ordering::Release);
+                return Err(Error::disk(&self.path(at))(error));
             }
         }
         Ok(())
@@ -227,8 +261,39 @@ impl Partial {
     }
 }
 
+/// Removes whatever else is in a transfer's folder, and returns which of its files are there.
+///
+/// What the folder lists is compared, since opening a file by its name can open another one:
+/// "LONGFI~1.TXT" may also be the short name of "long file name.txt".
+fn keep_only(folder: &Path, names: &[String]) -> io::Result<HashSet<String>> {
+    let mut there = HashSet::new();
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        match entry.file_name().into_string() {
+            Ok(name) if name == MESSAGE => {}
+            Ok(name) if names.contains(&name) => _ = there.insert(name),
+            _ if entry.file_type()?.is_dir() => fs::remove_dir_all(entry.path())?,
+            _ => fs::remove_file(entry.path())?,
+        }
+    }
+    Ok(there)
+}
+
+/// Makes a file, under the next free name if this one leads to a file that's there already.
+fn make_file(folder: &Path, name: &str, taken: &mut Names) -> (String, io::Result<File>) {
+    let mut name = name.to_owned();
+    loop {
+        let mut new = File::options();
+        let new = new.read(true).write(true).create_new(true);
+        match new.open(folder.join(&name)) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => name = taken.claim(&name),
+            made => return (name, made),
+        }
+    }
+}
+
 /// Safe, unique names for the files. The message's own name is taken first.
-fn file_names(manifest: &Manifest) -> Vec<String> {
+pub(crate) fn file_names(manifest: &Manifest) -> Vec<String> {
     let mut names = Names::default();
     if has_message(manifest) {
         names.claim(MESSAGE);
@@ -269,25 +334,25 @@ pub(crate) fn read_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io
 /// Chooses the drive, makes or reopens the files, and forgets pieces that aren't in them.
 pub(crate) fn prepare(
     core: &Core,
-    id: &Id,
-    old_root: Option<PathBuf>,
+    known: &StoredTransfer,
     content: Content,
     check: bool,
 ) -> Result<Partial, Stop> {
-    let chosen = core.receive_folder();
+    let id = &known.view.id;
     // A transfer stays where it began, unless that's gone and the person chose another folder.
-    let root = match old_root {
-        Some(old) if partial_folder(&old, id).is_dir() => old,
-        _ => chosen,
+    let root = match &known.root {
+        Some(old) if partial_folder(core, old, id).is_dir() => old.clone(),
+        _ => core.receive_folder(),
     };
     if let Err(error) = fs::create_dir_all(&root) {
         tracing::warn!(err = %error, "the receive folder can't be made");
         return Err(Stop::Wait(Trouble::FolderMissing { folder: root }, None));
     }
     core.store.set_root(id, &root)?;
-    let (partial, anew) = Partial::open(core, &root, id, content)?;
+    let pieces = core.store.pieces(id)?;
+    let (partial, anew) = Partial::open(core, root, known, content, !pieces.is_empty())?;
     if check || anew.contains(&true) {
-        let damaged = partial.damaged(&core.store.pieces(id)?, &anew)?;
+        let damaged = partial.damaged(&pieces, &anew)?;
         core.store.remove_pieces(id, &damaged)?;
     }
     Ok(partial)
@@ -296,15 +361,27 @@ pub(crate) fn prepare(
 /// Puts the last touches on a complete transfer and moves it into place.
 pub(crate) fn finish_files(core: &Core, id: &Id, partial: Arc<Partial>) -> Result<(), Stop> {
     let manifest = &partial.content.manifest;
-    if has_message(manifest) {
-        let path = partial.folder.join(MESSAGE);
-        let text = manifest.text.as_deref().unwrap_or_default();
+    let staged = Staged {
+        folder: partial.folder.clone(),
+        text: manifest.text.clone().filter(|t| !t.is_empty()),
+        files: partial
+            .names
+            .iter()
+            .cloned()
+            .zip(manifest.files.iter().map(|f| f.size))
+            .collect(),
+    };
+    if let Some(text) = &staged.text {
+        let path = staged.folder.join(MESSAGE);
         let write = || {
             fs::write(&path, text)?;
             File::options().write(true).open(&path)?.sync_all()
         };
         write().map_err(Error::disk(&path))?;
     }
+    partial.flush()?;
+    // Before marking, which would make an empty file where one is gone.
+    staged.check()?;
     for at in 0..partial.names.len() {
         let mut mark = partial.path(at).into_os_string();
         mark.push(":Zone.Identifier");
@@ -313,17 +390,11 @@ pub(crate) fn finish_files(core: &Core, id: &Id, partial: Arc<Partial>) -> Resul
             tracing::debug!(err = %error, "a file couldn't be marked as received");
         }
     }
-    let root = partial
-        .folder
-        .ancestors()
-        .nth(2)
-        .expect("the partial folder is two below the receive folder");
-    let folder = free_folder(&delivery_folder(root, id));
+    let folder = free_folder(&delivery_folder(&partial.root, id));
     if !core.store.begin_saving(id, &folder, &partial.names)? {
         return Err(Stop::Changed);
     }
     core.show(id)?;
-    let staged = partial.folder.clone();
     // Windows doesn't move a folder with open files in it.
     drop(partial);
     move_into_place(core, id, &staged, &folder)
@@ -336,35 +407,92 @@ pub(crate) fn resume_saving(core: &Core, known: &StoredTransfer) -> Result<(), S
     let (Some(root), Some(folder)) = (&known.root, folder) else {
         return Err(Stop::Changed);
     };
-    let staged = partial_folder(root, &id);
-    if staged.is_dir() {
+    let staged = Staged {
+        folder: partial_folder(core, root, &id),
+        text: known.view.text.clone().filter(|t| !t.is_empty()),
+        files: known
+            .view
+            .files
+            .iter()
+            .map(|f| (f.name.clone(), f.size))
+            .collect(),
+    };
+    if staged.folder.is_dir() {
         if !folder.exists() {
             return move_into_place(core, &id, &staged, &folder);
         }
         // Something else took the name. Receiving again finds everything already here.
     } else if folder.is_dir() {
-        return saved(core, &id);
+        return arrived(core, &id, &folder);
     } else if !root.is_dir() {
         let folder = root.clone();
         return Err(Stop::Wait(Trouble::FolderMissing { folder }, None));
     }
-    let (saving, receiving) = (TransferState::Saving, TransferState::Receiving);
-    core.store.advance(&id, saving, receiving)?;
+    receive_again(core, &id)?;
     Err(Stop::Changed)
 }
 
-fn move_into_place(core: &Core, id: &Id, staged: &Path, folder: &Path) -> Result<(), Stop> {
+fn receive_again(core: &Core, id: &Id) -> Result<bool> {
+    core.store
+        .advance(id, TransferState::Saving, TransferState::Receiving)
+}
+
+/// A complete transfer that hasn't been moved into place yet.
+struct Staged {
+    folder: PathBuf,
+    text: Option<String>,
+    files: Vec<(String, u64)>,
+}
+
+impl Staged {
+    /// Makes sure that nothing took a file away, as virus scanners do.
+    fn check(&self) -> Result<(), Stop> {
+        let message = self.text.iter().map(|t| (MESSAGE, t.len() as u64));
+        let files = self.files.iter().map(|(name, size)| (name.as_str(), *size));
+        for (name, size) in message.chain(files) {
+            let path = self.folder.join(name);
+            match fs::metadata(&path) {
+                Ok(found) if found.is_file() && found.len() == size => {}
+                Err(error) if !is_absent(&error) => return Err(Error::disk(&path)(error).into()),
+                _ => return Err(Stop::Vanished(path)),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn move_into_place(core: &Core, id: &Id, staged: &Staged, folder: &Path) -> Result<(), Stop> {
     let day = folder.parent().unwrap_or(folder);
     fs::create_dir_all(day).map_err(Error::disk(day))?;
-    fs::rename(staged, folder).map_err(Error::disk(folder))?;
-    // Flushing any file also flushes the move itself, which the record below relies on.
-    if let Some(file) = fs::read_dir(folder).ok().and_then(|mut f| f.next()) {
-        let flushed = file.and_then(|f| File::options().write(true).open(f.path())?.sync_all());
-        if let Err(error) = flushed {
-            tracing::debug!(err = %error, "a saved file couldn't be flushed again");
+    if let Err(stop) = staged.check() {
+        if matches!(stop, Stop::Vanished(_)) {
+            receive_again(core, id)?;
+        }
+        return Err(stop);
+    }
+    fs::rename(&staged.folder, folder).map_err(Error::disk(folder))?;
+    remove_partial(&staged.folder)?;
+    arrived(core, id, folder)
+}
+
+/// Records a transfer that's in its place, once the move itself is on disk: flushing any file
+/// flushes that too.
+fn arrived(core: &Core, id: &Id, folder: &Path) -> Result<(), Stop> {
+    let mut flushed = Err(Stop::Vanished(folder.to_owned()));
+    for file in fs::read_dir(folder).map_err(Error::disk(folder))?.flatten() {
+        let path = file.path();
+        let file = File::options().write(true).open(&path);
+        flushed = file
+            .and_then(|f| f.sync_all())
+            .map_err(|e| Error::disk(&path)(e).into());
+        if flushed.is_ok() {
+            break;
         }
     }
-    let _ = staged.parent().map(fs::remove_dir);
+    if matches!(flushed, Err(Stop::Vanished(_))) {
+        receive_again(core, id)?;
+    }
+    flushed?;
     saved(core, id)
 }
 
@@ -397,4 +525,65 @@ fn free_folder(folder: &Path) -> PathBuf {
         .chain(numbered)
         .find(|candidate| !candidate.exists())
         .expect("the numbers don't run out")
+}
+
+#[cfg(test)]
+mod tests {
+    use plop_protocol::{Codec, ContentKey, FileEntry, encode_piece};
+
+    use super::*;
+
+    #[test]
+    fn a_file_counts_as_unflushed_only_once_the_piece_is_in_it() {
+        const SIZE: usize = 16 << 20;
+        let folder = std::env::temp_dir().join(format!("plop-test-flush-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let sealer = Sealer::new(Id::random(), &ContentKey::random());
+        let manifest = Manifest {
+            v: 1,
+            created_at: 1,
+            text: None,
+            tags: vec![],
+            chunk_size: SIZE as u64,
+            files: vec![FileEntry {
+                name: "a".into(),
+                size: SIZE as u64,
+                media_type: None,
+                modified_at: None,
+            }],
+        };
+        let (_, file) = make_file(&folder, "a", &mut Names::default());
+        let partial = Partial {
+            root: folder.clone(),
+            folder: folder.clone(),
+            names: vec!["a".into()],
+            files: vec![file.unwrap()],
+            unflushed: vec![AtomicBool::new(false)],
+            first_chunks: manifest.first_chunks(),
+            content: Content {
+                sealer,
+                manifest,
+                manifest_hash: plop_protocol::Fixed([0; 32]),
+            },
+        };
+        let coded = encode_piece(Codec::Zstd, &vec![7; SIZE]);
+        let sealed = partial
+            .content
+            .sealer
+            .seal_chunk(&partial.piece(0).place, &coded);
+        std::thread::scope(|scope| {
+            let writing = scope.spawn(|| partial.write(0, sealed).is_ok());
+            while !partial.unflushed[0].load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            let mut end = [0];
+            let there = read_at(&partial.files[0], &mut end, SIZE as u64 - 1);
+            assert!(writing.join().unwrap());
+            assert!(there.unwrap() && end == [7], "marked before it was written");
+        });
+        partial.flush().unwrap();
+        assert!(!partial.unflushed[0].load(Ordering::Acquire));
+        drop(partial);
+        fs::remove_dir_all(&folder).unwrap();
+    }
 }

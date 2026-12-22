@@ -20,12 +20,12 @@ pub(crate) fn safe_name(name: &str) -> String {
     let trimmed = replaced
         .trim_end_matches(['.', ' '])
         .trim_start_matches(' ');
-    let name = match trimmed {
+    // Last, since cutting a long name can leave any of these.
+    match shorten(trimmed).as_str() {
         "" => "file".to_owned(),
         name if is_reserved(name) => format!("_{name}"),
         name => name.to_owned(),
-    };
-    shorten(name)
+    }
 }
 
 /// Characters Windows refuses, and those that make a name look like another one, such as the
@@ -58,16 +58,18 @@ fn split_extension(name: &str) -> (&str, &str) {
     }
 }
 
-fn shorten(name: String) -> String {
+fn shorten(name: &str) -> String {
     if name.len() <= MAX_NAME_BYTES {
-        return name;
+        return name.to_owned();
     }
-    let (stem, extension) = split_extension(&name);
+    let (stem, extension) = split_extension(name);
     let mut end = MAX_NAME_BYTES - extension.len();
     while !stem.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}{extension}", stem[..end].trim_end())
+    // Windows drops a dot or space at the end, which could make it another file's name.
+    let stem = stem[..end].trim_end_matches(['.', ' ']);
+    format!("{stem}{extension}")
 }
 
 /// Hands out names that are unique ignoring case, as Windows compares them.
@@ -125,6 +127,17 @@ mod tests {
         assert!(name.len() <= MAX_NAME_BYTES && name.starts_with('é') && name.ends_with(".jpg"));
         let name = safe_name(&format!("a.{}", "x".repeat(300)));
         assert_eq!(name.len(), MAX_NAME_BYTES);
+    }
+
+    #[test]
+    fn a_cut_name_is_still_safe() {
+        let long = "a".repeat(199);
+        assert_eq!(safe_name(&format!("{long}.{}", "b".repeat(50))), long);
+        assert_eq!(safe_name(&format!("{long} {}", "b".repeat(50))), long);
+        assert_eq!(safe_name(&format!("NUL{}b", " ".repeat(300))), "_NUL");
+        assert_eq!(safe_name(&format!("{}b", ".".repeat(300))), ".b");
+        let dots = format!("{}{}", ".".repeat(300), "b".repeat(50));
+        assert_eq!(safe_name(&dots), "file");
     }
 
     #[test]

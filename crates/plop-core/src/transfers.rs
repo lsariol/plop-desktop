@@ -2,7 +2,7 @@
 //! with them.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,8 @@ use crate::{receive, send};
 
 /// After this many errors in a row a transfer waits for news instead of trying by itself.
 const MANY: u32 = 5;
+/// How often a received file may disappear before the transfer fails.
+const DISAPPEARANCES: u32 = 3;
 /// How many chunks of one transfer move at once, if the budget for all of them allows.
 const AT_ONCE: usize = 8;
 /// How long the others may go on after one of them failed.
@@ -34,6 +36,8 @@ pub(crate) enum Stop {
     Wait(Trouble, Option<Duration>),
     /// Something in the way that only news can change.
     Hold(Trouble),
+    /// A received file isn't on this PC any more.
+    Vanished(PathBuf),
     /// It can't be delivered, for one of the protocol's reasons.
     Failed(&'static str),
     /// The server says it's over, or the person decided so: look again.
@@ -160,7 +164,7 @@ async fn run(
 ) {
     let mut backoff = Backoff::new(&core.options.timing);
     let mut checked = false;
-    let (mut progress, mut errors, mut changes) = (0, 0, 0);
+    let (mut progress, mut errors, mut changes, mut vanished) = (0, 0, 0, 0);
     loop {
         hint.mark_unchanged();
         let ended = match direction {
@@ -177,6 +181,18 @@ async fn run(
             backoff.reset();
         }
         let stop = match stop {
+            Stop::Vanished(path) => {
+                tracing::warn!(transfer = %id, path = %path.display(), "a received file disappeared");
+                vanished += 1;
+                if vanished < DISAPPEARANCES {
+                    Stop::Wait(removed_by_another(&path), None)
+                } else {
+                    Stop::Failed("chunks_lost")
+                }
+            }
+            stop => stop,
+        };
+        let stop = match stop {
             Stop::Failed(reason) => {
                 fail(&core, &id, reason).map_or_else(Stop::Error, |()| Stop::Changed)
             }
@@ -184,7 +200,7 @@ async fn run(
         };
         let (trouble, wait) = match stop {
             // Looking again at once is right a few times, but never forever.
-            Stop::Changed | Stop::Failed(_) => {
+            Stop::Changed | Stop::Failed(_) | Stop::Vanished(_) => {
                 changes += 1;
                 if changes % MANY == 0 {
                     tokio::time::sleep(backoff.next()).await;
@@ -235,6 +251,15 @@ async fn run(
     };
     if let Some(state) = missed {
         session.work.transfer(id, state);
+    }
+}
+
+fn removed_by_another(path: &Path) -> Trouble {
+    let name = path.file_name().unwrap_or_default().display();
+    Trouble::Other {
+        message: format!(
+            "Another program removed \"{name}\" while it was being received, perhaps a virus scanner. Plop gets it again."
+        ),
     }
 }
 

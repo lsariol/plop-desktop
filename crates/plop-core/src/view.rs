@@ -435,7 +435,7 @@ pub struct Transfer {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferFile {
-    /// As the sender named it.
+    /// What it's called on this PC. A received one may have another name than the sender gave it.
     pub name: String,
     pub size: u64,
     /// The file on this PC: the original when sending, the saved one after receiving.

@@ -553,6 +553,20 @@ impl Store {
         Ok(())
     }
 
+    /// Records what a received transfer's files are called on disk.
+    pub fn set_names(&self, id: &Id, names: &[String]) -> Result<()> {
+        let mut db = self.db();
+        let change = db.transaction()?;
+        for (position, name) in names.iter().enumerate() {
+            change.execute(
+                "UPDATE files SET name = ?3 WHERE transfer = ?1 AND position = ?2",
+                params![blob(id), position as i64, name],
+            )?;
+        }
+        change.commit()?;
+        Ok(())
+    }
+
     /// Notes where a transfer is about to be moved, so a restart in between can tell whether it
     /// was. False if the person declined it meanwhile.
     pub fn begin_saving(&self, id: &Id, folder: &Path, files: &[String]) -> Result<bool> {
