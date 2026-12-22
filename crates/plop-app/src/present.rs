@@ -1,14 +1,20 @@
 //! What to show for the engine's state: which words, and what can be done about it.
 
+use std::collections::HashSet;
+
 use plop_core::{
     Account, ComparisonEnd, Connection, Device, Direction, Id, Problem, ProblemKind, SignedOut,
     Snapshot, Transfer, TransferState, Trouble,
 };
 
-use crate::text::{count, links, list, plain, size};
+use crate::text::{count, list, plain, show, size};
 
 /// Files listed on a card before "and 4 more".
 const FILES_SHOWN: usize = 4;
+/// Lines and characters of a message before "Show all".
+const FOLDED: (usize, usize) = (6, 420);
+/// And after it. Laying out a longer one would hold up everything else.
+const UNFOLDED: (usize, usize) = (200, 10_000);
 
 /// Which part of Plop the window shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +73,12 @@ pub struct Card {
     pub kind: Kind,
     pub from: String,
     pub at: i64,
+    /// As much of the message as there's room for.
     pub text: Option<String>,
+    /// Whether a long message is folded. None for a short one.
+    pub folded: Option<bool>,
+    /// The message is too long to show whole, even unfolded.
+    pub is_cut: bool,
     /// Name and size.
     pub files: Vec<(String, String)>,
     pub more_files: usize,
@@ -79,23 +90,29 @@ pub struct Card {
 }
 
 /// What arrived, newest first. Transfers this PC sent aren't in it.
-pub fn received(snapshot: &Snapshot) -> Vec<Card> {
+pub fn received(snapshot: &Snapshot, unfolded: &HashSet<Id>) -> Vec<Card> {
     let incoming = |t: &&Transfer| t.direction == Direction::Incoming;
     snapshot
         .transfers
         .iter()
         .filter(incoming)
-        .map(card)
+        .map(|t| card(t, unfolded.contains(&t.id)))
         .collect()
 }
 
-fn card(transfer: &Transfer) -> Card {
+fn card(transfer: &Transfer, unfolded: bool) -> Card {
     let text = transfer
         .text
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    let found = text.map(links).unwrap_or_default();
+    let short = text.map(|text| show(text, FOLDED.0, FOLDED.1));
+    let folded = short.as_ref().filter(|s| s.is_cut).map(|_| !unfolded);
+    let shown = match folded {
+        Some(false) => text.map(|text| show(text, UNFOLDED.0, UNFOLDED.1)),
+        _ => short,
+    };
+    let found = shown.as_ref().map_or(&[][..], |s| &s.links);
     let kind = if !transfer.files.is_empty() {
         Kind::Files
     } else if found.len() == 1 && text == Some(found[0].as_str()) {
@@ -114,7 +131,7 @@ fn card(transfer: &Transfer) -> Card {
         if !transfer.files.is_empty() && transfer.folder.is_some() {
             offers.push(Offer::OpenFolder);
         }
-        if let [link] = &found[..] {
+        if let [link] = found {
             offers.push(Offer::OpenLink(link.clone()));
         }
         if text.is_some() {
@@ -126,7 +143,9 @@ fn card(transfer: &Transfer) -> Card {
         kind,
         from: plain(&transfer.peer_name),
         at: transfer.finished_at.unwrap_or(transfer.added_at),
-        text: text.map(str::to_owned),
+        is_cut: folded == Some(false) && shown.as_ref().is_some_and(|s| s.is_cut),
+        text: shown.map(|s| s.text),
+        folded,
         files: transfer
             .files
             .iter()
@@ -178,7 +197,7 @@ fn status(transfer: &Transfer) -> Option<(Tone, String)> {
     Some((Tone::Calm, words))
 }
 
-fn failure_words(reason: Option<&str>) -> String {
+pub fn failure_words(reason: Option<&str>) -> String {
     match reason {
         Some("sender_revoked") => "The device that sent this was removed from your account.",
         Some("destination_revoked") => "This PC was removed from the account before it arrived.",
@@ -191,7 +210,7 @@ fn failure_words(reason: Option<&str>) -> String {
 }
 
 /// Whether something only gets better when a person does something.
-fn needs_person(trouble: &Trouble) -> bool {
+pub fn needs_person(trouble: &Trouble) -> bool {
     match trouble {
         Trouble::DiskFull { .. }
         | Trouble::FolderMissing { .. }
@@ -206,7 +225,7 @@ fn needs_person(trouble: &Trouble) -> bool {
     }
 }
 
-fn trouble_words(trouble: &Trouble) -> String {
+pub fn trouble_words(trouble: &Trouble) -> String {
     match trouble {
         Trouble::Offline => "Waiting for the connection".to_owned(),
         Trouble::ServerBusy => "The server is busy. Plop keeps trying.".to_owned(),
@@ -490,18 +509,44 @@ pub mod tests {
 
     #[test]
     fn what_arrived_offers_what_fits_it() {
-        let offers = |t: &Transfer| card(t).offers;
+        let offers = |t: &Transfer| card(t, false).offers;
         assert_eq!(offers(&arrived(1, Some("hi"), &[])), [Offer::Copy]);
         let link = "https://a.example/x";
-        let one = card(&arrived(1, Some(link), &[]));
+        let one = card(&arrived(1, Some(link), &[]), false);
         assert_eq!(one.kind, Kind::Link);
         assert_eq!(one.offers, [Offer::OpenLink(link.into()), Offer::Copy]);
         let two = arrived(1, Some("https://a.example https://b.example"), &[]);
         assert_eq!(offers(&two), [Offer::Copy]);
-        let files = card(&arrived(1, Some("look"), &["a", "b", "c", "d", "e"]));
+        let files = card(&arrived(1, Some("look"), &["a", "b", "c", "d", "e"]), false);
         assert_eq!(files.offers, [Offer::OpenFolder, Offer::Copy]);
         assert_eq!((files.files.len(), files.more_files), (4, 1));
         assert_eq!(files.status, None);
+    }
+
+    #[test]
+    fn a_long_message_is_folded_and_never_shown_without_end() {
+        let short = card(&arrived(1, Some("hi"), &[]), false);
+        assert_eq!((short.folded, short.is_cut), (None, false));
+
+        let long = arrived(1, Some(&"a line\n".repeat(20)), &[]);
+        let lines = |card: &Card| card.text.as_ref().unwrap().lines().count();
+        let folded = card(&long, false);
+        assert_eq!((lines(&folded), folded.folded), (6, Some(true)));
+        let whole = card(&long, true);
+        assert_eq!((lines(&whole), whole.folded), (20, Some(false)));
+        assert!(!whole.is_cut);
+
+        let huge = card(&arrived(1, Some(&"a line\n".repeat(87_000)), &[]), true);
+        assert_eq!((lines(&huge), huge.is_cut), (200, true));
+
+        // A link is offered only once it can be seen.
+        let below = arrived(
+            1,
+            Some(&format!("{}https://a.example", "\n.".repeat(9))),
+            &[],
+        );
+        assert_eq!(card(&below, false).offers, [Offer::Copy]);
+        assert_eq!(card(&below, true).offers.len(), 2);
     }
 
     #[test]
@@ -510,7 +555,7 @@ pub mod tests {
         transfer.state = TransferState::Receiving;
         transfer.total_bytes = 10 << 20;
         transfer.done_bytes = 10_485_759;
-        let shown = card(&transfer);
+        let shown = card(&transfer, false);
         // Never 100% before it's done.
         assert_eq!(
             shown.status,
@@ -522,7 +567,7 @@ pub mod tests {
             needed: 10 << 20,
             free: 1 << 20,
         });
-        let shown = card(&transfer);
+        let shown = card(&transfer, false);
         assert_eq!(shown.status.unwrap().0, Tone::Bad);
         assert_eq!(shown.offers, [Offer::TryAgain, Offer::Decline]);
     }

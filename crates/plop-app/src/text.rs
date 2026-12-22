@@ -3,11 +3,16 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-/// A name from another device, made safe to show on one line. Characters that reverse text are
-/// left out: they can make an `.exe` look like a picture.
+/// Whether a character changes the direction of the text around it. Such characters can make an
+/// `.exe` look like a picture, and one address like another.
+fn turns_text(c: char) -> bool {
+    matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// A name from another device, made safe to show on one line.
 pub fn plain(name: &str) -> String {
     name.chars()
-        .filter(|c| !matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .filter(|c| !turns_text(*c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect::<String>()
         .trim()
@@ -28,8 +33,55 @@ pub fn shorten(text: &str, most: usize) -> String {
     format!("{}…", cut.trim_end())
 }
 
+/// A text from another device as it's shown: made safe, and cut when it's too long.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shown {
+    pub text: String,
+    pub is_cut: bool,
+    /// The web addresses that can be seen whole.
+    pub links: Vec<String>,
+}
+
+/// Shows at most this many lines and characters of a text. The time it takes depends on them, not
+/// on the text.
+pub fn show(text: &str, lines: usize, characters: usize) -> Shown {
+    let text = text.trim();
+    let ends = [
+        text.char_indices().nth(characters).map(|(at, _)| at),
+        text.match_indices('\n').nth(lines - 1).map(|(at, _)| at),
+    ];
+    let end = ends.into_iter().flatten().min();
+    let safe = |part: &str| part.chars().filter(|c| !turns_text(*c)).collect::<String>();
+    let Some(end) = end else {
+        let text = safe(text);
+        return Shown {
+            links: links(&text),
+            is_cut: false,
+            text,
+        };
+    };
+    let (shown, rest) = text.split_at(end);
+    // The cut may have left only the start of an address, which is another address.
+    let whole = if rest.starts_with(char::is_whitespace) {
+        shown
+    } else {
+        shown
+            .rfind(char::is_whitespace)
+            .map_or("", |at| &shown[..at])
+    };
+    Shown {
+        links: links(&safe(whole)),
+        is_cut: true,
+        // Between words, unless that would leave out too much.
+        text: format!(
+            "{}…",
+            safe(if whole.len() > end / 2 { whole } else { shown }.trim_end())
+        ),
+    }
+}
+
 /// The web addresses in a text, in order. Only `http` and `https`: opening anything else could
-/// start a program.
+/// start a program. One with a name before the host is left out: it looks like the name's own.
 pub fn links(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for word in text.split(|c: char| c.is_whitespace() || c.is_control() || "<>\"`".contains(c)) {
@@ -55,9 +107,10 @@ pub fn links(text: &str) -> Vec<String> {
             }
             link = trimmed;
         }
-        let has_host = link
-            .split_once("://")
-            .is_some_and(|(_, rest)| rest.starts_with(|c: char| c.is_alphanumeric() || c == '['));
+        let has_host = link.split_once("://").is_some_and(|(_, rest)| {
+            let host = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+            host.starts_with(|c: char| c.is_alphanumeric() || c == '[') && !host.contains('@')
+        });
         if has_host && !found.iter().any(|known| known == link) {
             found.push(link.to_owned());
         }
@@ -155,6 +208,7 @@ mod tests {
             "https://",
             "https:///etc",
             "www.example.com",
+            "https://bank.example@evil.example/",
         ] {
             assert!(links(not).is_empty(), "{not}");
         }
@@ -165,6 +219,35 @@ mod tests {
     fn names_cannot_disguise_themselves() {
         assert_eq!(plain("photo\u{202e}gpj.exe"), "photogpj.exe");
         assert_eq!(plain(" two\nlines "), "two lines");
+    }
+
+    #[test]
+    fn shows_only_the_beginning_of_a_long_text() {
+        let short = show(" one\ntwo ", 2, 20);
+        assert_eq!((short.text.as_str(), short.is_cut), ("one\ntwo", false));
+        assert_eq!(show("one\ntwo\nthree", 2, 20).text, "one\ntwo…");
+        assert_eq!(show("ääääää", 2, 4).text, "ääää…");
+        assert_eq!(show("a\u{202e}b", 2, 4).text, "ab");
+
+        let huge = "a line\n".repeat(87_000);
+        assert_eq!(show(&huge, 6, 400).text.lines().count(), 6);
+        assert!(show(&huge.replace('\n', " "), 6, 400).text.len() < 410);
+    }
+
+    #[test]
+    fn only_a_link_that_is_seen_whole_counts() {
+        let text = "See https://a.example/long/path and https://b.example";
+        assert_eq!(show(text, 9, 99).links.len(), 2);
+        assert_eq!(show(text, 9, 40).links, ["https://a.example/long/path"]);
+        assert!(show(text, 9, 25).links.is_empty());
+        assert_eq!(show(text, 9, 31).links, ["https://a.example/long/path"]);
+        assert_eq!(
+            show("https://a.example\nhttps://b.example", 1, 99).links,
+            ["https://a.example"]
+        );
+        // What's opened is what's shown.
+        let turned = show("https://a.example/\u{202e}fdp.exe", 9, 99);
+        assert_eq!(turned.links, [turned.text]);
     }
 
     #[test]

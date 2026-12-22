@@ -20,10 +20,6 @@ use crate::present::{self, Card, Kind, Offer};
 use crate::text;
 use crate::theme::{Colors as _, color};
 
-/// Longer texts are folded.
-const LINES_SHOWN: usize = 6;
-const LONG: usize = 420;
-
 pub struct Received {
     plop: Entity<Plop>,
     unfolded: HashSet<Id>,
@@ -44,8 +40,6 @@ impl Received {
             Kind::Link => "link",
             Kind::Files => "files",
         };
-        let is_long = |text: &str| text.lines().count() > LINES_SHOWN || text.len() > LONG;
-        let unfolded = self.unfolded.contains(&item.id);
         let id = item.id;
         card(cx)
             .child(
@@ -55,15 +49,19 @@ impl Received {
                     .child(strong(item.from.clone()).flex_1().min_w_0().truncate())
                     .child(soft(text::when(item.at, now, zone), cx).flex_none()),
             )
-            .children(item.text.as_ref().map(|words| {
-                let folded = is_long(words) && !unfolded;
-                div()
-                    .line_height(px(22.))
-                    .when(folded, |s| s.line_clamp(LINES_SHOWN).overflow_hidden())
-                    .child(words.clone())
-            }))
-            .when(item.text.as_deref().is_some_and(is_long), |s| {
-                let words = if unfolded { "Show less" } else { "Show all" };
+            .children(
+                item.text
+                    .as_ref()
+                    .map(|words| div().line_height(px(22.)).child(words.clone())),
+            )
+            .when(item.is_cut, |s| {
+                s.child(soft(
+                    "This is only the beginning. Copy takes the whole message.",
+                    cx,
+                ))
+            })
+            .when_some(item.folded, |s, folded| {
+                let words = if folded { "Show all" } else { "Show less" };
                 let fold = plain_button(("fold", number(&id)), words, cx).on_click(cx.listener(
                     move |this, _, _, cx| {
                         if !this.unfolded.remove(&id) {
@@ -167,7 +165,7 @@ impl Render for Received {
             .read(cx)
             .snapshot
             .as_ref()
-            .map(present::received)
+            .map(|snapshot| present::received(snapshot, &self.unfolded))
             .unwrap_or_default();
         let folder = plain_button("folder", "Open received files", cx).on_click(cx.listener(
             |this, _, _, cx| {
