@@ -8,7 +8,7 @@ use plop_protocol::{
     sha256, sign_receipt, verify_transfer,
 };
 use tokio::sync::watch;
-use tokio::task::{JoinSet, spawn_blocking};
+use tokio::task::spawn_blocking;
 
 use crate::account::Session;
 use crate::api::{Chunk, Code, ServerState, TransferRecord};
@@ -20,7 +20,7 @@ use crate::partial::{
     Content, Partial, finish_files, partial_folder, prepare, reason, remove_partial, resume_saving,
 };
 use crate::store::{NewTransfer, StoredTransfer, Unreadable};
-use crate::transfers::{AT_ONCE, Hint, Progress, Stop};
+use crate::transfers::{Hint, Moving, Progress, Stop};
 use crate::view::{Notice, TransferState, Trouble};
 
 /// Holds transfers that aren't complete, one folder each.
@@ -353,24 +353,18 @@ impl Receiving<'_> {
         hint: &mut watch::Receiver<Hint>,
     ) -> Result<(), Stop> {
         let mut ready = ready.into_iter();
-        let mut running = JoinSet::new();
+        let mut moving = Moving::new();
         loop {
-            while running.len() < AT_ONCE
+            while moving.has_room()
                 && let Some(chunk) = ready.next()
             {
-                running.spawn(fetch_one(
-                    self.session.clone(),
-                    partial.clone(),
-                    self.id,
-                    chunk,
-                ));
+                let (session, partial) = (self.session.clone(), partial.clone());
+                moving.start(fetch_one(session, partial, self.id, chunk));
             }
             tokio::select! {
-                next = running.join_next() => {
+                next = moving.next() => {
                     let Some(next) = next else { return Ok(()) };
-                    let Some((chunk, hash, size)) = next.expect("fetching doesn't panic")? else {
-                        continue;
-                    };
+                    let Some((chunk, hash, size)) = next? else { continue };
                     here.insert(chunk);
                     batch.add(chunk, hash, size).await?;
                 }
@@ -512,6 +506,7 @@ impl<'a> Batch<'a> {
         } = self.receiving;
         core.store.add_pieces(id, &pieces)?;
         core.store.set_done(id, self.progress.done)?;
+        self.progress.show();
         let ranges = to_ranges(pieces.iter().map(|(chunk, _)| *chunk));
         session.api.report_received(id, &ranges).await?;
         Ok(())

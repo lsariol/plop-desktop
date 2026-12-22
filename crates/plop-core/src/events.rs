@@ -58,6 +58,10 @@ impl Work {
         self.add(|p| p.devices = true);
     }
 
+    pub fn transfer(&self, id: Id, state: ServerState) {
+        self.add(|p| p.transfers.push((id, state)));
+    }
+
     /// Gives up until something changes again.
     fn clear(&self) {
         *lock(&self.pending) = Pending::default();
@@ -295,7 +299,7 @@ fn heed(core: &Core, session: &Session, event: ServerEvent) {
         ServerEvent::Transfer { id, state } => {
             // A running transfer hears at once; the rest is looked up.
             if !session.transfers.hint(&id, Some(state)) {
-                session.work.add(|p| p.transfers.push((id, state)));
+                session.work.transfer(id, state);
             }
         }
         ServerEvent::Devices => session.work.devices(),
