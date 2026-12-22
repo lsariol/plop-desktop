@@ -161,6 +161,43 @@ async fn comparing_a_number_introduces_two_devices() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn what_couldnt_be_saved_about_a_device_is_saved_later() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    let device = let_wait(&server, &mut one, &mut two).await;
+    one.run(Command::Compare { device }).await;
+    number(&mut one).await;
+    number(&mut two).await;
+    two.run(Command::NumbersMatch).await;
+    let fails = |s: &Snapshot| s.database_problem.is_some();
+
+    let give_back = two.take_table("meta");
+    one.run(Command::NumbersMatch).await;
+    two.until("a failure", fails).await;
+    assert!(matches!(two.snapshot().account, Account::Waiting(_)));
+    give_back();
+    two.until("being ready", |s| matches!(s.account, Account::Ready(_)))
+        .await;
+
+    two.until("the database working", |s| !fails(s)).await;
+    let give_back = two.take_table("meta");
+    let name = "Laptop".to_owned();
+    one.run(Command::Rename { device, name }).await;
+    two.until("a failure", fails).await;
+    give_back();
+    let is_renamed =
+        |s: &Snapshot| matches!(&s.account, Account::Ready(me) if me.device_name == "Laptop");
+    two.until("its new name", is_renamed).await;
+
+    // It's all there after a restart, before the server is asked.
+    two.stop();
+    server.judge(|_| plop_fake::Verdict::Refuse(503, "unavailable"));
+    two.start();
+    assert!(is_renamed(&two.snapshot()));
+}
+
 /// One desk confirms, then the other closes before it does.
 async fn is_finished_by_comparing_again(first_confirms: bool) {
     let server = FakeServer::start().await;

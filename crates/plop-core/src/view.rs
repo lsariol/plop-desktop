@@ -227,6 +227,8 @@ pub struct Snapshot {
     /// Unfinished transfers and the most recent others, newest first.
     pub transfers: Vec<Transfer>,
     pub settings: Settings,
+    /// Why the database fails, until it can be written again. Nothing arrives meanwhile.
+    pub database_problem: Option<String>,
 }
 
 /// A change. All but the last three replace the snapshot's field of the same name.
@@ -243,6 +245,7 @@ pub enum Event {
     Invite(Option<Invite>),
     Comparison(Option<Comparison>),
     Settings(Settings),
+    DatabaseProblem(Option<String>),
     /// A new or changed transfer: replaces the one with its ID, or goes on top.
     Transfer(Box<Transfer>),
     /// How far a transfer is, a few times a second while it moves.
@@ -501,6 +504,10 @@ pub enum Trouble {
     FolderMissing {
         folder: PathBuf,
     },
+    /// Windows doesn't let Plop write in the folder.
+    FolderForbidden {
+        folder: PathBuf,
+    },
     /// Another program has it open.
     FileLocked {
         path: PathBuf,
@@ -529,6 +536,7 @@ impl Snapshot {
             Event::Invite(invite) => self.invite = invite.clone(),
             Event::Comparison(comparison) => self.comparison = comparison.clone(),
             Event::Settings(settings) => self.settings = settings.clone(),
+            Event::DatabaseProblem(problem) => self.database_problem = problem.clone(),
             Event::Transfer(transfer) => self.apply_transfer(transfer),
             Event::Progress {
                 transfer,
@@ -590,6 +598,7 @@ mod tests {
             settings: Settings {
                 receive_folder: "C:\\Plop".into(),
             },
+            database_problem: None,
         }
     }
 

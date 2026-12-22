@@ -82,6 +82,10 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             });
             s.transfers.insert(0, stuck);
         }
+        "database" => {
+            let why = "Database: disk I/O error. If this keeps happening, restart Plop and check the free disk space.";
+            s.database_problem = Some(why.into());
+        }
         "offline" => {
             s.connection = Connection::Retrying {
                 why: String::new(),
@@ -366,6 +370,7 @@ fn signed_out(why: Option<SignedOut>) -> Snapshot {
         settings: Settings {
             receive_folder: r"C:\Users\Sam\Documents\Plop".into(),
         },
+        database_problem: None,
     }
 }
 

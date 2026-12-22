@@ -22,7 +22,7 @@ use gpui::{
 use gpui_component::{WindowExt as _, h_flex, v_flex};
 
 use crate::app::{Page, Plop, window_number};
-use crate::present::{self, Stage};
+use crate::present::{self, Stage, Tone};
 
 use crate::theme::{self, Colors as _, color};
 use ask::Ask;
@@ -134,7 +134,13 @@ impl Shell {
             Page::Devices => devices::page(&self.plop, cx),
             Page::Settings => settings::page(&self.plop, cx),
         };
-        let message = self.plop.read(cx).message.clone();
+        let plop = self.plop.read(cx);
+        let problem = plop
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.database_problem.as_deref())
+            .map(|why| (Tone::Bad, present::database_words(why)));
+        let banners = problem.into_iter().chain(plop.message.clone());
         h_flex()
             .size_full()
             .items_stretch()
@@ -143,7 +149,7 @@ impl Shell {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .children(message.map(|(tone, words)| {
+                    .children(banners.map(|(tone, words)| {
                         div().px(px(32.)).pt(px(24.)).child(banner(tone, words, cx))
                     }))
                     .child(div().flex_1().min_h_0().child(content)),

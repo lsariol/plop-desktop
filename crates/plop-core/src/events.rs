@@ -81,6 +81,7 @@ pub(crate) async fn work(core: Arc<Core>, session: Arc<Session>) {
                 return;
             }
             tracing::warn!(err = %error, "couldn't catch up with the server");
+            core.heed(&error);
             tokio::select! {
                 () = tokio::time::sleep(backoff.next()) => {}
                 () = session.work.connected.notified() => {}

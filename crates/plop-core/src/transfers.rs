@@ -234,6 +234,7 @@ async fn run(
         };
         if let Err(error) = core.set_trouble(&id, Some(&trouble)) {
             tracing::warn!(transfer = %id, err = %error, "couldn't record what a transfer waits for");
+            core.heed(&error);
         }
         match wait {
             Some(wait) => {

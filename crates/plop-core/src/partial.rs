@@ -151,19 +151,17 @@ impl Partial {
             .zip(sizes)
             .map(|(name, size)| size.saturating_sub(on_disk(name)))
             .sum();
-        let missing = |error| {
-            tracing::warn!(err = %error, "the receive folder can't be used");
-            let folder = root.clone();
-            Stop::Wait(Trouble::FolderMissing { folder }, None)
-        };
-        let free = (core.options.free_space)(&root).map_err(missing)?;
+        let free = (core.options.free_space)(&root).map_err(|e| unusable(&root, &e))?;
         if needed > 0 && free < needed.saturating_add(SPARE_SPACE) {
             return Err(Stop::Wait(Trouble::DiskFull { needed, free }, None));
         }
         if !began {
             remove_partial(&folder)?;
         }
-        fs::create_dir_all(&folder).map_err(Error::disk(&folder))?;
+        fs::create_dir_all(&folder).map_err(|error| match is_forbidden(&error) {
+            true => unusable(&root, &error),
+            false => Error::disk(&folder)(error).into(),
+        })?;
         let _ = plop_os::hide(&root.join(PARTIAL));
 
         let there = keep_only(&folder, &names).map_err(Error::disk(&folder))?;
@@ -353,6 +351,24 @@ pub(crate) fn read_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io
     Ok(true)
 }
 
+/// Why nothing can be received in a folder.
+fn unusable(root: &Path, error: &io::Error) -> Stop {
+    tracing::warn!(err = %error, folder = %root.display(), "the receive folder can't be used");
+    let folder = root.to_owned();
+    let trouble = match is_forbidden(error) {
+        true => Trouble::FolderForbidden { folder },
+        false => Trouble::FolderMissing { folder },
+    };
+    Stop::Wait(trouble, None)
+}
+
+fn is_forbidden(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
 /// Chooses the drive, makes or reopens the files, and forgets pieces that aren't in them.
 pub(crate) fn prepare(
     core: &Core,
@@ -366,10 +382,7 @@ pub(crate) fn prepare(
         Some(old) if partial_folder(core, old, id).is_dir() => old.clone(),
         _ => core.receive_folder(),
     };
-    if let Err(error) = fs::create_dir_all(&root) {
-        tracing::warn!(err = %error, "the receive folder can't be made");
-        return Err(Stop::Wait(Trouble::FolderMissing { folder: root }, None));
-    }
+    fs::create_dir_all(&root).map_err(|e| unusable(&root, &e))?;
     core.store.set_root(id, &root)?;
     let pieces = core.store.pieces(id)?;
     let (partial, anew) = Partial::open(core, root, known, content, !pieces.is_empty())?;
