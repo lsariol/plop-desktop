@@ -13,7 +13,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::api::{
-    Api, Capabilities, Code, DeviceState, NewDevice, NewSession, SignIn, check_server,
+    Api, Capabilities, Code, DeviceState, NewDevice, NewSession, SignIn, Step, check_server,
 };
 use crate::engine::{Core, lock};
 use crate::error::{Error, Result};
@@ -594,9 +594,15 @@ pub(crate) fn end_later(core: &Arc<Core>, session: &Arc<Session>, why: SignedOut
     tokio::spawn(async move {
         let _signing = core.signing.lock().await;
         // Someone may have signed out, and even in again, meanwhile.
-        if core.session().is_ok_and(|now| Arc::ptr_eq(&now, &session))
-            && let Err(error) = end(&core, Some(why))
-        {
+        if !core.session().is_ok_and(|now| Arc::ptr_eq(&now, &session)) {
+            return;
+        }
+        if why == SignedOut::TooManyAttempts {
+            // The server ends the session at once, which mustn't be taken for the reason.
+            let told = session.api.post_step(&session.me, &Step::Reject);
+            let _ = tokio::time::timeout(Duration::from_secs(5), told).await;
+        }
+        if let Err(error) = end(&core, Some(why)) {
             tracing::error!(err = %error, "couldn't clean up after signing out");
         }
     });
