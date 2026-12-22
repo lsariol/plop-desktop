@@ -245,7 +245,7 @@ pub fn connection(connection: &Connection) -> (Tone, &'static str, Option<&'stat
         Connection::Connecting => (Tone::Calm, "Connecting…", None),
         Connection::Offline => (Tone::Calm, "Offline", None),
         Connection::Retrying { .. } => (Tone::Calm, "Offline", Some("Try now")),
-        Connection::TooOld => (Tone::Bad, "Needs an update", None),
+        Connection::TooOld => (Tone::Bad, "Needs an update", Some("Update Plop")),
         Connection::Replaced => (Tone::Bad, "Open in another copy", Some("Use this one")),
     }
 }

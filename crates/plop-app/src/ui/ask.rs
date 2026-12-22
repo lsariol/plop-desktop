@@ -150,7 +150,7 @@ impl Ask {
         self.run(command, "The device was removed.", failed, cx);
     }
 
-    /// The buttons below a question. The first one is safe.
+    /// The buttons below a question. The first one changes nothing.
     fn buttons(
         &self,
         stay: &'static str,
@@ -158,6 +158,8 @@ impl Ask {
         act: fn(&mut Self, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        // Quitting is the one question where staying is the better answer.
+        let safest = matches!(self.plop.read(cx).asking, Some(Asking::Quit));
         v_flex()
             .gap(px(14.))
             .children(
@@ -170,13 +172,21 @@ impl Ask {
                     .justify_end()
                     .gap(px(10.))
                     .child(
-                        plain_button("stay", stay, cx)
-                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                        if safest {
+                            main_button("stay", stay)
+                        } else {
+                            plain_button("stay", stay, cx).h(px(42.))
+                        }
+                        .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     )
                     .child(
-                        main_button("go", go)
-                            .loading(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| act(this, cx))),
+                        if safest {
+                            plain_button("go", go, cx).h(px(42.))
+                        } else {
+                            main_button("go", go)
+                        }
+                        .loading(self.busy)
+                        .on_click(cx.listener(move |this, _, _, cx| act(this, cx))),
                     ),
             )
     }

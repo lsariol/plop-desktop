@@ -101,6 +101,8 @@ fn install_hooks(profile: &Profile) {
 }
 
 fn start_log(profile: &Profile) {
+    // The first start has no folder yet.
+    let _ = std::fs::create_dir_all(profile.logs());
     let writer = rolling::Builder::new()
         .rotation(rolling::Rotation::DAILY)
         .filename_prefix("plop")

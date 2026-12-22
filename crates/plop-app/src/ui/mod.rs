@@ -13,12 +13,11 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, AssetSource, Context, Entity, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div, px,
+    AnyElement, AppContext as _, AssetSource, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use gpui_component::{WindowExt as _, h_flex, v_flex};
-use plop_core::Command;
 
 use crate::app::{Page, Plop, window_number};
 use crate::present::{self, Stage};
@@ -38,13 +37,18 @@ impl AssetSource for Assets {
             .strip_prefix("logo/")
             .and_then(|size| size.parse().ok());
         match own {
-            Some(size) => Ok(Some(Cow::Owned(palette::icon(size).into_bytes()))),
-            None => gpui_kit_assets::Assets.load(path),
+            // GPUI only shrinks pictures well by half, so the size has to be the drawing's own.
+            Some(size) => {
+                let sized = format!(r#"width="{size}" height="{size}" viewBox="#);
+                let svg = palette::icon(size).replacen("viewBox=", &sized, 1);
+                Ok(Some(Cow::Owned(svg.into_bytes())))
+            }
+            None => gpui_kit_assets::AllAssets.load(path),
         }
     }
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
-        gpui_kit_assets::Assets.list(path)
+        gpui_kit_assets::AllAssets.list(path)
     }
 }
 
@@ -53,6 +57,8 @@ pub struct Shell {
     welcome: Entity<Welcome>,
     received: Entity<Received>,
     asks: bool,
+    /// Without a focus somewhere in the window, the Tab key does nothing.
+    focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -63,7 +69,10 @@ impl Shell {
             move |window, cx| plop.update(cx, |plop, cx| plop.may_close(window, cx))
         });
         look_like_plop(window, cx);
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
         let subscriptions = vec![
+            cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)),
             cx.observe_in(&plop, window, |this, _, window, cx| {
                 this.follow_question(window, cx);
                 cx.notify();
@@ -82,6 +91,7 @@ impl Shell {
             received: cx.new(|_| Received::new(plop.clone())),
             plop,
             asks: false,
+            focus,
             _subscriptions: subscriptions,
         };
         shell.follow_question(window, cx);
@@ -214,8 +224,7 @@ impl Shell {
                     .children(offer.map(|offer| {
                         plain_button("connect", offer, cx).on_click(cx.listener(
                             |this, _, _, cx| {
-                                this.plop
-                                    .update(cx, |plop, cx| plop.run_and_tell(Command::Connect, cx));
+                                this.plop.update(cx, Plop::reconnect);
                             },
                         ))
                     }))
@@ -276,6 +285,7 @@ impl Render for Shell {
             Stage::Main => self.main(cx),
         };
         div()
+            .track_focus(&self.focus)
             .size_full()
             .bg(color(p.bg))
             .text_color(color(p.text))

@@ -14,7 +14,7 @@ use gpui::{
     WindowingRequest, point, px, size,
 };
 use gpui_component::Root;
-use plop_core::{Command, Event, Id, Notice, Reply, Snapshot, Transfer};
+use plop_core::{Command, Connection, Event, Id, Notice, Reply, Snapshot, Transfer};
 use plop_os::startup::Startup;
 use plop_os::toast::Toast;
 use plop_os::tray::Tray;
@@ -204,6 +204,20 @@ impl Plop {
         cx.notify();
     }
 
+    /// Does what helps against the connection that's missing.
+    pub fn reconnect(&mut self, cx: &mut Context<Self>) {
+        let too_old = |s: &Snapshot| s.connection == Connection::TooOld;
+        if !self.snapshot.as_ref().is_some_and(too_old) {
+            self.run_and_tell(Command::Connect, cx);
+            return;
+        }
+        self.go_to(Page::Settings, cx);
+        match self.update {
+            Update::Ready(_) => self.install_update(cx),
+            _ => self.check_for_update(cx),
+        }
+    }
+
     fn follow(&mut self, event: Event, cx: &mut Context<Self>) {
         match &mut self.snapshot {
             Some(snapshot) => snapshot.apply(&event),
@@ -218,6 +232,9 @@ impl Plop {
         }
         match event {
             Event::Notice(notice) => self.notice(&notice, cx),
+            Event::Connection(Connection::TooOld) if !matches!(self.update, Update::Ready(_)) => {
+                self.check_for_update(cx);
+            }
             Event::Devices(devices) => {
                 for device in devices.iter().filter(|d| !d.waiting && !d.trusted) {
                     self.profile.sender.withdraw(&device.id.to_string());
