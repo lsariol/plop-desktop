@@ -144,6 +144,55 @@ async fn a_restart_goes_on_where_it_stopped() {
     assert_eq!(again, [counts[0], counts[1] + 1, counts[2], counts[3]]);
 }
 
+/// Stops halfway through a file with the message's own name, and returns what it's called after.
+async fn message_file_after_a_restart(relay: bool, text: Option<&str>) -> Vec<String> {
+    let (server, mut desk) = start().await;
+    if relay {
+        server.relay();
+    }
+    let phone = Phone::new(&server, &mut desk).await;
+    let content = noise(3 * CHUNK as usize, 5);
+    let parcel = phone.pack(&desk, text, &[("message.txt", &content)]);
+    phone.create(&parcel);
+    phone.upload(&parcel, [0, 1]);
+    let id = parcel.id;
+    until(|| server.transfer(&id).unwrap()["received"] == 2).await;
+    desk.stop();
+    phone.upload(&parcel, [2]);
+    phone.complete(&parcel);
+    desk.start();
+    let done = desk
+        .until_transfer(&id, "its end", |t| t.state.is_finished())
+        .await;
+    assert_eq!(done.state, TransferState::Delivered, "{:?}", done.reason);
+    let folder = done.folder.unwrap();
+    assert_eq!(read(&folder, &done.files[0].name), content);
+    assert_eq!(server.count(&format!("GET transfers/{id}/chunks/0")), 1);
+    if let Some(text) = text {
+        assert_eq!(read(&folder, "message.txt"), text.as_bytes());
+    }
+    let files = std::fs::read_dir(folder).unwrap();
+    let mut names: Vec<String> = files
+        .map(|f| f.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_called_like_the_message_survives_a_restart() {
+    for relay in [false, true] {
+        assert_eq!(
+            message_file_after_a_restart(relay, None).await,
+            ["message.txt"]
+        );
+        assert_eq!(
+            message_file_after_a_restart(relay, Some("hi")).await,
+            ["message (2).txt", "message.txt"]
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn lost_connections_are_tried_again() {
     let (server, mut desk) = start().await;
@@ -541,6 +590,57 @@ async fn a_missing_folder_is_shown_and_waited_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn leaving_clears_every_folder_that_was_ever_used() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let folders = ["gone", "one", "two"].map(|name| desk.folder.0.join(name));
+    let content = noise(2 * CHUNK as usize, 6);
+    for folder in folders.clone() {
+        desk.run(Command::SetReceiveFolder { folder }).await;
+        let parcel = phone.pack(&desk, None, &[("a.bin", &content)]);
+        phone.create(&parcel);
+        phone.upload(&parcel, [0]);
+        until(|| server.transfer(&parcel.id).unwrap()["received"] == 1).await;
+    }
+    let [gone, one, two] = folders;
+    let partial = |folder: &Path| folder.join(".plop-partial");
+    assert!(partial(&one).exists() && partial(&two).exists());
+    // As good as a drive that isn't there.
+    std::fs::remove_dir_all(&gone).unwrap();
+    let anothers = partial(&one).join("another Plop").join("its transfer");
+    std::fs::create_dir_all(&anothers).unwrap();
+
+    desk.run(Command::Leave).await;
+    until(|| !partial(&two).exists()).await;
+    until(|| std::fs::read_dir(partial(&one)).unwrap().count() == 1).await;
+    assert!(anothers.exists());
+    assert!(!gone.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_plop_may_not_write_in_is_shown_and_waited_out() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let folder = desk.received().to_owned();
+    std::fs::create_dir_all(&folder).unwrap();
+    // Everyone is denied making files and folders in it.
+    let permissions = |arguments: [&str; 2]| {
+        let mut change = std::process::Command::new("icacls");
+        let change = change.arg(&folder).args(arguments).output().unwrap();
+        assert!(change.status.success(), "{change:?}");
+    };
+    permissions(["/deny", "*S-1-1-0:(WD,AD)"]);
+    let id = phone.send(&phone.pack(&desk, None, &[("a.txt", b"content")]));
+    let waiting = desk
+        .until_transfer(&id, "trouble", |t| t.trouble.is_some())
+        .await;
+    permissions(["/remove:d", "*S-1-1-0"]);
+    let folder = folder.clone();
+    assert_eq!(waiting.trouble, Some(Trouble::FolderForbidden { folder }));
+    desk.until_state(&id, TransferState::Delivered).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn chunks_lost_after_reporting_them_end_the_transfer() {
     let (server, mut desk) = start().await;
     server.relay();
@@ -584,6 +684,23 @@ async fn a_chunk_the_server_lost_ends_the_transfer() {
     assert_eq!(failed.reason.as_deref(), Some("content_lost"));
     assert_eq!(failed.trouble, None);
     assert!(desk.has_no_leftovers());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_that_isnt_there_right_away_isnt_asked_for_without_end() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    server.judge(|request| match request.contains("/chunks/") {
+        true => Verdict::RefuseFor(404, "not_found", 0),
+        false => Verdict::Pass,
+    });
+    let id = phone.send(&phone.pack(&desk, None, &[("a.txt", b"small")]));
+    let asked = || server.count(&format!("GET transfers/{id}/chunks/0"));
+    until(|| asked() > 0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(asked(), 1);
+    server.stop_judging();
+    desk.until_state(&id, TransferState::Delivered).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -855,6 +972,38 @@ async fn a_long_database_error_is_waited_out() {
     give_back();
     let done = desk.until_state(&id, TransferState::Delivered).await;
     assert_eq!(read(&done.folder.unwrap(), "a.txt"), b"content");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_that_cant_say_so_itself_is_shown_until_it_works() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let fails = |s: &plop_core::Snapshot| s.database_problem.is_some();
+    let works = |s: &plop_core::Snapshot| s.database_problem.is_none();
+    // Once while a transfer is running, and once before anyone knows of it.
+    for is_running in [true, false] {
+        let parcel = phone.pack(&desk, None, &[("a.txt", b"content")]);
+        let send = || {
+            phone.create(&parcel);
+            phone.upload(&parcel, [0]);
+        };
+        if is_running {
+            send();
+            until(|| server.transfer(&parcel.id).unwrap()["received"] == 1).await;
+        }
+        let give_back = desk.take_table("transfers");
+        if !is_running {
+            send();
+        }
+        phone.complete(&parcel);
+        desk.until("the problem", fails).await;
+        // It lasts as long as the trouble does, though other tables work.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert!(fails(&desk.snapshot()));
+        give_back();
+        desk.until("the database working", works).await;
+        desk.until_state(&parcel.id, TransferState::Delivered).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -28,7 +28,7 @@ const USUAL: Size<Pixels> = Size {
     height: px(660.),
 };
 
-const PAGES: [&str; 21] = [
+const PAGES: [&str; 22] = [
     "welcome",
     "expired",
     "removed",
@@ -40,6 +40,7 @@ const PAGES: [&str; 21] = [
     "received",
     "receiving",
     "trouble",
+    "database",
     "offline",
     "too-old",
     "replaced",

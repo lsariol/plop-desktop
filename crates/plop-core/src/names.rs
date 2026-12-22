@@ -33,7 +33,7 @@ pub(crate) fn safe_name(name: &str) -> String {
 fn is_forbidden(c: char) -> bool {
     c.is_control()
         || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-        || matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        || matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Names Windows treats as devices, with or without an extension.
@@ -109,6 +109,7 @@ mod tests {
             ("stream.txt:hidden", "stream.txt_hidden"),
             ("tab\there", "tab_here"),
             ("photo\u{202e}gpj.exe", "photo_gpj.exe"),
+            ("photo\u{61c}gpj.exe", "photo_gpj.exe"),
             ("dots...", "dots"),
             ("trailing. ", "trailing"),
             ("   ", "file"),

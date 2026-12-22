@@ -5,6 +5,7 @@
 //! since several may share a receive folder: other accounts of this PC, or a synced one's others.
 
 use std::collections::HashSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::os::windows::fs::FileExt;
@@ -63,21 +64,42 @@ pub(crate) fn remove_partial(folder: &Path) -> Result<()> {
 }
 
 /// Removes what's left of transfers that are over, after a sign-in ended in the middle of one.
-pub(crate) fn sweep(core: &Core) -> Result<()> {
-    let Ok(folders) = fs::read_dir(core.receive_folder().join(PARTIAL).join(&core.partials)) else {
-        return Ok(());
-    };
-    let found: Vec<PathBuf> = folders.flatten().map(|f| f.path()).collect();
-    let unsettled = core.store.unsettled_transfers()?;
-    let root = core.receive_folder();
-    let in_use: Vec<PathBuf> = unsettled
-        .iter()
-        .map(|(id, _)| partial_folder(core, &root, id))
-        .collect();
-    for folder in found.iter().filter(|f| !in_use.contains(f)) {
-        remove_partial(folder)?;
+/// Nobody waits for it, since looking for a drive that's offline can take long.
+pub(crate) fn sweep(core: &Arc<Core>) {
+    let core = core.clone();
+    std::thread::spawn(move || {
+        if let Err(error) = sweep_all(&core) {
+            tracing::warn!(err = %error, "couldn't look for what's left of old transfers");
+        }
+    });
+}
+
+fn sweep_all(core: &Core) -> Result<()> {
+    for root in core.store.roots()? {
+        let shared = root.join(PARTIAL);
+        let own = shared.join(&core.partials);
+        // A link could lead out of Plop's own folder.
+        if !is_real_folder(&shared) || !is_real_folder(&own) {
+            continue;
+        }
+        let Ok(folders) = fs::read_dir(&own) else {
+            continue;
+        };
+        let found: Vec<fs::DirEntry> = folders.flatten().collect();
+        // Asked for after looking, so one that began meanwhile isn't taken for an old one.
+        let unsettled = core.store.unsettled_transfers()?;
+        let in_use: HashSet<OsString> = unsettled.iter().map(|(id, _)| hex(&id.0).into()).collect();
+        for folder in found.iter().filter(|f| !in_use.contains(&f.file_name())) {
+            if let Err(error) = remove_partial(&folder.path()) {
+                tracing::warn!(err = %error, "couldn't remove what's left of an old transfer");
+            }
+        }
     }
     Ok(())
+}
+
+fn is_real_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|found| found.is_dir())
 }
 
 pub(crate) fn partial_folder(core: &Core, root: &Path, id: &Id) -> PathBuf {
@@ -129,19 +151,17 @@ impl Partial {
             .zip(sizes)
             .map(|(name, size)| size.saturating_sub(on_disk(name)))
             .sum();
-        let missing = |error| {
-            tracing::warn!(err = %error, "the receive folder can't be used");
-            let folder = root.clone();
-            Stop::Wait(Trouble::FolderMissing { folder }, None)
-        };
-        let free = (core.options.free_space)(&root).map_err(missing)?;
+        let free = (core.options.free_space)(&root).map_err(|e| unusable(&root, &e))?;
         if needed > 0 && free < needed.saturating_add(SPARE_SPACE) {
             return Err(Stop::Wait(Trouble::DiskFull { needed, free }, None));
         }
         if !began {
             remove_partial(&folder)?;
         }
-        fs::create_dir_all(&folder).map_err(Error::disk(&folder))?;
+        fs::create_dir_all(&folder).map_err(|error| match is_forbidden(&error) {
+            true => unusable(&root, &error),
+            false => Error::disk(&folder)(error).into(),
+        })?;
         let _ = plop_os::hide(&root.join(PARTIAL));
 
         let there = keep_only(&folder, &names).map_err(Error::disk(&folder))?;
@@ -270,8 +290,8 @@ fn keep_only(folder: &Path, names: &[String]) -> io::Result<HashSet<String>> {
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         match entry.file_name().into_string() {
-            Ok(name) if name == MESSAGE => {}
             Ok(name) if names.contains(&name) => _ = there.insert(name),
+            Ok(name) if name == MESSAGE => {}
             _ if entry.file_type()?.is_dir() => fs::remove_dir_all(entry.path())?,
             _ => fs::remove_file(entry.path())?,
         }
@@ -331,6 +351,24 @@ pub(crate) fn read_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io
     Ok(true)
 }
 
+/// Why nothing can be received in a folder.
+fn unusable(root: &Path, error: &io::Error) -> Stop {
+    tracing::warn!(err = %error, folder = %root.display(), "the receive folder can't be used");
+    let folder = root.to_owned();
+    let trouble = match is_forbidden(error) {
+        true => Trouble::FolderForbidden { folder },
+        false => Trouble::FolderMissing { folder },
+    };
+    Stop::Wait(trouble, None)
+}
+
+fn is_forbidden(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
 /// Chooses the drive, makes or reopens the files, and forgets pieces that aren't in them.
 pub(crate) fn prepare(
     core: &Core,
@@ -344,10 +382,7 @@ pub(crate) fn prepare(
         Some(old) if partial_folder(core, old, id).is_dir() => old.clone(),
         _ => core.receive_folder(),
     };
-    if let Err(error) = fs::create_dir_all(&root) {
-        tracing::warn!(err = %error, "the receive folder can't be made");
-        return Err(Stop::Wait(Trouble::FolderMissing { folder: root }, None));
-    }
+    fs::create_dir_all(&root).map_err(|e| unusable(&root, &e))?;
     core.store.set_root(id, &root)?;
     let pieces = core.store.pieces(id)?;
     let (partial, anew) = Partial::open(core, root, known, content, !pieces.is_empty())?;
@@ -532,6 +567,23 @@ mod tests {
     use plop_protocol::{Codec, ContentKey, FileEntry, encode_piece};
 
     use super::*;
+
+    #[test]
+    fn a_link_isnt_a_folder_to_clean_up() {
+        let base = std::env::temp_dir().join(format!("plop-test-link-{}", std::process::id()));
+        let (real, link) = (base.join("real"), base.join("link"));
+        fs::create_dir_all(&real).unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .args([&link, &real])
+            .output()
+            .unwrap();
+        assert!(made.status.success() && link.is_dir());
+        assert!(is_real_folder(&real));
+        assert!(!is_real_folder(&link));
+        assert!(!is_real_folder(&base.join("nothing")));
+        fs::remove_dir_all(&base).unwrap();
+    }
 
     /// A flush between the mark and the write would leave the piece out for good.
     #[test]

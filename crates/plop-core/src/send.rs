@@ -541,7 +541,8 @@ async fn upload_one(
         match session.api.put_chunk(&id, chunk, sealed, &hash).await {
             Err(error) if matches!(error.code(), Some(Code::BufferFull | Code::RateLimited)) => {
                 drop((slot, permit));
-                let wait = retry_after(&error).unwrap_or_else(|| backoff.next());
+                let wait = retry_after(&error).unwrap_or_default();
+                let wait = wait.max(backoff.next());
                 tokio::time::sleep(wait).await;
             }
             result => return Ok(result.map(|()| size)?),

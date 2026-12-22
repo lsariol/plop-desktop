@@ -13,7 +13,7 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::error::{Error, Result};
 use crate::partial::hex;
 use crate::secrets::{SecretStore, Vault};
-use crate::store::Store;
+use crate::store::{Store, now};
 use crate::view::{
     Account, Command, Connection, Event, Notice, Problem, Reply, Settings, Snapshot, Trouble,
 };
@@ -23,6 +23,7 @@ use crate::{account, devices, pairing, transfers};
 const EVENT_BACKLOG: usize = 256;
 const RECEIVE_FOLDER: &str = "receive_folder";
 const PARTIALS: &str = "partials";
+const DATABASE_WORKED: &str = "database_worked";
 
 /// Where an engine keeps things, and as what it introduces itself.
 #[derive(Clone)]
@@ -251,6 +252,8 @@ pub(crate) struct Core {
     pub partials: String,
     view: Mutex<View>,
     session: Mutex<Option<Arc<crate::account::Session>>>,
+    /// How often the database failed since it last worked. None while it works.
+    database_failures: Mutex<Option<u64>>,
     /// Held by a command that changes who is signed in.
     pub signing: tokio::sync::Mutex<()>,
 }
@@ -282,6 +285,7 @@ impl Core {
             settings: Settings {
                 receive_folder: receive_folder.unwrap_or_else(|| options.receive_folder.clone()),
             },
+            database_problem: None,
         };
         Ok(Arc::new(Self {
             vault: Vault(options.secrets.clone()),
@@ -293,6 +297,7 @@ impl Core {
                 sender: broadcast::Sender::new(EVENT_BACKLOG),
             }),
             session: Mutex::new(None),
+            database_failures: Mutex::new(None),
             signing: tokio::sync::Mutex::new(()),
         }))
     }
@@ -309,6 +314,7 @@ impl Core {
             Event::Connection(connection) => view.snapshot.connection != *connection,
             Event::Invite(invite) => view.snapshot.invite != *invite,
             Event::Comparison(comparison) => view.snapshot.comparison != *comparison,
+            Event::DatabaseProblem(problem) => view.snapshot.database_problem != *problem,
             _ => true,
         };
         if news {
@@ -320,6 +326,22 @@ impl Core {
 
     pub fn tell(&self, notice: Notice) {
         self.emit(Event::Notice(notice));
+    }
+
+    /// Shows an error that is the database's, which the database can't record itself.
+    pub fn heed(self: &Arc<Self>, error: &Error) {
+        if !matches!(error, Error::Database(_)) {
+            return;
+        }
+        let mut failures = lock(&self.database_failures);
+        self.emit(Event::DatabaseProblem(Some(error.to_string())));
+        match &mut *failures {
+            Some(failures) => *failures += 1,
+            None => {
+                *failures = Some(1);
+                tokio::spawn(watch_database(Arc::downgrade(self)));
+            }
+        }
     }
 
     /// Records what a transfer waits for, or that nothing is in its way.
@@ -384,6 +406,25 @@ impl Core {
     pub fn end_session(&self) {
         if let Some(session) = lock(&self.session).take() {
             session.stop();
+        }
+    }
+}
+
+/// Clears the database's problem once it can be written and nothing failed for a while.
+async fn watch_database(core: Weak<Core>) {
+    let failures = || Some(*lock(&core.upgrade()?.database_failures));
+    let Some(longest_retry) = core.upgrade().map(|c| c.options.timing.longest_retry) else {
+        return;
+    };
+    while let Some(before) = failures() {
+        // By then, whatever failed was tried again.
+        tokio::time::sleep(longest_retry * 2).await;
+        let Some(core) = core.upgrade() else { return };
+        let mut failures = lock(&core.database_failures);
+        if *failures == before && core.store.set(DATABASE_WORKED, &now()).is_ok() {
+            *failures = None;
+            core.emit(Event::DatabaseProblem(None));
+            return;
         }
     }
 }

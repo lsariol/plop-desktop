@@ -173,6 +173,7 @@ fn state(transfer: &Transfer) -> (Tone, String) {
         let words = match trouble {
             Trouble::DiskFull { .. } => "Low storage",
             Trouble::FolderMissing { .. } => "Folder missing",
+            Trouble::FolderForbidden { .. } => "No access",
             Trouble::FileMissing { .. } => "File missing",
             Trouble::UntrustedSender => "Not opened",
             Trouble::Other { .. } => "Stuck",
@@ -226,6 +227,7 @@ pub fn needs_person(trouble: &Trouble) -> bool {
     match trouble {
         Trouble::DiskFull { .. }
         | Trouble::FolderMissing { .. }
+        | Trouble::FolderForbidden { .. }
         | Trouble::FileMissing { .. }
         | Trouble::UntrustedSender
         | Trouble::Other { .. } => true,
@@ -252,6 +254,10 @@ pub fn trouble_words(trouble: &Trouble) -> String {
             "Plop can't reach {}. Connect the drive, or choose another folder in Settings.",
             folder.display()
         ),
+        Trouble::FolderForbidden { folder } => format!(
+            "Windows doesn't let Plop write in {}. Choose another folder in Settings.",
+            folder.display()
+        ),
         Trouble::FileLocked { path } => format!(
             "Another program is using {}. Plop keeps trying.",
             file_name(path)
@@ -265,7 +271,16 @@ pub fn trouble_words(trouble: &Trouble) -> String {
     }
 }
 
-fn file_name(path: &std::path::Path) -> String {
+/// What a failing database means. The engine's own message starts with where it comes from.
+pub fn database_words(problem: &str) -> String {
+    let why = problem.strip_prefix("Database: ").unwrap_or(problem);
+    format!(
+        "Plop can't save anything, so nothing arrives: {}",
+        plain(why)
+    )
+}
+
+pub fn file_name(path: &std::path::Path) -> String {
     plain(&path.file_name().unwrap_or_default().to_string_lossy())
 }
 
@@ -306,6 +321,9 @@ pub fn standing(snapshot: &Snapshot, set_up: bool) -> Standing {
     }
     if let Some(device) = snapshot.devices.iter().find(|d| d.waiting) {
         return Standing::Attention(format!("{} wants to join", plain(&device.name)));
+    }
+    if snapshot.database_problem.is_some() {
+        return attention("can't save what arrives");
     }
     let stuck = snapshot.transfers.iter().any(|t| {
         t.direction == Direction::Incoming
@@ -517,6 +535,7 @@ pub mod tests {
             settings: Settings {
                 receive_folder: r"C:\Plop".into(),
             },
+            database_problem: None,
         }
     }
 
@@ -600,6 +619,11 @@ pub mod tests {
         stuck.trouble = Some(Trouble::DiskFull { needed: 0, free: 0 });
         snapshot.transfers = vec![stuck];
         assert!(matches!(standing(&snapshot, true), Standing::Attention(_)));
+        snapshot.database_problem = Some("Database: disk I/O error.".into());
+        assert_eq!(
+            standing(&snapshot, true),
+            Standing::Attention("can't save what arrives".into())
+        );
 
         let mut waiting = device(3, "Pixel");
         waiting.waiting = true;
@@ -663,6 +687,8 @@ pub mod tests {
         assert_eq!(approved_by(&snapshot, &[]), None);
         let mut doubled = snapshot.clone();
         doubled.devices.push(device(0xab, "iPhone"));
+        assert_eq!(device_name(&doubled, &id(0xab)), "iPhone (ABAB ABAB)");
+        doubled.devices[1].name = "iPhone\u{200b}".into();
         assert_eq!(device_name(&doubled, &id(0xab)), "iPhone (ABAB ABAB)");
         assert_eq!(device_name(&doubled, &id(1)), "Desk");
         assert_eq!(files_words(&["a.JPG", "b.heic"]), "2 photos");

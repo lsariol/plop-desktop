@@ -77,14 +77,14 @@ plop-dev --profile desk send laptop --text "Hello" README.md
 
 ## Configuration
 
-What a person can choose is in Plop's Settings. These variables are for development. A build made
-with `cargo run` or `cargo build` never touches an installed Plop: it has its own name in Windows
-and keeps everything in `.dev\run`. A release build does so only with `PLOP_DEV_FOLDER`; without
-it, it uses the data of the installed Plop.
+What a person can choose is in Plop's Settings. These variables are for development. Only an
+installed release uses a person's real data. Every other build is a development copy, which never
+touches an installed Plop: it has its own name in Windows and keeps everything in `.dev\run`. An
+installed release ignores the first three variables.
 
 | Variable | What it does |
 |---|---|
-| `PLOP_DEV_FOLDER` | Makes any build a development copy that keeps everything in this folder |
+| `PLOP_DEV_FOLDER` | The folder a development copy keeps everything in, instead of `.dev\run` |
 | `PLOP_DEV_SERVER` | The server a development copy suggests, `http://127.0.0.1:8787` by default |
 | `PLOP_UPDATE_SOURCE` | The folder or address a development copy takes updates from |
 | `PLOP_LOG` | What goes in the log, such as `debug`. The log is in the data folder, under `logs` |
