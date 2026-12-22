@@ -127,6 +127,7 @@ impl Plop {
             let plop = plop.clone();
             move |cx| {
                 plop.update(cx, |this, _| this.let_go());
+                tracing::info!("Plop ends");
                 async {}
             }
         })
