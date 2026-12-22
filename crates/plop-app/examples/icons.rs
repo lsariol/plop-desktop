@@ -25,7 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&app)?;
 
     // For notifications, which show it small.
-    fs::write(app.join("plop.png"), draw(drawing(128), 128)?)?;
+    fs::write(app.join("plop.png"), draw(drawing(16), 128)?)?;
     fs::write(app.join("plop.ico"), ico(&APP, "")?)?;
     fs::write(app.join("offline.ico"), ico(&TRAY, OFFLINE)?)?;
     fs::write(app.join("attention.ico"), ico(&TRAY, ATTENTION)?)?;
