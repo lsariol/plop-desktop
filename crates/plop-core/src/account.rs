@@ -31,6 +31,9 @@ const PASSWORD_SEEN: &str = "password_seen";
 const RESETTING: &str = "resetting";
 /// Chunks in flight at once, all transfers together, counted in KiB: eight of the usual size.
 const CHUNK_BUDGET: usize = 32 << 10;
+/// Uploads at once, all transfers together. The server allows 16 and may count ones whose
+/// connection died for minutes, so this leaves room for two rounds of those.
+const UPLOADS: usize = 5;
 /// How often a request whose answer was lost is repeated before giving up.
 const TRIES: u32 = 3;
 
@@ -60,6 +63,7 @@ pub(crate) struct Session {
     pub pairing: tokio::sync::Mutex<pairing::Pairing>,
     pub transfers: Transfers,
     pub chunk_budget: Arc<Semaphore>,
+    pub upload_slots: Arc<Semaphore>,
     /// Held while asking for the device list, so an older answer never follows a newer one.
     pub refreshing: tokio::sync::Mutex<()>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -232,6 +236,7 @@ fn start_session(
         pairing: tokio::sync::Mutex::default(),
         transfers: Transfers::default(),
         chunk_budget: Arc::new(Semaphore::new(CHUNK_BUDGET)),
+        upload_slots: Arc::new(Semaphore::new(UPLOADS)),
         refreshing: tokio::sync::Mutex::default(),
         tasks: Mutex::default(),
     });

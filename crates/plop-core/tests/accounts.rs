@@ -225,6 +225,29 @@ async fn different_numbers_turn_the_device_away() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn any_trusted_device_can_turn_one_away_while_another_compares() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two, mut three) = (Desk::new(), Desk::new(), Desk::new());
+    one.register(&server).await;
+    join_by_link(&mut one, &mut two).await;
+    let new = let_wait(&server, &mut one, &mut three).await;
+    one.run(Command::Compare { device: new }).await;
+    number(&mut one).await;
+    let waits = |s: &Snapshot| s.devices.iter().any(|d| d.id == new && d.waiting);
+    two.until("the waiting device", waits).await;
+    two.run(Command::Reject { device: new }).await;
+    let rejected = |n: &Notice| {
+        let why = ComparisonEnd::Rejected;
+        matches!(n, Notice::ComparisonEnded { why: found, .. } if *found == why)
+    };
+    one.until_notice("the end", rejected).await;
+    assert_eq!(one.snapshot().comparison, None);
+    three
+        .until("being removed", is_signed_out(Some(SignedOut::Removed)))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_swapped_nonce_is_noticed() {
     let server = FakeServer::start().await;
     let (mut one, mut two) = (Desk::new(), Desk::new());

@@ -5,7 +5,7 @@ mod api;
 mod error;
 mod state;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -54,6 +54,7 @@ pub(crate) struct Fake {
     alter_devices: Mutex<Option<AlterAnswer>>,
     alter_steps: Mutex<Option<AlterAnswer>>,
     silent: AtomicBool,
+    uploads: AtomicUsize,
     number: AtomicU64,
     heartbeat: Duration,
 }
@@ -76,6 +77,7 @@ impl FakeServer {
             alter_devices: Mutex::default(),
             alter_steps: Mutex::default(),
             silent: AtomicBool::new(false),
+            uploads: AtomicUsize::new(0),
             number: AtomicU64::new(0),
             heartbeat: Duration::from_secs(30),
         });

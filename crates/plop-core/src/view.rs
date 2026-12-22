@@ -417,7 +417,7 @@ pub struct Transfer {
     pub peer: Id,
     pub peer_name: String,
     pub state: TransferState,
-    /// Why it failed: the protocol's reason, such as `digest_mismatch`.
+    /// Why it failed: the protocol's reason, such as `digest_mismatch` or `content_lost`.
     pub reason: Option<String>,
     /// What it's waiting for, only while it's unfinished. Plop tries again by itself.
     pub trouble: Option<Trouble>,

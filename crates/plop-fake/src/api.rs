@@ -1,6 +1,7 @@
 //! The HTTP API and the event connection.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use axum::body::Bytes as Body;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
@@ -63,11 +64,43 @@ pub(crate) fn router(fake: Arc<Fake>) -> Router {
     Router::new().nest("/api/v1", api)
 }
 
+/// Uploads of all devices at once. The real server allows this many to each.
+const MOST_UPLOADS: usize = 16;
+
+struct Upload {
+    fake: Arc<Fake>,
+    others: usize,
+}
+
+impl Upload {
+    fn start(fake: &Arc<Fake>) -> Self {
+        Self {
+            others: fake.uploads.fetch_add(1, Ordering::SeqCst),
+            fake: fake.clone(),
+        }
+    }
+}
+
+impl Drop for Upload {
+    fn drop(&mut self) {
+        self.fake.uploads.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Notes each request, and does to it what a test asked for.
 async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next) -> Response {
     let path = request.uri().to_string();
     let line = format!("{} {}", request.method(), path.trim_start_matches('/'));
     let verdict = fake.judge(&line);
+    let _upload = if line.starts_with("PUT transfers/") {
+        let upload = Upload::start(&fake);
+        if upload.others >= MOST_UPLOADS {
+            return Refusal::new(429, "rate_limited").after(1).into_response();
+        }
+        Some(upload)
+    } else {
+        None
+    };
     match verdict {
         Verdict::Pass => next.run(request).await,
         Verdict::Refuse(status, code) => Refusal::new(status, code).into_response(),

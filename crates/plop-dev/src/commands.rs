@@ -32,6 +32,7 @@ Devices
   devices                               List the devices
   invite                                Show a link and a short code, and wait for a device
   approve [device]                      Compare a number with a waiting device
+  reject <device>                       Turn a waiting device away
   revoke <device>                       Remove a device, and those it brought
 
 Transfers
@@ -125,6 +126,12 @@ pub async fn run(engine: &Engine, command: &str, args: &Args, name: &str) -> Res
         "devices" => plop.devices().await,
         "invite" => plop.invite().await,
         "approve" => plop.approve(args.words.get(1)).await,
+        "reject" => {
+            let now = plop.connect().await?;
+            let device = find(&now.devices, &word("reject <device>")?)?.id;
+            plop.run(Command::Reject { device }).await?;
+            done("Turned away.")
+        }
         "revoke" => plop.revoke(&word("revoke <device>")?).await,
         "send" => {
             let to = word("send <device> [--text <text>] [file…]")?;

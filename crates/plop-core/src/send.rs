@@ -351,7 +351,6 @@ impl Sending<'_> {
         completed.map_err(|error| match error.code() {
             // The next attempt asks which ones.
             Some(Code::MissingChunks) => Stop::Wait(Trouble::ServerBusy, None),
-            Some(Code::WrongState) => Stop::Changed,
             _ => error.into(),
         })
     }
@@ -514,6 +513,8 @@ async fn upload_one(
     let size = source.piece(chunk).size;
     let mut backoff = Backoff::new(&core.options.timing);
     loop {
+        let slot = session.upload_slots.clone().acquire_owned().await;
+        let slot = slot.expect("the slots are never closed");
         let budget = session.chunk_budget.clone();
         let permit = budget.acquire_many_owned(size.div_ceil(1 << 10) as u32);
         let permit = permit.await.expect("the budget is never closed");
@@ -526,11 +527,10 @@ async fn upload_one(
         let (sealed, hash) = spawn_blocking(seal).await.expect("sealing doesn't panic")?;
         match session.api.put_chunk(&id, chunk, sealed, &hash).await {
             Err(error) if matches!(error.code(), Some(Code::BufferFull | Code::RateLimited)) => {
-                drop(permit);
+                drop((slot, permit));
                 let wait = retry_after(&error).unwrap_or_else(|| backoff.next());
                 tokio::time::sleep(wait).await;
             }
-            Err(error) if error.is(Code::WrongState) => return Err(Stop::Changed),
             result => return Ok(result.map(|()| size)?),
         }
     }

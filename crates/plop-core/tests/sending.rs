@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::{Desk, Phone, noise, until};
 use plop_core::{Command, Notice, ProblemKind, Reply, TransferState, Trouble};
 use plop_fake::{FakeServer, Verdict};
@@ -127,6 +129,49 @@ async fn a_busy_server_is_waited_for() {
         .await;
     assert_eq!(waiting.trouble, Some(Trouble::QuotaFull));
     server.stop_judging();
+    desk.until_state(&id, TransferState::Sent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn many_transfers_share_the_uploads_the_server_allows() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    server.judge(|request| match request {
+        put if put.starts_with("PUT") => Verdict::Delay(Duration::from_millis(100)),
+        _ => Verdict::Pass,
+    });
+    let files: Vec<_> = (0..8)
+        .map(|n| desk.file(&format!("{n}.txt"), b"small"))
+        .collect();
+    let mut sent = vec![];
+    for _ in 0..4 {
+        sent.push(desk.send(phone.id, None, files.clone()).await);
+    }
+    for id in sent {
+        desk.until_state(&id, TransferState::Sent).await;
+    }
+    // One more than needed would have been refused and sent again.
+    assert_eq!(server.count("PUT"), 4 * 8);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limited_rate_is_waited_out_however_often_it_happens() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let mut asked = 0;
+    server.judge(move |request| {
+        if request.starts_with("GET") {
+            return Verdict::Pass;
+        }
+        asked += 1;
+        // Creating is refused first, then the upload, then completing.
+        match asked {
+            11 | 22 | 33.. => Verdict::Pass,
+            _ => Verdict::RefuseFor(429, "rate_limited", 0),
+        }
+    });
+    let file = desk.file("a.txt", b"small");
+    let id = desk.send(phone.id, None, vec![file]).await;
     desk.until_state(&id, TransferState::Sent).await;
 }
 
