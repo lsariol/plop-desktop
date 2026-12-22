@@ -1,0 +1,610 @@
+//! What to show for the engine's state: which words, and what can be done about it.
+
+use plop_core::{
+    Account, ComparisonEnd, Connection, Device, Direction, Id, Problem, ProblemKind, SignedOut,
+    Snapshot, Transfer, TransferState, Trouble,
+};
+
+use crate::text::{count, links, list, plain, size};
+
+/// Files listed on a card before "and 4 more".
+const FILES_SHOWN: usize = 4;
+
+/// Which part of Plop the window shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    /// The engine couldn't start.
+    Broken,
+    Starting,
+    SignedOut,
+    /// Another device has to approve this one.
+    Waiting,
+    /// The last of the first-run steps.
+    Done,
+    Main,
+}
+
+pub fn stage(snapshot: Option<&Snapshot>, broken: bool, set_up: bool) -> Stage {
+    match snapshot.map(|s| &s.account) {
+        _ if broken => Stage::Broken,
+        None => Stage::Starting,
+        Some(Account::SignedOut { .. }) => Stage::SignedOut,
+        Some(Account::Waiting(_)) => Stage::Waiting,
+        Some(Account::Ready(_)) if set_up => Stage::Main,
+        Some(Account::Ready(_)) => Stage::Done,
+    }
+}
+
+/// How something is going. Never shown by color alone: words or a symbol say the same.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Calm,
+    Good,
+    Bad,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Message,
+    Link,
+    Files,
+}
+
+/// Something a person can do with a transfer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Offer {
+    OpenLink(String),
+    Copy,
+    OpenFolder,
+    TryAgain,
+    Decline,
+}
+
+/// A received transfer as the list shows it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Card {
+    pub id: Id,
+    pub kind: Kind,
+    pub from: String,
+    pub at: i64,
+    pub text: Option<String>,
+    /// Name and size.
+    pub files: Vec<(String, String)>,
+    pub more_files: usize,
+    /// How it's going, unless it simply arrived.
+    pub status: Option<(Tone, String)>,
+    /// From 0 to 1 while it's arriving.
+    pub progress: Option<f32>,
+    pub offers: Vec<Offer>,
+}
+
+/// What arrived, newest first. Transfers this PC sent aren't in it.
+pub fn received(snapshot: &Snapshot) -> Vec<Card> {
+    let incoming = |t: &&Transfer| t.direction == Direction::Incoming;
+    snapshot
+        .transfers
+        .iter()
+        .filter(incoming)
+        .map(card)
+        .collect()
+}
+
+fn card(transfer: &Transfer) -> Card {
+    let text = transfer
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    let found = text.map(links).unwrap_or_default();
+    let kind = if !transfer.files.is_empty() {
+        Kind::Files
+    } else if found.len() == 1 && text == Some(found[0].as_str()) {
+        Kind::Link
+    } else {
+        Kind::Message
+    };
+    let arriving = !transfer.state.is_finished();
+    let mut offers = Vec::new();
+    if arriving {
+        if transfer.trouble.is_some() {
+            offers.push(Offer::TryAgain);
+        }
+        offers.push(Offer::Decline);
+    } else if transfer.state == TransferState::Delivered {
+        if !transfer.files.is_empty() && transfer.folder.is_some() {
+            offers.push(Offer::OpenFolder);
+        }
+        if let [link] = &found[..] {
+            offers.push(Offer::OpenLink(link.clone()));
+        }
+        if text.is_some() {
+            offers.push(Offer::Copy);
+        }
+    }
+    Card {
+        id: transfer.id,
+        kind,
+        from: plain(&transfer.peer_name),
+        at: transfer.finished_at.unwrap_or(transfer.added_at),
+        text: text.map(str::to_owned),
+        files: transfer
+            .files
+            .iter()
+            .take(FILES_SHOWN)
+            .map(|file| (plain(&file.name), size(file.size)))
+            .collect(),
+        more_files: transfer.files.len().saturating_sub(FILES_SHOWN),
+        status: status(transfer),
+        progress: arriving.then(|| fraction(transfer)),
+        offers,
+    }
+}
+
+fn fraction(transfer: &Transfer) -> f32 {
+    if transfer.total_bytes == 0 {
+        return 0.0;
+    }
+    (transfer.done_bytes as f64 / transfer.total_bytes as f64).clamp(0.0, 1.0) as f32
+}
+
+fn status(transfer: &Transfer) -> Option<(Tone, String)> {
+    if !transfer.state.is_finished()
+        && let Some(trouble) = &transfer.trouble
+    {
+        let tone = if needs_person(trouble) {
+            Tone::Bad
+        } else {
+            Tone::Calm
+        };
+        return Some((tone, trouble_words(trouble)));
+    }
+    let words = match transfer.state {
+        TransferState::Delivered => return None,
+        TransferState::Receiving if transfer.total_bytes == 0 => "Receiving".to_owned(),
+        TransferState::Receiving => format!(
+            "Receiving, {:.0}% of {}",
+            (fraction(transfer) * 100.0).floor(),
+            size(transfer.total_bytes)
+        ),
+        TransferState::Saving => "Saving".to_owned(),
+        TransferState::Sending | TransferState::Sent => "On its way".to_owned(),
+        TransferState::Declined => "You turned this down".to_owned(),
+        TransferState::Canceled => "The sender canceled this".to_owned(),
+        TransferState::Expired => "This waited too long and was removed. Send it again.".to_owned(),
+        TransferState::Failed => {
+            return Some((Tone::Bad, failure_words(transfer.reason.as_deref())));
+        }
+    };
+    Some((Tone::Calm, words))
+}
+
+fn failure_words(reason: Option<&str>) -> String {
+    match reason {
+        Some("sender_revoked") => "The device that sent this was removed from your account.",
+        Some("destination_revoked") => "This PC was removed from the account before it arrived.",
+        Some("chunks_lost" | "digest_mismatch" | "bad_content") => {
+            "Part of this was damaged on the way. Send it again."
+        }
+        _ => "This didn't arrive. Send it again.",
+    }
+    .to_owned()
+}
+
+/// Whether something only gets better when a person does something.
+fn needs_person(trouble: &Trouble) -> bool {
+    match trouble {
+        Trouble::DiskFull { .. }
+        | Trouble::FolderMissing { .. }
+        | Trouble::FileMissing { .. }
+        | Trouble::UntrustedSender
+        | Trouble::Other { .. } => true,
+        Trouble::Offline
+        | Trouble::ServerBusy
+        | Trouble::QuotaFull
+        | Trouble::FileLocked { .. }
+        | Trouble::UnverifiedReceipt => false,
+    }
+}
+
+fn trouble_words(trouble: &Trouble) -> String {
+    match trouble {
+        Trouble::Offline => "Waiting for the connection".to_owned(),
+        Trouble::ServerBusy => "The server is busy. Plop keeps trying.".to_owned(),
+        Trouble::QuotaFull => "The server is full. Plop keeps trying.".to_owned(),
+        Trouble::DiskFull { needed: 0, .. } => "The drive is full. Free up some space.".to_owned(),
+        Trouble::DiskFull { needed, free } => format!(
+            "The drive is too full: this needs {}, and {} is free.",
+            size(*needed),
+            size(*free)
+        ),
+        Trouble::FolderMissing { folder } => format!(
+            "Plop can't reach {}. Connect the drive, or choose another folder in Settings.",
+            folder.display()
+        ),
+        Trouble::FileLocked { path } => format!(
+            "Another program is using {}. Plop keeps trying.",
+            file_name(path)
+        ),
+        Trouble::FileMissing { path } => format!("{} isn't there any more.", file_name(path)),
+        Trouble::UntrustedSender => {
+            "This came from a device you haven't approved, so Plop didn't open it.".to_owned()
+        }
+        Trouble::UnverifiedReceipt => "Waiting for the other device to confirm".to_owned(),
+        Trouble::Other { message } => plain(message),
+    }
+}
+
+fn file_name(path: &std::path::Path) -> String {
+    plain(&path.file_name().unwrap_or_default().to_string_lossy())
+}
+
+/// How the connection is, in a few words, and whether trying again by hand makes sense.
+pub fn connection(connection: &Connection) -> (Tone, &'static str, Option<&'static str>) {
+    match connection {
+        Connection::Online => (Tone::Good, "Connected", None),
+        Connection::Connecting => (Tone::Calm, "Connecting…", None),
+        Connection::Offline => (Tone::Calm, "Offline", None),
+        Connection::Retrying { .. } => (Tone::Calm, "Offline", Some("Try now")),
+        Connection::TooOld => (Tone::Bad, "Needs an update", None),
+        Connection::Replaced => (Tone::Bad, "Open in another copy", Some("Use this one")),
+    }
+}
+
+/// What the tray icon tells.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    Connected,
+    Offline,
+    /// Plop needs the person. The words say what for.
+    Attention(String),
+}
+
+/// How Plop as a whole is doing. `set_up` is false until the first-run steps are done.
+pub fn standing(snapshot: &Snapshot, set_up: bool) -> Standing {
+    let attention = |words: &str| Standing::Attention(words.to_owned());
+    match &snapshot.account {
+        Account::SignedOut { .. } if set_up => return attention("sign in again"),
+        Account::SignedOut { .. } => return attention("finish setting up"),
+        Account::Waiting(_) => return attention("approve this PC on another device"),
+        Account::Ready(_) => {}
+    }
+    match snapshot.connection {
+        Connection::TooOld => return attention("needs an update"),
+        Connection::Replaced => return attention("open in another copy"),
+        _ => {}
+    }
+    if let Some(device) = snapshot.devices.iter().find(|d| d.waiting) {
+        return Standing::Attention(format!("{} wants to join", plain(&device.name)));
+    }
+    let stuck = snapshot.transfers.iter().any(|t| {
+        t.direction == Direction::Incoming
+            && !t.state.is_finished()
+            && t.trouble.as_ref().is_some_and(needs_person)
+    });
+    if stuck {
+        return attention("something can't arrive");
+    }
+    match snapshot.connection {
+        Connection::Online => Standing::Connected,
+        _ => Standing::Offline,
+    }
+}
+
+/// Whether quitting now would interrupt something. What's stuck doesn't count.
+pub fn is_transferring(snapshot: &Snapshot) -> bool {
+    snapshot.transfers.iter().any(|t| {
+        matches!(
+            t.state,
+            TransferState::Receiving | TransferState::Saving | TransferState::Sending
+        ) && t.trouble.is_none()
+    })
+}
+
+pub fn device_kind(device: &Device) -> &'static str {
+    match (device.kind.as_str(), device.platform.as_str()) {
+        ("desktop", "windows") => "Windows PC",
+        ("desktop", _) => "Computer",
+        ("extension", _) => "Browser extension",
+        (_, "ios") => "iPhone",
+        (_, "android") => "Android phone",
+        (_, "windows" | "macos" | "linux") => "Browser on a computer",
+        _ => "Browser",
+    }
+}
+
+/// The start of a device's ID, as `3F9A 02C7`. The server chooses the name a device is shown
+/// with, but can't choose this.
+pub fn short_id(id: &Id) -> String {
+    let [a, b, c, d, ..] = id.0;
+    format!("{a:02X}{b:02X} {c:02X}{d:02X}")
+}
+
+pub fn device_name(snapshot: &Snapshot, id: &Id) -> String {
+    snapshot.devices.iter().find(|d| d.id == *id).map_or_else(
+        || format!("a removed device ({})", short_id(id)),
+        |d| plain(&d.name),
+    )
+}
+
+/// Who approved a device: `Approved by this PC and iPhone`.
+pub fn approved_by(snapshot: &Snapshot, by: &[Id]) -> Option<String> {
+    let names: Vec<String> = by
+        .iter()
+        .map(|id| match snapshot.devices.iter().find(|d| d.id == *id) {
+            Some(device) if device.this_device => "this PC".to_owned(),
+            _ => device_name(snapshot, id),
+        })
+        .collect();
+    (!names.is_empty()).then(|| format!("Approved by {}", list(&names)))
+}
+
+/// Why the person has to sign in again. None for the first time.
+pub fn signed_out_words(why: Option<SignedOut>) -> Option<&'static str> {
+    Some(match why? {
+        SignedOut::Expired => "You were signed out. Sign in again to keep receiving.",
+        SignedOut::Removed => {
+            "This PC was removed from the account. Sign in to add it again. Files you already received are still here."
+        }
+        SignedOut::KeysLost => {
+            "Windows lost this PC's sign-in, so it has to be added again. Files you already received are still here."
+        }
+        SignedOut::TooManyAttempts => {
+            "The numbers didn't match three times. Sign in again to start over."
+        }
+    })
+}
+
+pub fn comparison_end_words(end: ComparisonEnd, name: &str) -> String {
+    match end {
+        ComparisonEnd::Rejected => format!("{name} wasn't added."),
+        ComparisonEnd::Tampered => format!(
+            "The check with {name} failed, so it wasn't added. Someone may be interfering with your connection. Try another network."
+        ),
+        ComparisonEnd::Replaced => {
+            format!("Another of your devices is comparing numbers with {name}.")
+        }
+        ComparisonEnd::TooManyAttempts => {
+            format!("The check with {name} failed three times. Sign in on {name} again.")
+        }
+    }
+}
+
+/// A problem in words for people. The engine's own message starts with where it comes from, which
+/// is for the log.
+pub fn problem_words(problem: &Problem) -> String {
+    let code = match &problem.kind {
+        ProblemKind::Offline => {
+            return "Plop can't reach the server. Check your internet connection.".to_owned();
+        }
+        ProblemKind::Server(code) => code.as_str(),
+        _ => "",
+    };
+    match code {
+        "forbidden" => "That username or password isn't right.",
+        "invalid_code" => "That code isn't right, or it was already used.",
+        "conflict" => "That name is taken. Choose another one.",
+        "rate_limited" => "Too many tries. Wait a minute, then try again.",
+        "client_too_old" => "This version of Plop is too old. Update it, then try again.",
+        "internal" | "unavailable" => "The server has a problem. Try again in a few minutes.",
+        _ => {
+            let message = &problem.message;
+            let without_source = message.strip_prefix("Server: ").unwrap_or(message);
+            return plain(without_source);
+        }
+    }
+    .to_owned()
+}
+
+/// What several files are called together.
+pub fn files_words(names: &[&str]) -> String {
+    let is_photo = |name: &&&str| {
+        let ending = name
+            .rsplit('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        matches!(
+            ending.as_str(),
+            "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "gif" | "avif" | "dng"
+        )
+    };
+    if names.iter().filter(is_photo).count() == names.len() {
+        count(names.len(), "photo", "photos")
+    } else {
+        count(names.len(), "file", "files")
+    }
+}
+
+#[cfg(test)]
+pub mod tests {
+    use plop_core::{Settings, SignedIn, TransferFile};
+
+    use super::*;
+
+    pub fn id(number: u8) -> Id {
+        plop_core::Id::from_slice(&[number; 16]).unwrap()
+    }
+
+    pub fn arrived(number: u8, text: Option<&str>, files: &[&str]) -> Transfer {
+        Transfer {
+            id: id(number),
+            direction: Direction::Incoming,
+            peer: id(200),
+            peer_name: "iPhone".into(),
+            state: TransferState::Delivered,
+            reason: None,
+            trouble: None,
+            text: text.map(str::to_owned),
+            tags: vec![],
+            files: files
+                .iter()
+                .map(|name| TransferFile {
+                    name: (*name).into(),
+                    size: 2048,
+                    path: None,
+                })
+                .collect(),
+            total_bytes: 2048,
+            done_bytes: 2048,
+            folder: Some(r"C:\Plop\1".into()),
+            added_at: 1,
+            finished_at: Some(2),
+        }
+    }
+
+    pub fn device(number: u8, name: &str) -> Device {
+        Device {
+            id: id(number),
+            name: name.into(),
+            kind: "web".into(),
+            platform: "ios".into(),
+            this_device: number == 1,
+            trusted: true,
+            waiting: false,
+            online: true,
+            can_receive: true,
+            keys_refused: false,
+            approved_by: vec![],
+            last_seen_at: Some(1),
+        }
+    }
+
+    pub fn ready() -> Snapshot {
+        Snapshot {
+            account: Account::Ready(SignedIn {
+                server: "https://plop.example/".into(),
+                account: id(9),
+                device: id(1),
+                device_name: "Desk".into(),
+            }),
+            connection: Connection::Online,
+            devices: vec![device(1, "Desk"), device(2, "iPhone")],
+            invite: None,
+            comparison: None,
+            transfers: vec![],
+            settings: Settings {
+                receive_folder: r"C:\Plop".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn what_arrived_offers_what_fits_it() {
+        let offers = |t: &Transfer| card(t).offers;
+        assert_eq!(offers(&arrived(1, Some("hi"), &[])), [Offer::Copy]);
+        let link = "https://a.example/x";
+        let one = card(&arrived(1, Some(link), &[]));
+        assert_eq!(one.kind, Kind::Link);
+        assert_eq!(one.offers, [Offer::OpenLink(link.into()), Offer::Copy]);
+        let two = arrived(1, Some("https://a.example https://b.example"), &[]);
+        assert_eq!(offers(&two), [Offer::Copy]);
+        let files = card(&arrived(1, Some("look"), &["a", "b", "c", "d", "e"]));
+        assert_eq!(files.offers, [Offer::OpenFolder, Offer::Copy]);
+        assert_eq!((files.files.len(), files.more_files), (4, 1));
+        assert_eq!(files.status, None);
+    }
+
+    #[test]
+    fn a_transfer_on_its_way_shows_progress_or_what_is_wrong() {
+        let mut transfer = arrived(1, None, &["film.mp4"]);
+        transfer.state = TransferState::Receiving;
+        transfer.total_bytes = 10 << 20;
+        transfer.done_bytes = 10_485_759;
+        let shown = card(&transfer);
+        // Never 100% before it's done.
+        assert_eq!(
+            shown.status,
+            Some((Tone::Calm, "Receiving, 99% of 10 MB".into()))
+        );
+        assert_eq!(shown.offers, [Offer::Decline]);
+
+        transfer.trouble = Some(Trouble::DiskFull {
+            needed: 10 << 20,
+            free: 1 << 20,
+        });
+        let shown = card(&transfer);
+        assert_eq!(shown.status.unwrap().0, Tone::Bad);
+        assert_eq!(shown.offers, [Offer::TryAgain, Offer::Decline]);
+    }
+
+    #[test]
+    fn the_tray_asks_for_what_matters_most() {
+        let mut snapshot = ready();
+        assert_eq!(standing(&snapshot, true), Standing::Connected);
+        snapshot.connection = Connection::Connecting;
+        assert_eq!(standing(&snapshot, true), Standing::Offline);
+
+        let mut stuck = arrived(1, None, &["a"]);
+        stuck.state = TransferState::Receiving;
+        stuck.trouble = Some(Trouble::Offline);
+        snapshot.transfers = vec![stuck.clone()];
+        assert_eq!(standing(&snapshot, true), Standing::Offline);
+        stuck.trouble = Some(Trouble::DiskFull { needed: 0, free: 0 });
+        snapshot.transfers = vec![stuck];
+        assert!(matches!(standing(&snapshot, true), Standing::Attention(_)));
+
+        let mut waiting = device(3, "Pixel");
+        waiting.waiting = true;
+        snapshot.devices.push(waiting);
+        assert_eq!(
+            standing(&snapshot, true),
+            Standing::Attention("Pixel wants to join".into())
+        );
+        snapshot.account = Account::SignedOut { why: None };
+        assert_eq!(
+            standing(&snapshot, false),
+            Standing::Attention("finish setting up".into())
+        );
+    }
+
+    #[test]
+    fn quitting_only_interrupts_what_is_moving() {
+        let mut snapshot = ready();
+        snapshot.transfers = vec![arrived(1, None, &["a"])];
+        assert!(!is_transferring(&snapshot));
+        snapshot.transfers[0].state = TransferState::Receiving;
+        assert!(is_transferring(&snapshot));
+        snapshot.transfers[0].trouble = Some(Trouble::Offline);
+        assert!(!is_transferring(&snapshot));
+    }
+
+    #[test]
+    fn problems_are_told_in_plain_words() {
+        let words = |kind, message: &str| {
+            problem_words(&Problem {
+                kind,
+                message: message.into(),
+            })
+        };
+        let server = |code: &str| ProblemKind::Server(code.into());
+        assert_eq!(
+            words(server("forbidden"), "Server: forbidden"),
+            "That username or password isn't right."
+        );
+        assert_eq!(
+            words(
+                server("invalid_request"),
+                "Server: The password is too short."
+            ),
+            "The password is too short."
+        );
+        assert_eq!(
+            words(ProblemKind::Refused, "Give this device a name."),
+            "Give this device a name."
+        );
+    }
+
+    #[test]
+    fn devices_are_described_in_plain_words() {
+        let snapshot = ready();
+        assert_eq!(short_id(&id(0xab)), "ABAB ABAB");
+        assert_eq!(device_kind(&snapshot.devices[1]), "iPhone");
+        assert_eq!(
+            approved_by(&snapshot, &[id(1), id(2)]).as_deref(),
+            Some("Approved by this PC and iPhone")
+        );
+        assert_eq!(approved_by(&snapshot, &[]), None);
+        assert_eq!(files_words(&["a.JPG", "b.heic"]), "2 photos");
+        assert_eq!(files_words(&["a.jpg", "b.pdf"]), "2 files");
+    }
+}

@@ -1,0 +1,310 @@
+//! Questions in front of everything else: removing a device, signing out, a new password, and
+//! quitting while something is arriving.
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::radio::{Radio, RadioGroup};
+use gpui_component::{WindowExt as _, h_flex, v_flex};
+use plop_core::{Command, Private, Problem, ProblemKind};
+
+use super::widgets::{big, main_button, plain_button, soft, status_line, strong};
+use crate::app::{Asking, Plop};
+use crate::present::{self, Tone};
+use crate::removal::{Choice, Removal};
+use crate::text::plain;
+use crate::theme::{Colors as _, color};
+
+pub struct Ask {
+    plop: Entity<Plop>,
+    password: Entity<InputState>,
+    again: Entity<InputState>,
+    busy: bool,
+    error: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Ask {
+    pub fn open(plop: Entity<Plop>, window: &mut Window, cx: &mut App) {
+        let ask = cx.new(|cx| Self::new(plop.clone(), window, cx));
+        if matches!(plop.read(cx).asking, Some(Asking::ChangePassword)) {
+            let field = ask.read(cx).password.focus_handle(cx);
+            window.defer(cx, move |window, cx| field.focus(window, cx));
+        }
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let plop = plop.clone();
+            let p = cx.colors();
+            dialog
+                .w(px(500.))
+                .close_button(false)
+                .bg(color(p.card))
+                .border_color(color(p.edge()))
+                .rounded(px(18.))
+                .child(ask.clone())
+                .on_close(move |_, _, cx| plop.update(cx, |plop, cx| plop.ask(None, cx)))
+        });
+    }
+
+    fn new(plop: Entity<Plop>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut field = || cx.new(|cx| InputState::new(window, cx).masked(true));
+        let (password, again) = (field(), field());
+        let mut subscriptions = vec![cx.observe(&plop, |_, _, cx| cx.notify())];
+        for field in [&password, &again] {
+            subscriptions.push(cx.subscribe(field, |this, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.change_password(cx);
+                }
+            }));
+        }
+        Self {
+            plop,
+            password,
+            again,
+            busy: false,
+            error: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.plop.update(cx, |plop, cx| plop.ask(None, cx));
+    }
+
+    /// Runs a command, then closes the question or says why it didn't work.
+    fn run(
+        &mut self,
+        command: Command,
+        done: &'static str,
+        failed: impl FnOnce(&mut Self, Problem, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let answer = self.plop.read(cx).run(command);
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match answer {
+                    Ok(_) => {
+                        this.plop
+                            .update(cx, |plop, cx| plop.tell(Tone::Good, done, cx));
+                        this.close(cx);
+                    }
+                    Err(problem) => {
+                        tracing::warn!(err = %problem, "a command failed");
+                        this.error = Some(present::problem_words(&problem));
+                        failed(this, problem, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn change_password(&mut self, cx: &mut Context<Self>) {
+        let password = self.password.read(cx).value();
+        if password.is_empty() || password != self.again.read(cx).value() {
+            self.error = Some(if password.is_empty() {
+                "Type a new password.".into()
+            } else {
+                "The two passwords aren't the same.".into()
+            });
+            cx.notify();
+            return;
+        }
+        let password = Private(password.to_string());
+        self.run(
+            Command::ChangePassword { password },
+            "Your password was changed.",
+            |_, _, _| {},
+            cx,
+        );
+    }
+
+    fn remove(&mut self, cx: &mut Context<Self>) {
+        let Some(Asking::Remove(removal)) = &self.plop.read(cx).asking else {
+            return;
+        };
+        let device = removal.device;
+        let Some(command) = removal.command() else {
+            self.error = Some("Choose what happens to each device first.".into());
+            cx.notify();
+            return;
+        };
+        let failed = move |this: &mut Self, problem: Problem, cx: &mut Context<Self>| {
+            // Another device may have changed something meanwhile, so there's more to choose.
+            if problem.kind == ProblemKind::Refused {
+                this.plop
+                    .update(cx, |plop, cx| plop.ask_to_remove(device, cx));
+            }
+        };
+        self.run(command, "The device was removed.", failed, cx);
+    }
+
+    /// The buttons below a question. The first one is safe.
+    fn buttons(
+        &self,
+        stay: &'static str,
+        go: &'static str,
+        act: fn(&mut Self, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        v_flex()
+            .gap(px(14.))
+            .children(
+                self.error
+                    .clone()
+                    .map(|words| status_line(Tone::Bad, words, cx)),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap(px(10.))
+                    .child(
+                        plain_button("stay", stay, cx)
+                            .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                    )
+                    .child(
+                        main_button("go", go)
+                            .loading(self.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| act(this, cx))),
+                    ),
+            )
+    }
+
+    fn removal(&self, removal: &Removal, cx: &mut Context<Self>) -> AnyElement {
+        let snapshot = self.plop.read(cx).snapshot.clone();
+        let Some(snapshot) = snapshot else {
+            return div().into_any_element();
+        };
+        let name = present::device_name(&snapshot, &removal.device);
+        let p = cx.colors();
+        let words = if removal.lost.is_empty() {
+            format!("{name} is signed out and can't send to or receive from your devices any more.")
+        } else {
+            format!(
+                "{name} approved the devices below, so your devices would stop trusting them too. Keep only those you know."
+            )
+        };
+        v_flex()
+            .gap(px(16.))
+            .child(big(format!("Remove {name}?"), 21.))
+            .child(div().line_height(px(22.)).child(words))
+            .children(removal.lost.iter().map(|(lost, choice)| {
+                let id = lost.id;
+                v_flex()
+                    .p(px(14.))
+                    .gap(px(10.))
+                    .rounded(px(12.))
+                    .bg(color(p.field))
+                    .child(v_flex().child(strong(plain(&lost.name))).child(soft(
+                        present::approved_by(&snapshot, &lost.approved_by).unwrap_or_default(),
+                        cx,
+                    )))
+                    .child(
+                        RadioGroup::horizontal(gpui::SharedString::from(format!("choice {id}")))
+                            .child(Radio::new("keep").label("Keep"))
+                            .child(Radio::new("remove").label("Remove too"))
+                            .selected_index(choice.map(|c| usize::from(c == Choice::Remove)))
+                            .on_change(cx.listener(move |this, chosen: &usize, _, cx| {
+                                let choice = match chosen {
+                                    0 => Choice::Keep,
+                                    _ => Choice::Remove,
+                                };
+                                this.error = None;
+                                this.plop.update(cx, |plop, cx| {
+                                    if let Some(Asking::Remove(removal)) = &mut plop.asking {
+                                        removal.choose(&id, choice);
+                                    }
+                                    cx.notify();
+                                });
+                            })),
+                    )
+            }))
+            .child(self.buttons("Cancel", "Remove", Self::remove, cx))
+            .into_any_element()
+    }
+}
+
+impl Render for Ask {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let question = |title: &'static str, words: &'static str| {
+            v_flex()
+                .gap(px(16.))
+                .child(big(title, 21.))
+                .child(div().line_height(px(22.)).child(words))
+        };
+        let removal = match &self.plop.read(cx).asking {
+            Some(Asking::Remove(removal)) => Some(removal.clone()),
+            _ => None,
+        };
+        if let Some(removal) = removal {
+            return self.removal(&removal, cx);
+        }
+        match &self.plop.read(cx).asking {
+            Some(Asking::Quit) => question(
+                "Something is still on its way",
+                "If you quit now, it stops and goes on the next time Plop runs.",
+            )
+            .child(self.buttons(
+                "Keep running",
+                "Quit anyway",
+                |this, cx| this.plop.update(cx, Plop::quit),
+                cx,
+            ))
+            .into_any_element(),
+            Some(Asking::SignOut) => question(
+                "Sign out of Plop?",
+                "Nothing arrives on this PC until you sign in again. Files you already received stay where they are.",
+            )
+            .child(self.buttons(
+                "Cancel",
+                "Sign out",
+                |this, cx| {
+                    this.run(Command::SignOut, "You're signed out.", |_, _, _| {}, cx);
+                },
+                cx,
+            ))
+            .into_any_element(),
+            Some(Asking::ChangePassword) => question(
+                "Change your password",
+                "Your devices stay signed in. You need the new password to add another one.",
+            )
+            .child(field("New password", &self.password, true, cx))
+            .child(field("The same again", &self.again, true, cx))
+            .child(self.buttons("Cancel", "Change password", Self::change_password, cx))
+            .into_any_element(),
+            Some(Asking::Remove(_)) | None => div().into_any_element(),
+        }
+        .into_any_element()
+    }
+}
+
+/// A text box with its name above it.
+pub fn field(
+    name: &'static str,
+    state: &Entity<InputState>,
+    secret: bool,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    v_flex()
+        .gap(px(6.))
+        .child(soft(name, cx).font_weight(gpui::FontWeight::SEMIBOLD))
+        .child(
+            Input::new(state)
+                .aria_label(name)
+                .h(px(42.))
+                .bg(color(cx.colors().field))
+                .rounded(px(11.))
+                .when(secret, Input::mask_toggle),
+        )
+}
