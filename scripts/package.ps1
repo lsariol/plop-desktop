@@ -1,6 +1,7 @@
 # Builds Plop's Windows installer and update files with Inlay and Velopack.
 # Run on Windows: powershell -File scripts/package.ps1 [-Version 0.1.0] [-Out <dir>] [-NoBuild]
-# Needs inlay, vpk and cargo-about; the messages below say how to install each. Writes
+# Needs inlay, vpk, cargo-about and Visual Studio's C++ tools; the messages below say how to
+# install each. Writes
 # Plop-win-Setup.exe, a portable zip and the update feed to -Out, .dev/releases by default.
 # Packaging several versions into the same folder gives a feed that updates from one to the next.
 param([string]$Version = "", [string]$Out = "", [switch]$NoBuild)
@@ -20,7 +21,7 @@ if (-not $Version) {
 if (-not $Out) { $Out = Join-Path (Get-Location) ".dev\releases" }
 
 $tools = [ordered]@{
-    'inlay'       = 'cargo install --locked --git https://github.com/lsariol/inlay --tag v0.1.0 inlay inlay-setup'
+    'inlay'       = 'cargo install --locked --git https://github.com/lsariol/inlay --rev <commit> inlay inlay-setup, with the commit in .github/workflows/release.yml'
     'vpk'         = 'dotnet tool install -g vpk --version 1.3.39-g8d2844f'
     'cargo-about' = 'cargo install --locked cargo-about --version 0.9.3 --features cli'
 }
@@ -35,6 +36,23 @@ if (-not $NoBuild) {
     cargo build --release --locked -p plop-app
     if ($LASTEXITCODE -ne 0) { Stop-Packaging "Build failed. Fix the errors above and package again." }
 }
+
+# A DLL that Windows doesn't bring, such as Visual C++'s runtime, may be missing on another PC, and
+# then Plop wouldn't start there.
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path $vswhere) {
+    $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+}
+if (-not $dumpbin) { Stop-Packaging "dumpbin.exe not found. Install Visual Studio's C++ build tools." }
+$dlls = & $dumpbin /nologo /dependents "target\release\plop.exe" |
+    ForEach-Object { if ($_ -match '^\s+(\S+\.dll)$') { $Matches[1] } }
+if (-not $dlls) { Stop-Packaging "dumpbin didn't say which DLLs plop.exe needs." }
+$foreign = $dlls | Where-Object {
+    $file = Get-Item (Join-Path $env:SystemRoot "System32\$_") -ErrorAction SilentlyContinue
+    # Names that start this way are Windows' own, and stand for other files.
+    $_ -notlike 'api-ms-win-*' -and $file.VersionInfo.ProductName -notmatch 'Windows'
+}
+if ($foreign) { Stop-Packaging "plop.exe needs $($foreign -join ', '), which isn't part of Windows. Link it statically; see .cargo/config.toml." }
 
 # Only the program and its license notices go in the package: icons are built into plop.exe.
 $stage = Join-Path (Get-Location) ".dev\package\stage"
