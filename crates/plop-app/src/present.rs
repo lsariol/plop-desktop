@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use plop_core::{
     Account, ComparisonEnd, Connection, Device, Direction, Id, Problem, ProblemKind, SignedOut,
-    Snapshot, Transfer, TransferState, Trouble,
+    Snapshot, Transfer, TransferFile, TransferState, Trouble,
 };
 
 use crate::text::{count, list, plain, show, size};
@@ -51,11 +51,18 @@ pub enum Tone {
     Bad,
 }
 
+/// What of a transfer is copied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Text,
+    Photos,
+}
+
 /// Something a person can do with a transfer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Offer {
     OpenLink(String),
-    Copy,
+    Copy(Part),
     OpenFolder,
     TryAgain,
     Decline,
@@ -132,8 +139,11 @@ fn card(transfer: &Transfer, unfolded: bool) -> Card {
         if let [link] = found {
             offers.push(Offer::OpenLink(link.clone()));
         }
+        if are_photos(&transfer.files) {
+            offers.push(Offer::Copy(Part::Photos));
+        }
         if text.is_some() {
-            offers.push(Offer::Copy);
+            offers.push(Offer::Copy(Part::Text));
         }
     }
     Card {
@@ -444,20 +454,32 @@ pub fn problem_words(problem: &Problem) -> String {
     .to_owned()
 }
 
+fn is_photo(name: &str) -> bool {
+    let ending = name.rsplit('.').next().unwrap_or_default();
+    matches!(
+        ending.to_ascii_lowercase().as_str(),
+        "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "gif" | "avif" | "dng"
+    )
+}
+
+/// Whether there are photos and nothing but photos.
+pub fn are_photos(files: &[TransferFile]) -> bool {
+    !files.is_empty() && files.iter().all(|file| is_photo(&file.name))
+}
+
+/// What a button that copies says, where there's also another one or not.
+pub fn copy_words(part: Part, photos: usize, is_alone: bool) -> &'static str {
+    match part {
+        _ if is_alone => "Copy",
+        Part::Text => "Copy text",
+        Part::Photos if photos == 1 => "Copy photo",
+        Part::Photos => "Copy photos",
+    }
+}
+
 /// What several files are called together.
 pub fn files_words(names: &[&str]) -> String {
-    let is_photo = |name: &&&str| {
-        let ending = name
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        matches!(
-            ending.as_str(),
-            "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "gif" | "avif" | "dng"
-        )
-    };
-    if names.iter().filter(is_photo).count() == names.len() {
+    if names.iter().all(|name| is_photo(name)) {
         count(names.len(), "photo", "photos")
     } else {
         count(names.len(), "file", "files")
@@ -466,7 +488,7 @@ pub fn files_words(names: &[&str]) -> String {
 
 #[cfg(test)]
 pub mod tests {
-    use plop_core::{Settings, SignedIn, TransferFile};
+    use plop_core::{Settings, SignedIn};
 
     use super::*;
 
@@ -542,15 +564,26 @@ pub mod tests {
     #[test]
     fn what_arrived_offers_what_fits_it() {
         let offers = |t: &Transfer| card(t, false).offers;
-        assert_eq!(offers(&arrived(1, Some("hi"), &[])), [Offer::Copy]);
+        let copy = Offer::Copy(Part::Text);
+        assert_eq!(
+            offers(&arrived(1, Some("hi"), &[])),
+            std::slice::from_ref(&copy)
+        );
         let link = "https://a.example/x";
         let one = card(&arrived(1, Some(link), &[]), false);
         assert_eq!(one.name, "Link");
-        assert_eq!(one.offers, [Offer::OpenLink(link.into()), Offer::Copy]);
+        assert_eq!(one.offers, [Offer::OpenLink(link.into()), copy.clone()]);
         let two = arrived(1, Some("https://a.example https://b.example"), &[]);
-        assert_eq!(offers(&two), [Offer::Copy]);
+        assert_eq!(offers(&two), std::slice::from_ref(&copy));
         let files = card(&arrived(1, Some("look"), &["a", "b", "c", "d", "e"]), false);
-        assert_eq!(files.offers, [Offer::OpenFolder, Offer::Copy]);
+        assert_eq!(files.offers, [Offer::OpenFolder, copy.clone()]);
+        let photo = Offer::Copy(Part::Photos);
+        let photos = arrived(1, None, &["a.jpg", "b.HEIC"]);
+        assert_eq!(offers(&photos), [Offer::OpenFolder, photo.clone()]);
+        let both = arrived(1, Some("Us"), &["a.jpg"]);
+        assert_eq!(offers(&both), [Offer::OpenFolder, photo, copy]);
+        let mixed = arrived(1, None, &["a.jpg", "b.pdf"]);
+        assert_eq!(offers(&mixed), [Offer::OpenFolder]);
         assert_eq!((files.files.len(), files.more_files), (4, 1));
         assert_eq!(files.name, "5 files");
         assert_eq!(files.state, (Tone::Good, "Delivered".into()));
@@ -579,7 +612,7 @@ pub mod tests {
             Some(&format!("{}https://a.example", "\n.".repeat(9))),
             &[],
         );
-        assert_eq!(card(&below, false).offers, [Offer::Copy]);
+        assert_eq!(card(&below, false).offers, [Offer::Copy(Part::Text)]);
         assert_eq!(card(&below, true).offers.len(), 2);
     }
 

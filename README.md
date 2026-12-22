@@ -141,7 +141,7 @@ which they remove.
 | `plop-protocol` | The protocol: keys, sealing, signatures and whom to trust. No network or files. |
 | `plop-core` | The engine: account, devices, transfers and the local database, behind commands, events and a snapshot for an interface |
 | `plop-app` | Plop itself: the window, the tray icon, notifications and updates |
-| `plop-os` | What needs Windows itself: Credential Manager, notifications, the tray icon, starting with Windows |
+| `plop-os` | What needs Windows itself: Credential Manager, notifications, the clipboard, the tray icon, starting with Windows |
 | `plop-fake` | A stand-in for the server, for the tests and for trying things out |
 | `plop-dev` | The command-line tool, for development only |
 

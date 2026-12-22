@@ -1,5 +1,6 @@
 //! Plop's calls into Windows, and the only `unsafe` code in the project.
 
+pub mod clipboard;
 mod credentials;
 pub mod instance;
 pub mod process;
