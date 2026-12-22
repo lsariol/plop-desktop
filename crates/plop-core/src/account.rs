@@ -139,11 +139,17 @@ impl Session {
 
     /// Records that the server trusts this device now.
     pub fn becomes_trusted(&self, core: &Core) -> Result<()> {
-        if std::mem::replace(&mut *lock(&self.trusted), true) {
+        if self.is_trusted() {
             return Ok(());
         }
-        core.store.set(ACCOUNT, &self.stored())?;
+        let stored = StoredAccount {
+            trusted: true,
+            ..self.stored()
+        };
+        core.store.set(ACCOUNT, &stored)?;
         core.vault.forget_link()?;
+        // Last, so that a failure is tried again.
+        *lock(&self.trusted) = true;
         core.emit(Event::Account(self.view()));
         Ok(())
     }
@@ -153,8 +159,12 @@ impl Session {
         if *lock(&self.device_name) == name {
             return Ok(());
         }
+        let stored = StoredAccount {
+            device_name: name.clone(),
+            ..self.stored()
+        };
+        core.store.set(ACCOUNT, &stored)?;
         *lock(&self.device_name) = name;
-        core.store.set(ACCOUNT, &self.stored())?;
         core.emit(Event::Account(self.view()));
         Ok(())
     }
