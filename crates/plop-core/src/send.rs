@@ -3,7 +3,7 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use plop_protocol::limits::DEFAULT_CHUNK_SIZE;
 use plop_protocol::{
@@ -25,6 +25,9 @@ use crate::partial::read_at;
 use crate::store::{KnownDevice, NewTransfer, Outgoing, StoredTransfer, now};
 use crate::transfers::{Hint, Moving, Progress, Stop};
 use crate::view::{Notice, TransferState, Trouble};
+
+/// How long to wait at most before asking again about a transfer nobody signed for yet.
+const SELDOM: Duration = Duration::from_secs(3600);
 
 /// Checks and records a transfer, ready to be sent.
 pub(crate) fn prepare(
@@ -356,7 +359,9 @@ impl Sending<'_> {
     }
 
     /// Nothing is left to do but hear from the destination, so this asks only when there's news.
+    /// Events say when it's over. Now and then it's asked as well, in case one got lost.
     async fn wait_for_receipt(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
+        let mut wait = self.core.options.timing.ask_again;
         loop {
             self.check_destination()?;
             match self.session.api.transfer(&self.id).await {
@@ -368,8 +373,16 @@ impl Sending<'_> {
                 Err(error) => return Err(error.into()),
             }
             self.core.set_trouble(&self.id, None)?;
-            if hint.changed().await.is_err() {
-                return Err(Stop::Changed);
+            loop {
+                match tokio::time::timeout(wait, hint.changed()).await {
+                    Ok(Ok(())) => break,
+                    Ok(Err(_)) => return Err(Stop::Changed),
+                    Err(_) => wait = (wait * 2).min(SELDOM),
+                }
+                // A new connection asks about everything anyway.
+                if self.core.is_online() {
+                    break;
+                }
             }
         }
     }

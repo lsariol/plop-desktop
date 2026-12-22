@@ -358,3 +358,24 @@ async fn two_desks_send_to_each_other() {
     assert!(std::fs::read(folder.join("big.bin")).unwrap() == content);
     one.until_state(&id, TransferState::Delivered).await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_nobody_heard_of_is_found_out() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::with(|o| o.timing.ask_again = Duration::from_millis(200));
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let id = desk.send(phone.id, Some("hello"), vec![]).await;
+    desk.until_state(&id, TransferState::Sent).await;
+    // Once it's asked right after sending, nothing but time makes it ask again.
+    until(|| server.count(&format!("GET transfers/{id}")) >= 1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    server.go_silent(true);
+    phone.sign_for(&id, Outcome::Delivered);
+    desk.until_state(&id, TransferState::Delivered).await;
+
+    // With nothing waiting, nothing is asked.
+    let asked = server.log().len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(server.log().len(), asked);
+}

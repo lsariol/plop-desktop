@@ -19,7 +19,7 @@
 //! something new, and `Register`, whose invite may be used up.
 //!
 //! **Idle.** With nothing being transferred there are no events and no timers, only the server's
-//! heartbeat. Times are in seconds since 1970, UTC.
+//! heartbeat. A transfer nobody has signed for yet is asked about now and then. Times are in seconds since 1970, UTC.
 
 use std::fmt;
 use std::path::PathBuf;

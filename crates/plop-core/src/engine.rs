@@ -70,6 +70,8 @@ pub struct Timing {
     pub pairing: Duration,
     /// How long a transfer waits for news before asking.
     pub poll: Duration,
+    /// The same once it's sent, then twice as long each time, up to an hour.
+    pub ask_again: Duration,
 }
 
 impl Default for Timing {
@@ -80,6 +82,7 @@ impl Default for Timing {
             longest_retry: Duration::from_secs(60),
             pairing: Duration::from_secs(600),
             poll: Duration::from_secs(30),
+            ask_again: Duration::from_secs(300),
         }
     }
 }
@@ -332,6 +335,10 @@ impl Core {
             self.emit(Event::Transfer(Box::new(transfer.view)));
         }
         Ok(())
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.view().snapshot.connection == Connection::Online
     }
 
     pub fn receive_folder(&self) -> PathBuf {
