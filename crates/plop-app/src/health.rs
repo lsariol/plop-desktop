@@ -1,5 +1,6 @@
 //! Starting again by itself: after a crash, and when memory was lost somewhere.
 
+use std::panic::PanicHookInfo;
 use std::time::Duration;
 
 use jiff::Timestamp;
@@ -8,9 +9,9 @@ use jiff::Timestamp;
 const FAR_ABOVE_NORMAL: u64 = 150 << 20;
 /// A restart that didn't help isn't repeated for this long.
 const BETWEEN_MEMORY_RESTARTS: Duration = Duration::from_secs(3600);
-/// After this many crashes within `CRASH_PERIOD`, Plop stays closed.
-const CRASHES_ALLOWED: usize = 3;
-const CRASH_PERIOD: i64 = 600;
+/// How many crashes are too many to start again, each within a number of seconds.
+const CRASHES_ALLOWED: [(usize, i64); 2] = [(3, 600), (10, DAY)];
+const DAY: i64 = 24 * 3600;
 
 /// Whether to start again to give memory back. `running` is how long this Plop has been running.
 pub fn is_bloated(private_bytes: u64, idle: bool, running: Duration) -> bool {
@@ -41,11 +42,24 @@ impl Crashes {
     /// The crashes the next Plop has to know about, or none if starting again doesn't help.
     pub fn after_another(&self, now: Timestamp) -> Option<Self> {
         let now = now.as_second();
-        let is_recent = |at: &i64| (0..CRASH_PERIOD).contains(&(now - at));
-        let mut recent: Vec<i64> = self.0.iter().copied().filter(is_recent).collect();
+        let within = |period: i64| move |at: &i64| (0..period).contains(&(now - at));
+        let mut recent: Vec<i64> = self.0.iter().copied().filter(within(DAY)).collect();
         recent.push(now);
-        (recent.len() <= CRASHES_ALLOWED).then_some(Self(recent))
+        let is_allowed =
+            |(most, period)| recent.iter().copied().filter(within(period)).count() <= most;
+        CRASHES_ALLOWED
+            .into_iter()
+            .all(is_allowed)
+            .then_some(Self(recent))
     }
+}
+
+/// Whether a panic outside the main thread ends Plop all the same. Rust stops the process after
+/// one that can't unwind, and only its words tell.
+pub fn is_fatal(panic: &PanicHookInfo) -> bool {
+    let words = panic.payload_as_str().unwrap_or_default();
+    words.starts_with("panic in a function that cannot unwind")
+        || words.starts_with("panic in a destructor during cleanup")
 }
 
 #[cfg(test)]
@@ -71,8 +85,52 @@ mod tests {
             assert_eq!(crashes, next);
         }
         assert_eq!(crashes.after_another(at(30)), None);
-        let much_later = crashes.after_another(at(3600)).unwrap();
-        assert_eq!(much_later.0.len(), 1);
+        assert!(crashes.after_another(at(3600)).is_some());
         assert_eq!(Crashes::from_argument("nonsense,,"), Crashes::default());
+    }
+
+    #[test]
+    fn gives_up_when_it_crashes_all_day() {
+        let hour = |hour: i64| Timestamp::from_second(1_800_000_000 + hour * 3600).unwrap();
+        let mut crashes = Crashes::default();
+        for at in 0..10 {
+            crashes = crashes.after_another(hour(at)).unwrap();
+        }
+        assert_eq!(crashes.after_another(hour(10)), None);
+        let next_day = crashes.after_another(hour(30)).unwrap();
+        assert_eq!(next_day.0.len(), 4);
+    }
+
+    /// Starts this same test in a second process, whose thread panics where nothing may unwind.
+    #[test]
+    fn a_panic_that_cannot_unwind_is_noticed() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        const NOTE: &str = "PLOP_TEST_PANIC_NOTE";
+        extern "C" fn cannot_unwind() {
+            panic!("the first panic");
+        }
+        if let Some(note) = std::env::var_os(NOTE) {
+            let panics = AtomicU32::new(0);
+            std::panic::set_hook(Box::new(move |panic| {
+                if panics.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert!(!is_fatal(panic));
+                    return;
+                }
+                std::fs::write(&note, is_fatal(panic).to_string()).unwrap();
+                // Before Rust ends it in a way that Windows may report.
+                plop_os::process::end_now();
+            }));
+            let _ = std::thread::spawn(|| cannot_unwind()).join();
+            unreachable!("the panic ends the process");
+        }
+        let note = std::env::temp_dir().join(format!("plop-test-panic-{}", std::process::id()));
+        let ran = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["a_panic_that_cannot_unwind", "--test-threads=1"])
+            .env(NOTE, &note)
+            .output()
+            .unwrap();
+        assert!(!ran.status.success());
+        assert_eq!(std::fs::read_to_string(&note).unwrap(), "true");
+        std::fs::remove_file(note).unwrap();
     }
 }

@@ -166,7 +166,7 @@ fn restart_after_crashes(earlier: Crashes) {
     std::panic::set_hook(Box::new(move |panic| {
         let backtrace = std::backtrace::Backtrace::force_capture();
         tracing::error!(err = %panic, %backtrace, "Plop crashed");
-        if std::thread::current().id() == main_thread {
+        if std::thread::current().id() == main_thread || health::is_fatal(panic) {
             start_over();
             plop_os::process::end_now();
         }
