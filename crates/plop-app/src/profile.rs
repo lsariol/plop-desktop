@@ -9,8 +9,8 @@ use plop_os::startup;
 use plop_os::toast::Sender;
 
 const SERVER: &str = "https://plop.mobasity.com";
-/// Makes any copy, even an installed one, a development copy that keeps everything in this folder.
-/// Without it, only debug builds are development copies.
+/// Where a development copy keeps everything. Debug builds are development copies, and so is a
+/// release build that isn't installed.
 const DEV_FOLDER: &str = "PLOP_DEV_FOLDER";
 /// The server a development copy suggests.
 const DEV_SERVER: &str = "PLOP_DEV_SERVER";
@@ -44,11 +44,12 @@ impl Profile {
     }
 
     fn of(exe: PathBuf, dev_folder: Option<PathBuf>, is_debug: bool) -> io::Result<Self> {
-        match dev_folder {
-            Some(folder) => Ok(Self::development(folder, exe)),
-            None if is_debug => Ok(Self::development(repository(&exe).join(".dev/run"), exe)),
-            None => Self::installed(exe),
+        // Whoever can set a variable must not choose what an installed Plop does.
+        if !is_debug && install_folder(&exe).is_some() {
+            return Self::installed(exe);
         }
+        let folder = dev_folder.unwrap_or_else(|| repository(&exe).join(".dev/run"));
+        Ok(Self::development(folder, exe))
     }
 
     fn installed(exe: PathBuf) -> io::Result<Self> {
@@ -127,7 +128,10 @@ impl Profile {
 /// The folder Velopack installed into, where the program is in `current`.
 fn install_folder(exe: &Path) -> Option<PathBuf> {
     let current = exe.parent()?;
-    (current.file_name()? == "current").then(|| current.parent().map(Path::to_owned))?
+    current
+        .file_name()?
+        .eq_ignore_ascii_case("current")
+        .then(|| current.parent().map(Path::to_owned))?
 }
 
 /// The folder of the repository a development build is in, or else the program's own folder.
@@ -160,16 +164,30 @@ mod tests {
     }
 
     #[test]
-    fn a_release_is_a_development_copy_only_when_told_so() {
-        // As if a part of the installation, such as Update.exe, was gone.
+    fn only_an_installed_release_is_the_real_plop() {
+        // Even if a part of the installation, such as Update.exe, was gone.
         let exe = PathBuf::from(r"C:\Apps\Plop\current\plop.exe");
-        let is_dev = |folder: Option<&str>, is_debug| {
-            let folder = folder.map(PathBuf::from);
-            Profile::of(exe.clone(), folder, is_debug).unwrap().is_dev
+        let profile = |exe: &str, folder: Option<&str>, is_debug| {
+            Profile::of(exe.into(), folder.map(PathBuf::from), is_debug).unwrap()
         };
-        assert!(!is_dev(None, false));
-        assert!(is_dev(Some(r"C:\Try"), false));
-        assert!(is_dev(None, true));
+        let try_folder = Some(r"C:\Try");
+        for installed in [
+            r"C:\Apps\Plop\current\plop.exe",
+            r"C:\plop\Current\plop.exe",
+        ] {
+            assert!(!profile(installed, None, false).is_dev);
+            assert!(!profile(installed, try_folder, false).is_dev);
+            assert!(profile(installed, None, true).is_dev);
+        }
+        let alone = r"C:\Downloads\plop.exe";
+        let by_hand = profile(alone, None, false);
+        assert!(by_hand.is_dev);
+        assert_eq!(by_hand.data, Path::new(r"C:\Downloads\.dev/run\data"));
+        assert!(
+            profile(alone, try_folder, false)
+                .data
+                .starts_with(r"C:\Try")
+        );
         assert_eq!(
             install_folder(&exe).as_deref(),
             Some(Path::new(r"C:\Apps\Plop"))
