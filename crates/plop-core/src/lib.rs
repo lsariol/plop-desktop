@@ -1,0 +1,27 @@
+//! Plop's desktop engine: one account, its devices, and the transfers between them.
+//!
+//! An interface starts an [`Engine`], sends it [`Command`]s and follows its [`Event`]s, the first
+//! of which holds the whole [`Snapshot`]. All of these can be serialized, so the interface can
+//! run in another process.
+
+mod account;
+mod api;
+mod chunks;
+mod devices;
+mod engine;
+mod error;
+mod events;
+mod names;
+mod pairing;
+mod partial;
+mod receive;
+mod secrets;
+mod send;
+mod store;
+mod transfers;
+mod view;
+
+pub use engine::{Engine, Events, Options, Timing};
+pub use plop_protocol::Id;
+pub use secrets::{MemorySecrets, SecretStore, WindowsSecrets};
+pub use view::*;

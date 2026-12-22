@@ -1,0 +1,16 @@
+[package]
+name = "plop-dev"
+description = "Runs Plop's engine from a terminal, for development only."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plop-core.workspace = true
+jiff = "1.1"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt"] }
+
+[lints]
+workspace = true

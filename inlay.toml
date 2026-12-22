@@ -1,0 +1,20 @@
+# How the installer looks and what it offers. `inlay package` reads it (scripts/package.ps1).
+[app]
+id = "Plop"            # Velopack's package ID: installed copies stop updating if it changes
+name = "Plop"
+publisher = "Mobasity"
+executable = "plop.exe"
+icon = "crates/plop-app/assets/app/plop.ico"
+quip = "From your phone, straight to this PC."
+
+[installation]
+start_menu = "on"
+desktop_shortcut = "off"
+# Files only arrive while Plop runs.
+startup = "on"
+custom_location = true
+
+# From crates/plop-app/src/palette.rs: the icon and the accent.
+[appearance]
+main_color = "#16171B"
+accent_color = "#0077B8"

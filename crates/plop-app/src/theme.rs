@@ -1,0 +1,216 @@
+//! Gives Plop's colors and font to its windows and to the toolkit's own controls.
+
+use std::borrow::Cow;
+
+use gpui::{App, Global, Hsla, WindowAppearance, px, rgb};
+use gpui_component::{Theme, ThemeMode};
+use plop_os::window::ContrastTheme;
+
+use crate::palette::{DARK, LIGHT, Palette};
+
+const FONT: &str = "Figtree";
+/// Windows' own, if Plop's can't be used. It also shows the letters that Plop's doesn't have.
+const PLAIN_FONT: &str = "Segoe UI";
+
+struct Current(Palette);
+impl Global for Current {}
+
+struct Font(&'static str);
+impl Global for Font {}
+
+/// Colors a test asks for, whatever Windows is set to.
+#[cfg(test)]
+pub struct Forced(pub Palette);
+#[cfg(test)]
+impl Global for Forced {}
+
+pub trait Colors {
+    fn colors(&self) -> Palette;
+}
+
+impl Colors for App {
+    fn colors(&self) -> Palette {
+        self.global::<Current>().0
+    }
+}
+
+pub fn color(value: u32) -> Hsla {
+    rgb(value).into()
+}
+
+pub fn faint(value: u32, alpha: f32) -> Hsla {
+    color(value).opacity(alpha)
+}
+
+pub fn load_font(cx: &mut App) {
+    let file = include_bytes!("../assets/font/Figtree.ttf");
+    let font = match cx.text_system().add_fonts(vec![Cow::Borrowed(file)]) {
+        Ok(()) => FONT,
+        Err(e) => {
+            tracing::warn!(err = %e, "Plop's font can't be used");
+            PLAIN_FONT
+        }
+    };
+    cx.set_global(Font(font));
+}
+
+/// Windows' app theme, except that a contrast theme always counts.
+fn palette(cx: &App) -> Palette {
+    #[cfg(test)]
+    if let Some(forced) = cx.try_global::<Forced>() {
+        return forced.0;
+    }
+    if let Some(theme) = plop_os::window::contrast_theme() {
+        return in_contrast(theme);
+    }
+    match cx.window_appearance() {
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => DARK,
+        WindowAppearance::Light | WindowAppearance::VibrantLight => LIGHT,
+    }
+}
+
+pub fn in_contrast(theme: ContrastTheme) -> Palette {
+    let [_, red, green, blue] = theme.window.to_be_bytes().map(u32::from);
+    Palette {
+        is_dark: red + green + blue < 3 * 128,
+        background: theme.window,
+        surface: theme.window,
+        border: theme.text,
+        selected: theme.highlight,
+        on_selected: theme.on_highlight,
+        track: theme.window,
+        text: theme.text,
+        muted: theme.text,
+        primary: theme.highlight,
+        primary_hover: theme.highlight,
+        on_primary: theme.on_highlight,
+        accent: theme.link,
+        success: theme.text,
+        warning: theme.text,
+        error: theme.text,
+    }
+}
+
+/// Reads Windows' theme again, and answers whether the colors changed.
+pub fn refresh(cx: &mut App) -> bool {
+    let palette = palette(cx);
+    if cx.try_global::<Current>().is_some_and(|c| c.0 == palette) {
+        return false;
+    }
+    cx.set_global(Current(palette));
+    apply(palette, cx);
+    true
+}
+
+fn apply(p: Palette, cx: &mut App) {
+    let mode = if p.is_dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let font = cx.try_global::<Font>().map_or(PLAIN_FONT, |font| font.0);
+    Theme::change(mode, None, cx);
+    Theme::update(cx, |theme| {
+        theme.font_family = font.into();
+        theme.radius = px(12.);
+        theme.radius_lg = px(16.);
+        theme.shadow = false;
+        // The controls have a ring of Plop's own; see `widgets::ringed`.
+        theme.focus_ring = false;
+        let c = &mut theme.colors;
+        c.background = color(p.background);
+        c.foreground = color(p.text);
+        c.border = color(p.border);
+        c.input = color(p.muted);
+        c.ring = color(p.accent);
+        c.caret = color(p.text);
+        c.selection = faint(p.accent, 0.3);
+        c.link = color(p.text);
+        c.link_hover = color(p.text);
+        c.link_active = color(p.text);
+        c.muted = color(p.border);
+        c.muted_foreground = color(p.muted);
+        c.accent = color(p.selected);
+        c.accent_foreground = color(p.on_selected);
+        c.primary = color(p.primary);
+        c.primary_hover = color(p.primary_hover);
+        c.primary_active = color(p.primary_hover);
+        c.primary_foreground = color(p.on_primary);
+        c.button_primary = color(p.primary);
+        c.button_primary_hover = color(p.primary_hover);
+        c.button_primary_active = color(p.primary_hover);
+        c.button_primary_foreground = color(p.on_primary);
+        c.button = color(p.surface);
+        c.button_hover = color(p.selected);
+        c.button_active = color(p.selected);
+        c.button_foreground = color(p.text);
+        c.danger = color(p.error);
+        c.danger_foreground = color(p.background);
+        c.popover = color(p.surface);
+        c.popover_foreground = color(p.text);
+        c.switch = color(p.muted);
+        c.switch_thumb = color(p.surface);
+        c.scrollbar = gpui::transparent_black();
+        c.scrollbar_thumb = faint(p.muted, 0.6);
+        c.scrollbar_thumb_hover = color(p.muted);
+        c.overlay = faint(0x000000, 0.5);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(value: u32) -> f64 {
+        let channel = |shift: u32| {
+            let v = f64::from((value >> shift) & 0xff) / 255.0;
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn everything_can_be_seen_in_both_themes() {
+        for p in [LIGHT, DARK] {
+            for on in [p.background, p.surface] {
+                for text in [p.text, p.muted, p.success, p.warning, p.error] {
+                    assert!(contrast(text, on) >= 4.5, "{text:06X} on {on:06X}");
+                }
+                for shape in [p.accent, p.muted, p.primary] {
+                    assert!(contrast(shape, on) >= 3.0, "{shape:06X} on {on:06X}");
+                }
+            }
+            for (text, on) in [
+                (p.on_selected, p.selected),
+                (p.on_primary, p.primary),
+                (p.on_primary, p.primary_hover),
+                (p.accent, p.surface),
+                (p.primary, p.track),
+            ] {
+                assert!(contrast(text, on) >= 4.5, "{text:06X} on {on:06X}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_contrast_theme_decides_which_logo_shows() {
+        let theme = |window, text| ContrastTheme {
+            window,
+            text,
+            link: text,
+            highlight: text,
+            on_highlight: window,
+        };
+        assert!(in_contrast(theme(0x000000, 0xFFFFFF)).is_dark);
+        assert!(!in_contrast(theme(0xFFFAEF, 0x3D3D3D)).is_dark);
+    }
+}

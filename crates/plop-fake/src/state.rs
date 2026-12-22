@@ -1,0 +1,436 @@
+//! What the server knows, and the protocol's rules about changing it.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use axum::body::Bytes as Body;
+use jiff::Timestamp;
+use plop_protocol::{
+    Bytes, Hash, Id, KeyStatement, Outcome, Route, Signature, Statement, StatementKind, sha256,
+    verify_receipt, verify_transfer,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::error::{Refusal, refuse};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceState {
+    Pending,
+    Trusted,
+    Revoked,
+}
+
+pub(crate) struct Device {
+    pub state: DeviceState,
+    pub kind: String,
+    pub platform: String,
+    pub name: String,
+    pub keys: KeyStatement,
+    pub capabilities: Value,
+    pub last_seen_at: Option<Timestamp>,
+}
+
+pub(crate) struct Account {
+    pub username: String,
+    pub password: Option<String>,
+    pub reset_code: Option<String>,
+    pub password_changed: Option<(Timestamp, Option<Id>)>,
+    pub devices: BTreeMap<Id, Device>,
+    pub statements: Vec<Statement>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Session {
+    pub account: Id,
+    pub device: Option<Id>,
+    /// The one device that may come of a sign-in.
+    pub claimed_by: Option<Id>,
+    pub challenge: Option<Hash>,
+}
+
+pub(crate) struct Pairing {
+    pub account: Id,
+    pub maker: Id,
+    pub join_token_hash: Hash,
+    pub code: String,
+    pub used: bool,
+}
+
+pub(crate) struct Transfer {
+    pub new: NewTransfer,
+    pub account: Id,
+    pub sender: Id,
+    pub state: &'static str,
+    pub reason: Option<String>,
+    pub result: Option<Outcome>,
+    pub receipt: Option<Signature>,
+    pub trailer: Option<Bytes>,
+    pub stored: BTreeMap<u64, Body>,
+    pub received: BTreeSet<u64>,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, PartialEq, Deserialize)]
+pub struct NewTransfer {
+    pub id: Id,
+    pub destination_id: Id,
+    pub key_no: u64,
+    pub sealed_key: Bytes,
+    pub sealed_manifest: Bytes,
+    pub signature: Signature,
+    pub chunks: u64,
+    pub bytes: u64,
+    #[serde(default)]
+    pub direct: bool,
+}
+
+/// What an event connection is told to do.
+pub(crate) enum Tell {
+    Event(Value),
+    Close(u16),
+    /// Drops the connection without a word.
+    Cut,
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub accounts: HashMap<Id, Account>,
+    pub sessions: HashMap<String, Session>,
+    pub pairings: HashMap<Id, Pairing>,
+    /// The messages about each device that's joining.
+    pub steps: HashMap<Id, Vec<Value>>,
+    /// Oldest first.
+    pub transfers: Vec<Transfer>,
+    pub sockets: HashMap<Id, (u64, UnboundedSender<Tell>)>,
+    pub relay: bool,
+}
+
+impl Transfer {
+    pub fn is_final(&self) -> bool {
+        !matches!(self.state, "open" | "ready")
+    }
+
+    pub fn missing(&self) -> Vec<u64> {
+        (0..self.new.chunks)
+            .filter(|c| !self.stored.contains_key(c) && !self.received.contains(c))
+            .collect()
+    }
+
+    fn end(&mut self, state: &'static str, reason: Option<&str>) {
+        self.state = state;
+        self.reason = reason.map(str::to_owned);
+        self.stored.clear();
+    }
+
+    pub fn describe(&self, viewer: &Id) -> Value {
+        let sealed = *viewer == self.new.destination_id;
+        json!({
+            "id": self.new.id,
+            "sender_id": self.sender,
+            "destination_id": self.new.destination_id,
+            "key_no": self.new.key_no,
+            "state": self.state,
+            "reason": self.reason,
+            "result": self.result,
+            "receipt": self.receipt,
+            "chunks": self.new.chunks,
+            "bytes": self.new.bytes,
+            "stored": self.stored.len(),
+            "received": self.received.len(),
+            "direct": self.new.direct,
+            "route": null,
+            "created_at": self.created_at,
+            "sealed_key": sealed.then_some(&self.new.sealed_key),
+            "sealed_manifest": sealed.then_some(&self.new.sealed_manifest),
+            "signature": sealed.then_some(&self.new.signature),
+            "sealed_trailer": if sealed { self.trailer.as_ref() } else { None },
+        })
+    }
+}
+
+impl State {
+    pub fn account(&mut self, id: &Id) -> &mut Account {
+        self.accounts.get_mut(id).expect("sessions have an account")
+    }
+
+    pub fn tell(&self, device: &Id, event: Value) {
+        if let Some((_, socket)) = self.sockets.get(device) {
+            let _ = socket.send(Tell::Event(event));
+        }
+    }
+
+    pub fn tell_trusted(&self, account: &Id, event: &Value) {
+        for (id, device) in &self.accounts[account].devices {
+            if device.state == DeviceState::Trusted {
+                self.tell(id, event.clone());
+            }
+        }
+    }
+
+    pub fn describe_device(&self, account: &Id, id: &Id) -> Value {
+        let device = &self.accounts[account].devices[id];
+        json!({
+            "id": id,
+            "kind": device.kind,
+            "platform": device.platform,
+            "name": device.name,
+            "state": match device.state {
+                DeviceState::Pending => "pending",
+                DeviceState::Trusted => "trusted",
+                DeviceState::Revoked => "revoked",
+            },
+            "sign_pub": device.keys.sign_pub,
+            "enc_pub": device.keys.enc_pub,
+            "key_no": device.keys.key_no,
+            "key_sig": device.keys.key_sig,
+            "capabilities": device.capabilities,
+            "online": self.sockets.contains_key(id),
+            "last_seen_at": device.last_seen_at,
+        })
+    }
+
+    /// Stores statements, and does what they say.
+    pub fn add_statements(&mut self, account: Id, new: Vec<Statement>) -> Result<(), Refusal> {
+        if new.iter().any(|s| s.verify(&account).is_err()) {
+            return refuse(400, "invalid_signature");
+        }
+        for statement in new {
+            let known = self.account(&account);
+            let subject = statement.subject;
+            let revokes = statement.kind == StatementKind::Revocation;
+            if !known.statements.contains(&statement) {
+                known.statements.push(statement);
+            }
+            if revokes {
+                self.revoke(&account, &subject);
+            }
+        }
+        self.trust_introduced(&account);
+        self.tell_trusted(&account, &json!({"type": "devices"}));
+        Ok(())
+    }
+
+    /// Trusts a waiting device once it and a trusted one approved each other.
+    fn trust_introduced(&mut self, account: &Id) {
+        let known = self.account(account);
+        let approved = |by: &Id, subject: &Id| {
+            known
+                .statements
+                .iter()
+                .any(|s| s.kind == StatementKind::Approval && s.by == *by && s.subject == *subject)
+        };
+        let trusted = known
+            .devices
+            .iter()
+            .filter(|(_, d)| d.state == DeviceState::Trusted);
+        let trusted: Vec<Id> = trusted.map(|(id, _)| *id).collect();
+        let waiting = known
+            .devices
+            .iter()
+            .filter(|(_, d)| d.state == DeviceState::Pending);
+        let introduced: Vec<Id> = waiting
+            .map(|(id, _)| *id)
+            .filter(|b| trusted.iter().any(|a| approved(a, b) && approved(b, a)))
+            .collect();
+        for id in introduced {
+            let device = known.devices.get_mut(&id).expect("just found");
+            device.state = DeviceState::Trusted;
+        }
+    }
+
+    /// Removes a device and its sign-ins, unless another one revoked it: then it stays known.
+    pub fn forget(&mut self, account: &Id, device: &Id) {
+        self.sessions.retain(|_, s| s.device != Some(*device));
+        self.steps.remove(device);
+        if let Some((_, socket)) = self.sockets.remove(device) {
+            let _ = socket.send(Tell::Close(4002));
+        }
+        let known = self.account(account);
+        let revokes = |s: &Statement| s.kind == StatementKind::Revocation && s.subject == *device;
+        if !known
+            .statements
+            .iter()
+            .any(|s| revokes(s) && s.by != *device)
+        {
+            known.devices.remove(device);
+        }
+    }
+
+    pub fn revoke(&mut self, account: &Id, device: &Id) {
+        let known = self.account(account);
+        let Some(found) = known.devices.get_mut(device) else {
+            return;
+        };
+        found.state = DeviceState::Revoked;
+        if let Some((_, socket)) = self.sockets.remove(device) {
+            let _ = socket.send(Tell::Close(4001));
+        }
+        let unfinished: Vec<(Id, &str)> = self
+            .transfers
+            .iter()
+            .filter(|t| !t.is_final())
+            .filter_map(|t| {
+                if t.sender == *device {
+                    Some((t.new.id, "sender_revoked"))
+                } else if t.new.destination_id == *device {
+                    Some((t.new.id, "destination_revoked"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (id, reason) in unfinished {
+            self.end_transfer(&id, "failed", Some(reason));
+        }
+    }
+
+    pub fn create(&mut self, account: Id, sender: Id, new: NewTransfer) -> Result<Value, Refusal> {
+        if let Some(known) = self.transfers.iter().find(|t| t.new.id == new.id) {
+            if known.sender != sender || known.new != new {
+                return refuse(409, "conflict");
+            }
+            return Ok(known.describe(&sender));
+        }
+        let online = self.sockets.contains_key(&new.destination_id);
+        let relay = self.relay;
+        let devices = &self.account(&account).devices;
+        let Some(destination) = devices.get(&new.destination_id) else {
+            return refuse(404, "not_found");
+        };
+        match destination.state {
+            DeviceState::Trusted => {}
+            DeviceState::Pending => return refuse(403, "not_trusted"),
+            DeviceState::Revoked => return refuse(409, "destination_revoked"),
+        }
+        if destination.keys.key_no != new.key_no {
+            return refuse(409, "stale_key");
+        }
+        if relay && !online {
+            return refuse(409, "destination_offline");
+        }
+        let route = Route {
+            account,
+            transfer: new.id,
+            sender,
+            destination: new.destination_id,
+            key_no: new.key_no,
+        };
+        let (key, manifest) = (&new.sealed_key.0, &new.sealed_manifest.0);
+        let sender_key = devices[&sender].keys.sign_pub;
+        if verify_transfer(&route, &sender_key, key, manifest, &new.signature).is_err() {
+            return refuse(400, "invalid_signature");
+        }
+        let id = new.id;
+        self.transfers.push(Transfer {
+            new,
+            account,
+            sender,
+            state: "open",
+            reason: None,
+            result: None,
+            receipt: None,
+            trailer: None,
+            stored: BTreeMap::new(),
+            received: BTreeSet::new(),
+            created_at: Timestamp::now(),
+        });
+        self.changed(&id);
+        Ok(self.transfers.last().expect("just added").describe(&sender))
+    }
+
+    /// Finds a transfer for one of its ends.
+    pub fn transfer(&mut self, viewer: &Id, id: &Id) -> Result<&mut Transfer, Refusal> {
+        let found = self
+            .transfers
+            .iter_mut()
+            .find(|t| t.new.id == *id && (t.sender == *viewer || t.new.destination_id == *viewer));
+        found.ok_or(Refusal::new(404, "not_found"))
+    }
+
+    pub fn complete(&mut self, sender: &Id, id: &Id, trailer: Bytes) -> Result<Value, Refusal> {
+        let transfer = self.transfer(sender, id)?;
+        if transfer.state == "open" {
+            if !transfer.missing().is_empty() {
+                return refuse(409, "missing_chunks");
+            }
+            transfer.trailer = Some(trailer);
+            transfer.state = "ready";
+        } else if transfer.trailer.is_none() {
+            return refuse(409, "wrong_state");
+        }
+        let answer = transfer.describe(sender);
+        self.changed(id);
+        Ok(answer)
+    }
+
+    pub fn finish(
+        &mut self,
+        destination: &Id,
+        id: &Id,
+        outcome: Outcome,
+        reason: Option<&str>,
+        receipt: Signature,
+    ) -> Result<Value, Refusal> {
+        let key = {
+            let account = self.transfer(destination, id)?.account;
+            self.account(&account).devices[destination].keys.sign_pub
+        };
+        let transfer = self.transfer(destination, id)?;
+        let route = Route {
+            account: transfer.account,
+            transfer: *id,
+            sender: transfer.sender,
+            destination: *destination,
+            key_no: transfer.new.key_no,
+        };
+        let manifest = sha256(&transfer.new.sealed_manifest.0);
+        if verify_receipt(&route, &key, &manifest, outcome, &receipt).is_err() {
+            return refuse(400, "invalid_signature");
+        }
+        let is_repeated = transfer.result == Some(outcome);
+        if outcome == Outcome::Delivered && transfer.state == "open" {
+            return refuse(409, "wrong_state");
+        }
+        let is_late = outcome == Outcome::Delivered && transfer.state != "delivered";
+        if transfer.is_final() && !is_repeated && !is_late {
+            return refuse(409, "wrong_state");
+        }
+        if !is_repeated {
+            transfer.result = Some(outcome);
+            transfer.receipt = Some(receipt);
+            let state = match outcome {
+                Outcome::Delivered => "delivered",
+                Outcome::Declined => "canceled",
+                Outcome::Failed => "failed",
+            };
+            transfer.end(state, reason);
+            self.changed(id);
+        }
+        Ok(self.transfer(destination, id)?.describe(destination))
+    }
+
+    pub fn end_transfer(&mut self, id: &Id, state: &'static str, reason: Option<&str>) {
+        if let Some(transfer) = self.transfers.iter_mut().find(|t| t.new.id == *id) {
+            transfer.end(state, reason);
+            self.changed(id);
+        }
+    }
+
+    /// Tells both ends that a transfer changed.
+    pub fn changed(&self, id: &Id) {
+        let Some(transfer) = self.transfers.iter().find(|t| t.new.id == *id) else {
+            return;
+        };
+        let event = json!({
+            "type": "transfer",
+            "id": id,
+            "state": transfer.state,
+            "reason": transfer.reason,
+            "stored": transfer.stored.len(),
+            "received": transfer.received.len(),
+        });
+        self.tell(&transfer.sender, event.clone());
+        self.tell(&transfer.new.destination_id, event);
+    }
+}

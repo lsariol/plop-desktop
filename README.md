@@ -1,0 +1,154 @@
+# Plop for Windows
+
+Sends messages, photos and files between your phone and your PC, sealed end to end: the server in
+between moves them without being able to read them.
+
+**This app isn't released yet.** It receives, with its window, tray icon and notifications. Sending
+from this PC works in the engine and the command-line tool, but has no window yet, and there is no
+installer to download.
+
+## What it does
+
+- **Receiving:** everything sent to this PC lands in a folder of its own, by default something like
+  `Documents\Plop\2026\12\22\074259-b00108`, with the message beside the files as `message.txt`.
+  The folder appears only once everything in it has arrived and been checked.
+- **Sending:** a message, files or both go to any other device of the account, and the sender
+  sees when they were delivered.
+- **Interruptions:** a transfer cut off by a lost connection or a restart goes on where it
+  stopped. Nothing is saved twice.
+- **Devices:** a new device joins by scanning a code, or by comparing a six-digit number on both
+  screens. The devices decide between themselves whom to trust, so the server can't add one, and
+  any of them can be removed again.
+- **In the background:** Plop stays beside the clock, starts with Windows if you like, and tells you
+  what arrived. It says so when something needs you, such as a full drive.
+- **Updates:** Plop updates itself while nobody uses the PC.
+- **Accounts:** an account takes an invite code. A forgotten password can be replaced from a
+  trusted device, or with a code from the server's operator.
+
+## Requirements
+
+- Windows 10 or 11.
+- [Rust](https://rustup.rs) with the MSVC toolchain, which needs Visual Studio's C++ build tools.
+  The right version installs itself on the first build.
+- For the full checks: cargo-deny (`cargo install --locked cargo-deny`).
+
+## Getting started
+
+To look at Plop's window without an account or a server, start the demo in PowerShell from the
+repository folder. A name after `--demo` shows one state, such as `devices`, `settings` or
+`trouble`; `crates/plop-app/src/demo.rs` lists them all:
+
+```powershell
+cargo run -p plop-app -- --demo received
+```
+
+The rest of this section plays two devices on one PC, with a stand-in for the server. In PowerShell from the repository
+folder, start the server and leave it running:
+
+```powershell
+cargo run --release -p plop-fake --bin plop-fake
+```
+
+In a second window, make an account, then a code for another device. The tool asks for a password;
+any will do:
+
+```powershell
+cargo build --release -p plop-dev
+Set-Alias plop-dev .\target\release\plop-dev.exe
+plop-dev --profile desk --server http://localhost:8787 register someone --invite invite
+plop-dev --profile desk invite
+```
+
+In a third window, join with the link the second one shows, then start receiving:
+
+```powershell
+Set-Alias plop-dev .\target\release\plop-dev.exe
+plop-dev --profile laptop join
+plop-dev --profile laptop receive
+```
+
+Back in the second window, send something:
+
+```powershell
+plop-dev --profile desk send laptop --text "Hello" README.md
+```
+
+`plop-dev help` lists every command.
+
+## Configuration
+
+What a person can choose is in Plop's Settings. These variables are for development. A build made
+with `cargo run` or `cargo build` never touches an installed Plop: it has its own name in Windows
+and keeps everything in `.dev\run`. A release build does so only with `PLOP_DEV_FOLDER`; without
+it, it uses the data of the installed Plop.
+
+| Variable | What it does |
+|---|---|
+| `PLOP_DEV_FOLDER` | Makes any build a development copy that keeps everything in this folder |
+| `PLOP_DEV_SERVER` | The server a development copy suggests, `http://127.0.0.1:8787` by default |
+| `PLOP_UPDATE_SOURCE` | The folder or address a development copy takes updates from |
+| `PLOP_LOG` | What goes in the log, such as `debug`. The log is in the data folder, under `logs` |
+
+`plop-dev` has no settings file. `--server` names the server when signing in, and `--profile` which
+device to be. A profile keeps its data and what it receives in `.dev\plop-dev\<profile>` under the
+current folder, and its keys in Windows Credential Manager under `plop-dev/<profile>`.
+`plop-dev --profile <profile> forget` removes both.
+
+The stand-in server listens only on this PC, on port 8787 or the one given after its name. It keeps
+everything in memory and accepts the invite code `invite`.
+
+## Development
+
+All checks, in PowerShell from the repository folder:
+
+```powershell
+powershell -File scripts/check.ps1
+```
+
+Every color is in `crates/plop-app/src/palette.rs`. After changing one, or a drawing in
+`crates/plop-app/assets/icon`, make the icons again:
+
+```powershell
+cargo run -p plop-app --example icons
+```
+
+This draws every state of the window, in the light, dark and contrast themes, into picture files in
+`.dev\shots`. No window shows up:
+
+```powershell
+cargo test -p plop-app pictures -- --ignored
+```
+
+This shows real notifications and presses their buttons, under a name of its own. It takes over the
+screen for about a minute, so leave the PC alone meanwhile:
+
+```powershell
+cargo run -p plop-os --example notifications
+```
+
+This builds the installer and the update files into `.dev\releases`. It says which tools it needs
+and how to install them:
+
+```powershell
+powershell -File scripts/package.ps1
+```
+
+The tests use the stand-in server, temporary folders, and Credential Manager entries of their own,
+which they remove.
+
+| Crate | What it does |
+|---|---|
+| `plop-protocol` | The protocol: keys, sealing, signatures and whom to trust. No network or files. |
+| `plop-core` | The engine: account, devices, transfers and the local database, behind commands, events and a snapshot for an interface |
+| `plop-app` | Plop itself: the window, the tray icon, notifications and updates |
+| `plop-os` | What needs Windows itself: Credential Manager, notifications, the tray icon, starting with Windows |
+| `plop-fake` | A stand-in for the server, for the tests and for trying things out |
+| `plop-dev` | The command-line tool, for development only |
+
+`crates/plop-protocol/tests/vectors` holds the values that every Plop client and the server must
+agree on.
+
+## License
+
+Plop is released under the MIT license. See [LICENSE](LICENSE). Its font, Figtree, is under the
+[SIL Open Font License](crates/plop-app/assets/font/OFL.txt).

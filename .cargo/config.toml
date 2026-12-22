@@ -1,0 +1,3 @@
+# The C runtime goes into plop.exe: a PC that never installed it couldn't start Plop otherwise.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

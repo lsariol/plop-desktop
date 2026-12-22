@@ -1,0 +1,1100 @@
+//! Plop while it runs: follows the engine, and looks after the tray icon, notifications, the
+//! window and updates.
+
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use futures::channel::mpsc::UnboundedReceiver;
+use futures::{FutureExt as _, StreamExt as _};
+use gpui::{
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, Entity,
+    GraphicalEnvironment, PathPromptOptions, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    WindowingRequest, point, px, size,
+};
+use gpui_component::Root;
+use plop_core::{Account, Command, Connection, Event, Id, Notice, Reply, Snapshot, Transfer};
+use plop_os::startup::Startup;
+use plop_os::toast::Toast;
+use plop_os::tray::Tray;
+
+use crate::alarms::{self, Alarms};
+use crate::engine::{self, Answer, Engine, Events};
+use crate::notices::{self, Arrivals, Click};
+use crate::preferences::{OnClose, Placement, Preferences, folder_problem};
+use crate::present::{self, Stage, Standing, Tone};
+use crate::profile::Profile;
+use crate::removal::Removal;
+use crate::ui::Shell;
+use crate::updates::{self, Schedule, Update};
+use crate::{health, text, theme, tray};
+
+/// Waits for more arrivals before showing a notification.
+const GATHER: Duration = Duration::from_millis(400);
+const LOOK_AROUND: Duration = Duration::from_secs(60);
+const COPIED_SHOWN: Duration = Duration::from_secs(2);
+
+/// Something from outside GPUI: the tray, a notification, or another start of Plop.
+pub enum Ask {
+    Tray(String),
+    Click(Click),
+    /// A line from another process, and where the answer goes.
+    Line(String, mpsc::Sender<String>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Received,
+    Devices,
+    Settings,
+}
+
+/// A question in front of everything else.
+pub enum Asking {
+    /// Quitting would interrupt a transfer.
+    Quit,
+    /// So would installing an update.
+    Install,
+    SignOut,
+    ChangePassword,
+    /// Another name for a device.
+    Rename(Id),
+    Remove(Removal),
+}
+
+pub struct Plop {
+    pub profile: Rc<Profile>,
+    pub preferences: Preferences,
+    /// None until the engine told everything once.
+    pub snapshot: Option<Snapshot>,
+    /// Why the engine couldn't start.
+    pub broken: Option<String>,
+    pub update: Update,
+    pub startup: Startup,
+    pub page: Page,
+    /// Something to tell on the page that's open.
+    pub message: Option<(Tone, String)>,
+    /// What was copied a moment ago.
+    pub copied: Option<Id>,
+    pub asking: Option<Asking>,
+    engine: Option<Rc<dyn Engine>>,
+    arrivals: Arrivals,
+    /// Transfers that ended without arriving and weren't told yet.
+    lost: Vec<Transfer>,
+    gathering: bool,
+    alarms: Alarms,
+    /// Clicks on notifications that came before the engine was ready.
+    clicks: Vec<Click>,
+    tray: Option<Tray>,
+    window: Option<AnyWindowHandle>,
+    opening: bool,
+    /// Windows of a demo stay behind what the person is doing.
+    pub quiet: bool,
+    pub is_demo: bool,
+    started: Instant,
+    update_checks: Schedule,
+}
+
+impl Plop {
+    pub fn start(profile: Rc<Profile>, asks: UnboundedReceiver<Ask>, cx: &mut App) -> Entity<Self> {
+        let preferences = Preferences::load(&profile.settings);
+        let started = Instant::now();
+        let plop = cx.new(|_| Self {
+            startup: profile.startup.state(),
+            profile,
+            preferences,
+            snapshot: None,
+            broken: None,
+            update: Update::NotCheckedYet,
+            page: Page::default(),
+            message: None,
+            copied: None,
+            asking: None,
+            engine: None,
+            arrivals: Arrivals::default(),
+            lost: Vec::new(),
+            gathering: false,
+            alarms: Alarms::default(),
+            clicks: Vec::new(),
+            tray: None,
+            window: None,
+            opening: false,
+            quiet: false,
+            is_demo: false,
+            started,
+            update_checks: Schedule::new(started),
+        });
+
+        cx.on_window_closed({
+            let plop = plop.clone();
+            move |cx, _| {
+                if cx.windows().is_empty() {
+                    plop.update(cx, |this, cx| this.window_closed(cx));
+                }
+            }
+        })
+        .detach();
+        cx.on_app_quit({
+            let plop = plop.clone();
+            move |cx| {
+                plop.update(cx, |this, _| this.let_go());
+                tracing::info!("Plop ends");
+                async {}
+            }
+        })
+        .detach();
+        plop.update(cx, |_, cx| {
+            cx.spawn(async move |this, cx| {
+                let mut asks = asks;
+                while let Some(ask) = asks.next().await {
+                    if this.update(cx, |this, cx| this.answer(ask, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        });
+        plop
+    }
+
+    // The engine
+
+    pub fn start_engine(&mut self, cx: &mut Context<Self>) {
+        match engine::start(&self.profile) {
+            Ok((engine, events)) => {
+                self.broken = None;
+                self.use_engine(engine, events, cx);
+            }
+            Err(problem) => {
+                let words = Some(present::problem_words(&problem));
+                // It's tried again every minute, which would fill the log.
+                if self.broken != words {
+                    tracing::error!(err = %problem, "the engine couldn't start");
+                }
+                self.broken = words;
+            }
+        }
+        self.look_for_alarms(cx);
+        self.refresh_tray();
+        cx.notify();
+    }
+
+    pub fn use_engine(
+        &mut self,
+        engine: Rc<dyn Engine>,
+        mut events: Events,
+        cx: &mut Context<Self>,
+    ) {
+        self.engine = Some(engine);
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                if this.update(cx, |this, cx| this.follow(event, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Hands a command to the engine. It's carried out even if the answer is dropped.
+    pub fn run(&self, command: Command) -> Answer {
+        match &self.engine {
+            Some(engine) => engine.run(command),
+            None => async { Err(engine::closing()) }.boxed(),
+        }
+    }
+
+    /// Runs a command whose failure is told on the open page.
+    pub fn run_and_tell(&mut self, command: Command, cx: &mut Context<Self>) {
+        self.message = None;
+        let answer = self.run(command);
+        cx.spawn(async move |this, cx| {
+            if let Err(problem) = answer.await {
+                tracing::warn!(err = %problem, "a command failed");
+                let _ = this.update(cx, |this, cx| {
+                    this.message = Some((Tone::Bad, present::problem_words(&problem)));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Does what helps against the connection that's missing.
+    pub fn reconnect(&mut self, cx: &mut Context<Self>) {
+        let too_old = |s: &Snapshot| s.connection == Connection::TooOld;
+        if !self.snapshot.as_ref().is_some_and(too_old) {
+            self.run_and_tell(Command::Connect, cx);
+            return;
+        }
+        self.go_to(Page::Settings, cx);
+        match self.update {
+            Update::Ready(_) => self.ask_to_install(cx),
+            _ => self.check_for_update(cx),
+        }
+    }
+
+    fn follow(&mut self, event: Event, cx: &mut Context<Self>) {
+        match &mut self.snapshot {
+            Some(snapshot) => {
+                let before = snapshot.devices.clone();
+                snapshot.apply(&event);
+                for device in notices::no_longer_waiting(&before, &snapshot.devices) {
+                    let tag = notices::tag(&device);
+                    if !self.is_demo {
+                        self.profile.sender.withdraw(notices::WAITING, &tag);
+                    }
+                }
+            }
+            None => {
+                if let Event::Everything(snapshot) = &event {
+                    self.snapshot = Some((**snapshot).clone());
+                    if !self.is_demo && !snapshot.devices.iter().any(|device| device.waiting) {
+                        // Left from before Plop was closed.
+                        self.profile.sender.withdraw_group(notices::WAITING);
+                    }
+                    for click in std::mem::take(&mut self.clicks) {
+                        self.click(click, cx);
+                    }
+                }
+            }
+        }
+        match event {
+            Event::Notice(notice) => self.notice(&notice, cx),
+            Event::Connection(Connection::TooOld) if !matches!(self.update, Update::Ready(_)) => {
+                self.check_for_update(cx);
+            }
+            _ => {}
+        }
+        self.remember_server(cx);
+        self.look_for_alarms(cx);
+        self.refresh_tray();
+        cx.notify();
+    }
+
+    /// Signing in again starts with the server used before.
+    fn remember_server(&mut self, cx: &mut Context<Self>) {
+        if let Some(Account::Ready(signed_in)) = self.snapshot.as_ref().map(|s| &s.account)
+            && self.preferences.server.as_ref() != Some(&signed_in.server)
+        {
+            let server = signed_in.server.clone();
+            self.change(cx, |p| p.server = Some(server));
+        }
+    }
+
+    pub fn server(&self) -> String {
+        let used_before = self.preferences.server.as_ref();
+        used_before.unwrap_or(&self.profile.server).clone()
+    }
+
+    pub fn stage(&self) -> Stage {
+        present::stage(
+            self.snapshot.as_ref(),
+            self.broken.is_some(),
+            self.preferences.set_up,
+        )
+    }
+
+    fn is_transferring(&self) -> bool {
+        self.snapshot.as_ref().is_some_and(present::is_transferring)
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn show_scene(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        if let Some(engine) = &self.engine {
+            engine.show(snapshot.clone());
+        }
+        self.snapshot = Some(snapshot);
+        self.refresh_tray();
+        cx.notify();
+    }
+
+    // Notifications
+
+    fn notice(&mut self, notice: &Notice, cx: &mut Context<Self>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        match notice {
+            Notice::Received { transfer } => {
+                if let Some(transfer) = snapshot.transfers.iter().find(|t| t.id == *transfer) {
+                    let transfer = transfer.clone();
+                    self.arrived(transfer, cx);
+                }
+                return;
+            }
+            Notice::Failed { transfer } => {
+                let lost = snapshot.transfers.iter().find(|t| t.id == *transfer);
+                if let Some(transfer) = lost.filter(|t| alarms::is_lost(t)) {
+                    self.lost.push(transfer.clone());
+                    self.gather(cx);
+                }
+                return;
+            }
+            Notice::Paired { name, .. } => {
+                self.message = Some((Tone::Good, format!("{} was added.", text::plain(name))));
+            }
+            Notice::ComparisonEnded { device, why } => {
+                let name = present::device_name(snapshot, device);
+                self.message = Some((Tone::Bad, present::comparison_end_words(*why, &name)));
+            }
+            _ => {}
+        }
+        if let Some(toast) = self
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| notices::announce(notice, snapshot))
+            && !(self.is_looking_at(Page::Devices, cx)
+                && matches!(notice, Notice::DeviceWaiting { .. }))
+        {
+            self.show(toast);
+        }
+    }
+
+    fn arrived(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
+        self.arrivals.add(transfer, Instant::now());
+        self.gather(cx);
+    }
+
+    /// Waits a moment for more to tell, then tells it all at once.
+    fn gather(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.gathering, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(GATHER).await;
+            let _ = this.update(cx, |this, cx| {
+                this.gathering = false;
+                let toasts = [this.arrivals.toast(), notices::lost(&this.lost)];
+                this.lost.clear();
+                if !this.is_looking_at(Page::Received, cx) {
+                    toasts.into_iter().flatten().for_each(|t| this.show(t));
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Tells the problems that are new, unless the window is there to show them.
+    fn look_for_alarms(&mut self, cx: &mut Context<Self>) {
+        let (new, over) = self.alarms.follow(
+            self.snapshot.as_ref(),
+            self.broken.as_deref(),
+            self.preferences.set_up,
+        );
+        for kind in over {
+            let (group, tag) = notices::alarm_place(kind);
+            if !self.is_demo {
+                self.profile.sender.withdraw(group, tag);
+            }
+        }
+        let is_seen = self.opening || (self.window.is_some() && cx.active_window() == self.window);
+        for alarm in new {
+            tracing::warn!(
+                alarm = alarm.kind.tag(),
+                "nothing arrives until this is solved"
+            );
+            if !is_seen {
+                self.show(notices::alarm(&alarm));
+            }
+        }
+    }
+
+    /// Whether the person has the page in front of them, where a notification would only repeat it.
+    fn is_looking_at(&self, page: Page, cx: &App) -> bool {
+        self.stage() == Stage::Main
+            && self.page == page
+            && self.window.is_some()
+            && cx.active_window() == self.window
+    }
+
+    fn show(&self, mut toast: Toast) {
+        if !self.preferences.notifications || self.is_demo {
+            return;
+        }
+        toast.silent = self.profile.is_dev;
+        if let Err(e) = self.profile.sender.show(&toast) {
+            tracing::warn!(err = %e, "Windows didn't show a notification");
+        }
+    }
+
+    fn click(&mut self, click: Click, cx: &mut Context<Self>) {
+        // These only open the window, which also says it when the engine can't start.
+        match click {
+            Click::Received => return self.open(Some(Page::Received), cx),
+            Click::Devices => return self.open(Some(Page::Devices), cx),
+            Click::Settings => return self.open(Some(Page::Settings), cx),
+            _ if self.broken.is_some() => return self.open(None, cx),
+            _ => {}
+        }
+        let Some(snapshot) = &self.snapshot else {
+            self.clicks.push(click);
+            return;
+        };
+        let find = |id: Id| snapshot.transfers.iter().find(|t| t.id == id).cloned();
+        match click {
+            Click::Received | Click::Devices | Click::Settings => {}
+            Click::OpenReceiveFolder => self.open_receive_folder(cx),
+            // An older one may have left the list by now. Then the list is the best there is.
+            Click::Copy(id) => match find(id) {
+                Some(transfer) => self.copy(&transfer, cx),
+                None => self.open(Some(Page::Received), cx),
+            },
+            Click::OpenLink(id) => match find(id).and_then(|t| notices::link(&t)) {
+                Some(link) => cx.open_url(&link),
+                None => self.open(Some(Page::Received), cx),
+            },
+            Click::OpenFolder(id) => match find(id) {
+                Some(transfer) => self.open_folder_of(&transfer, cx),
+                None => self.open_receive_folder(cx),
+            },
+        }
+    }
+
+    // What the person does with things
+
+    pub fn copy(&mut self, transfer: &Transfer, cx: &mut Context<Self>) {
+        let Some(text) = transfer.text.clone() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let id = transfer.id;
+        self.copied = Some(id);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_SHOWN).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.copied == Some(id) {
+                    this.copied = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows a transfer's files in File Explorer. It never opens the files themselves.
+    pub fn open_folder_of(&mut self, transfer: &Transfer, cx: &mut Context<Self>) {
+        if let [file] = &transfer.files[..]
+            && let Some(path) = file.path.as_deref().filter(|path| path.is_file())
+        {
+            cx.reveal_path(path);
+        } else if let Some(folder) = transfer.folder.clone() {
+            self.open_folder(&folder, cx);
+        }
+    }
+
+    pub fn open_receive_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        let folder = snapshot.settings.receive_folder.clone();
+        // It's made when the first file arrives, but looking earlier is fine.
+        let _ = std::fs::create_dir_all(&folder);
+        self.open_folder(&folder, cx);
+    }
+
+    fn open_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        if folder.is_dir() {
+            cx.open_with_system(folder);
+        } else {
+            self.message = Some((
+                Tone::Bad,
+                format!("{} isn't there any more.", folder.display()),
+            ));
+            self.open(None, cx);
+        }
+    }
+
+    /// Asks where received files should go.
+    pub fn choose_receive_folder(&mut self, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut folders))) = chosen.await else {
+                return;
+            };
+            let Some(folder) = folders.pop() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                match folder_problem(&folder, &this.profile.own_folders()) {
+                    Some(problem) => this.tell(Tone::Bad, problem, cx),
+                    None => this.run_and_tell(Command::SetReceiveFolder { folder }, cx),
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn tell(&mut self, tone: Tone, words: impl Into<String>, cx: &mut Context<Self>) {
+        self.message = Some((tone, words.into()));
+        cx.notify();
+    }
+
+    pub fn ask(&mut self, asking: Option<Asking>, cx: &mut Context<Self>) {
+        self.asking = asking;
+        cx.notify();
+    }
+
+    /// Asks about removing a device, once the engine said what else it would take along.
+    pub fn ask_to_remove(&mut self, device: Id, cx: &mut Context<Self>) {
+        self.message = None;
+        let plan = self.run(Command::PlanRevoke { device });
+        cx.spawn(async move |this, cx| {
+            let plan = plan.await;
+            let _ = this.update(cx, |this, cx| match plan {
+                Ok(Reply::WouldLose(lost)) => {
+                    let removal = match this.asking.take() {
+                        Some(Asking::Remove(mut old)) if old.device == device => {
+                            old.renew(lost);
+                            old
+                        }
+                        _ => Removal::new(device, lost),
+                    };
+                    this.ask(Some(Asking::Remove(removal)), cx);
+                }
+                Ok(_) => {}
+                Err(problem) => this.tell(Tone::Bad, present::problem_words(&problem), cx),
+            });
+        })
+        .detach();
+    }
+
+    pub fn change(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Preferences)) {
+        change(&mut self.preferences);
+        if !self.is_demo
+            && let Err(e) = self.preferences.save(&self.profile.settings)
+        {
+            tracing::warn!(err = %e, "the settings couldn't be saved");
+            self.message = Some((Tone::Bad, format!("Your settings couldn't be saved ({e}).")));
+        }
+        self.refresh_tray();
+        cx.notify();
+    }
+
+    pub fn set_startup(&mut self, on: bool, cx: &mut Context<Self>) {
+        let entry = &self.profile.startup;
+        let done = if on {
+            entry.turn_on(crate::BACKGROUND)
+        } else {
+            entry.turn_off()
+        };
+        if let Err(e) = done {
+            tracing::warn!(err = %e, "the startup entry couldn't be changed");
+            self.message = Some((
+                Tone::Bad,
+                format!("Windows didn't let Plop change that ({e})."),
+            ));
+        }
+        self.look_at_startup(cx);
+    }
+
+    /// Reads the real state, which Windows' own settings can change at any time.
+    pub fn look_at_startup(&mut self, cx: &mut Context<Self>) {
+        if !self.is_demo {
+            self.startup = self.profile.startup.state();
+        }
+        cx.notify();
+    }
+
+    // The window
+
+    /// Opens the window, or brings it to the front.
+    pub fn open(&mut self, page: Option<Page>, cx: &mut Context<Self>) {
+        if let Some(page) = page {
+            self.go_to(page, cx);
+        }
+        if let Some(window) = self.window {
+            if let Ok(number) = window.update(cx, |_, window, _| window_number(window)) {
+                cx.defer(move |_| plop_os::window::bring_to_front(number));
+            }
+            return;
+        }
+        if std::mem::replace(&mut self.opening, true) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let opened = open_window(&this.upgrade()?, cx).await;
+            this.update(cx, |this, cx| {
+                this.opening = false;
+                match opened {
+                    Ok(window) => this.window = Some(window),
+                    Err(e) => {
+                        tracing::error!(err = %format!("{e:#}"), "the window couldn't open");
+                        let words = format!(
+                            "Plop's window couldn't open ({e:#}). Plop keeps receiving. Restart Windows if this happens again."
+                        );
+                        // The message waits for the person, and Plop goes on meanwhile.
+                        if !this.is_demo {
+                            std::thread::spawn(move || {
+                                plop_os::process::tell_plainly("Plop", &words);
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            })
+            .ok()
+        })
+        .detach();
+    }
+
+    pub fn go_to(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            self.message = None;
+        }
+        cx.notify();
+    }
+
+    /// Whether the window may close. It's asked when the person closes it.
+    pub fn may_close(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let (bounds, maximized) = match window.window_bounds() {
+            WindowBounds::Windowed(bounds) => (bounds, false),
+            WindowBounds::Maximized(bounds) | WindowBounds::Fullscreen(bounds) => (bounds, true),
+        };
+        let placement = Placement {
+            x: bounds.origin.x.into(),
+            y: bounds.origin.y.into(),
+            width: bounds.size.width.into(),
+            height: bounds.size.height.into(),
+            maximized,
+        };
+        let quits = self.preferences.on_close == OnClose::Quit;
+        let tell = !quits && !self.preferences.told_about_tray;
+        self.change(cx, |p| {
+            p.window = Some(placement);
+            p.told_about_tray |= tell;
+        });
+        if quits {
+            self.ask_to_quit(cx);
+            return false;
+        }
+        if tell {
+            self.show(notices::still_running());
+        }
+        true
+    }
+
+    /// Without a window, Plop lets go of the graphics card, which saves about 70 MB.
+    fn window_closed(&mut self, cx: &mut Context<Self>) {
+        self.window = None;
+        self.asking = None;
+        self.message = None;
+        cx.spawn(async move |_, cx| {
+            let released = cx.update(|cx| {
+                (cx.windows().is_empty() && cx.graphical_environment().is_some())
+                    .then(|| cx.request_windowing(WindowingRequest::Headless))
+            });
+            if let Some(released) = released
+                && let Err(e) = released.await
+            {
+                tracing::warn!(err = %format!("{e:#}"), "the graphics card is still in use");
+            }
+        })
+        .detach();
+    }
+
+    // The tray
+
+    pub fn show_tray(&mut self, on: impl Fn(&str) + Send + Sync + 'static) {
+        let look = tray::look(&self.standing(), &self.update);
+        match Tray::new(look, tray::OPEN, on) {
+            Ok(tray) => self.tray = Some(tray),
+            Err(e) => tracing::error!(err = e, "the tray icon couldn't be shown"),
+        }
+    }
+
+    fn standing(&self) -> Standing {
+        match (&self.broken, &self.snapshot) {
+            (Some(_), _) => Standing::Attention("couldn't start".into()),
+            (None, Some(snapshot)) => present::standing(snapshot, self.preferences.set_up),
+            (None, None) => Standing::Offline,
+        }
+    }
+
+    pub fn refresh_tray(&mut self) {
+        let look = tray::look(&self.standing(), &self.update);
+        if let Some(tray) = &mut self.tray
+            && let Err(e) = tray.show(look)
+        {
+            tracing::warn!(err = e, "the tray icon couldn't be changed");
+        }
+    }
+
+    fn answer(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        match ask {
+            Ask::Click(click) => self.click(click, cx),
+            Ask::Tray(command) => match command.as_str() {
+                tray::RECEIVED_FILES => self.open_receive_folder(cx),
+                tray::SETTINGS => self.open(Some(Page::Settings), cx),
+                tray::INSTALL => self.ask_to_install(cx),
+                tray::QUIT => self.ask_to_quit(cx),
+                _ => self.open(None, cx),
+            },
+            Ask::Line(line, reply) => {
+                let _ = reply.send(self.answer_line(&line, cx));
+            }
+        }
+    }
+
+    fn answer_line(&mut self, line: &str, cx: &mut Context<Self>) -> String {
+        match line {
+            "open" => self.open(None, cx),
+            // For measuring and trying things out.
+            _ if !self.profile.is_dev => return "unknown".into(),
+            "close" => {
+                if let Some(window) = self.window {
+                    cx.defer(move |cx| {
+                        let _ = window.update(cx, |_, window, _| window.remove_window());
+                    });
+                }
+            }
+            "quit" => self.quit(cx),
+            "crash" => panic!("asked to crash"),
+            #[cfg(debug_assertions)]
+            _ => {
+                if !crate::demo::answer(line, self, cx) {
+                    return "unknown".into();
+                }
+            }
+            #[cfg(not(debug_assertions))]
+            _ => return "unknown".into(),
+        }
+        "ok".into()
+    }
+
+    // Ending
+
+    /// Quits, but asks first if that would interrupt a transfer.
+    pub fn ask_to_quit(&mut self, cx: &mut Context<Self>) {
+        if self.is_transferring() {
+            self.asking = Some(Asking::Quit);
+            self.open(None, cx);
+            cx.notify();
+        } else {
+            self.quit(cx);
+        }
+    }
+
+    /// Installs an update, but asks first if that would interrupt a transfer.
+    pub fn ask_to_install(&mut self, cx: &mut Context<Self>) {
+        if self.is_transferring() {
+            self.asking = Some(Asking::Install);
+            self.open(None, cx);
+            cx.notify();
+        } else {
+            self.install_update(cx);
+        }
+    }
+
+    pub fn quit(&mut self, cx: &mut Context<Self>) {
+        self.let_go();
+        cx.defer(|cx| cx.quit());
+    }
+
+    /// Stops the engine and takes the icon away, so nothing is left behind however this ends.
+    fn let_go(&mut self) {
+        self.engine = None;
+        self.tray = None;
+    }
+
+    // Looking after itself
+
+    /// Every minute, does what went wrong before and what waited for a quiet moment.
+    pub fn look_after_itself(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(LOOK_AROUND).await;
+                if this.update(cx, |this, cx| this.look_around(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn look_around(&mut self, cx: &mut Context<Self>) {
+        let window_open = self.window.is_some() || self.opening;
+        if self.broken.is_some() {
+            self.start_engine(cx);
+        }
+        // While File Explorer is down, the icon can't change.
+        self.refresh_tray();
+        if self.update_checks.is_due(&self.update, Instant::now()) {
+            self.check_for_update(cx);
+        }
+        let transferring = self.is_transferring();
+        if matches!(self.update, Update::Ready(_))
+            && updates::is_good_moment(transferring, window_open, plop_os::process::idle_time())
+        {
+            self.install_update(cx);
+            return;
+        }
+        let memory = plop_os::process::private_bytes().unwrap_or_default();
+        if health::is_bloated(
+            memory,
+            !transferring && !window_open,
+            self.started.elapsed(),
+        ) {
+            tracing::warn!(bytes = memory, "starting again to give memory back");
+            self.let_go();
+            if crate::start_again() {
+                self.quit(cx);
+            } else {
+                self.start_engine(cx);
+            }
+        }
+    }
+
+    pub fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.update, Update::Checking) || self.is_demo {
+            return;
+        }
+        self.update = Update::Checking;
+        cx.notify();
+        let is_dev = self.profile.is_dev;
+        let checking = cx
+            .background_executor()
+            .spawn(async move { updates::check(is_dev) });
+        cx.spawn(async move |this, cx| {
+            let found = checking.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_checks.checked(&found, Instant::now());
+                this.update = found;
+                this.refresh_tray();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Update::Ready(ready) = self.update.clone() else {
+            return;
+        };
+        let arguments: &[&str] = if self.window.is_some() {
+            &[]
+        } else {
+            &["--background"]
+        };
+        if !self.is_demo {
+            self.let_go();
+        }
+        // This ends the process, unless it fails.
+        let problem = ready.install(arguments);
+        tracing::error!(err = problem, "an update couldn't be installed");
+        self.update = Update::Failed(text::plain(problem.trim_start_matches("Updates: ")));
+        self.update_checks.checked(&self.update, Instant::now());
+        if !self.is_demo {
+            self.start_engine(cx);
+            crate::show_tray(self);
+        }
+        cx.notify();
+    }
+}
+
+async fn open_window(plop: &Entity<Plop>, cx: &mut AsyncApp) -> gpui::Result<AnyWindowHandle> {
+    let attached = cx.update(|cx| match cx.graphical_environment() {
+        Some(_) => gpui::Task::ready(Ok(())),
+        None => cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())),
+    });
+    attached.await?;
+    let (window, number) = cx.update(|cx| {
+        theme::refresh(cx);
+        let options = window_options(plop.read(cx), cx);
+        let window = cx.open_window(options, |window, cx| {
+            let shell = cx.new(|cx| Shell::new(plop.clone(), window, cx));
+            cx.new(|cx| Root::new(shell, window, cx))
+        })?;
+        let number = window.update(cx, |_, window, _| window_number(window))?;
+        gpui::Result::<_>::Ok((window, number))
+    })?;
+    if !cx.update(|cx| plop.read(cx).quiet) {
+        plop_os::window::bring_to_front(number);
+    }
+    Ok(window.into())
+}
+
+fn window_options(plop: &Plop, cx: &App) -> WindowOptions {
+    let saved = plop.preferences.window.and_then(|p| {
+        let bounds = Bounds::new(point(px(p.x), px(p.y)), size(px(p.width), px(p.height)));
+        let on_screen = cx.displays().iter().any(|d| d.bounds().intersects(&bounds));
+        on_screen.then_some(if p.maximized {
+            WindowBounds::Maximized(bounds)
+        } else {
+            WindowBounds::Windowed(bounds)
+        })
+    });
+    let bounds = saved.unwrap_or_else(|| {
+        WindowBounds::Windowed(Bounds::centered(None, size(px(900.), px(660.)), cx))
+    });
+    WindowOptions {
+        window_bounds: Some(bounds),
+        window_min_size: Some(size(px(640.), px(480.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(plop.profile.name.into()),
+            ..Default::default()
+        }),
+        focus: !plop.quiet,
+        app_id: Some(plop.profile.sender.id.clone()),
+        ..Default::default()
+    }
+}
+
+/// The window's handle as a number, which is all plop-os needs.
+pub fn window_number(window: &Window) -> isize {
+    // Windows doesn't know the windows of tests.
+    if cfg!(test) { 0 } else { handle(window) }
+}
+
+pub fn handle(window: &Window) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::channel::mpsc::{UnboundedSender, unbounded};
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::present::tests::{arrived, id, ready};
+
+    struct Silent;
+
+    impl Engine for Silent {
+        fn run(&self, _: Command) -> Answer {
+            async { Ok(Reply::Done) }.boxed()
+        }
+    }
+
+    /// A Plop that shows nothing on the real screen, and the ways into it.
+    fn started(
+        cx: &mut TestAppContext,
+    ) -> (Entity<Plop>, UnboundedSender<Ask>, UnboundedSender<Event>) {
+        let mut profile = Profile::find().unwrap();
+        profile.settings = std::env::temp_dir().join("plop-test-no-settings");
+        let (asks, asked) = unbounded();
+        let (tell, events) = unbounded();
+        let plop = cx.update(|cx| Plop::start(Rc::new(profile), asked, cx));
+        plop.update(cx, |plop, cx| {
+            plop.is_demo = true;
+            plop.use_engine(Rc::new(Silent), events, cx);
+        });
+        (plop, asks, tell)
+    }
+
+    fn everything(transfers: Vec<Transfer>) -> Event {
+        let mut snapshot = ready();
+        snapshot.transfers = transfers;
+        // A folder can't be made inside a file.
+        snapshot.settings.receive_folder = std::env::current_exe().unwrap().join("Plop");
+        Event::Everything(Box::new(snapshot))
+    }
+
+    #[gpui::test]
+    fn a_click_that_starts_plop_waits_for_the_engine_and_works_once(cx: &mut TestAppContext) {
+        let (plop, asks, tell) = started(cx);
+        let mut message = arrived(1, Some("Milk and eggs"), &[]);
+        let mut link = arrived(2, Some("https://a.example/1"), &[]);
+        let mut files = arrived(3, None, &["a.jpg", "b.jpg"]);
+        files.folder = Some(r"C:\no such folder\1".into());
+        for click in [
+            Click::Copy(message.id),
+            Click::OpenLink(link.id),
+            Click::OpenFolder(files.id),
+        ] {
+            asks.unbounded_send(Ask::Click(click)).unwrap();
+        }
+        cx.run_until_parked();
+        assert_eq!(cx.read_from_clipboard(), None);
+        assert_eq!(cx.opened_url(), None);
+        let told = |cx: &mut TestAppContext| {
+            plop.update(cx, |plop, _| plop.message.take().map(|(_, words)| words))
+        };
+        assert_eq!(told(cx), None);
+
+        let all = vec![message.clone(), link.clone(), files.clone()];
+        tell.unbounded_send(everything(all)).unwrap();
+        cx.run_until_parked();
+        let copied = |cx: &mut TestAppContext| cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied(cx).as_deref(), Some("Milk and eggs"));
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.example/1"));
+        assert_eq!(
+            told(cx).as_deref(),
+            Some(r"C:\no such folder\1 isn't there any more.")
+        );
+
+        // More news from the engine doesn't do it again.
+        message.text = Some("Bread".into());
+        link.text = Some("https://a.example/2".into());
+        let all = vec![message, link, files];
+        tell.unbounded_send(everything(all)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(copied(cx).as_deref(), Some("Milk and eggs"));
+        assert_eq!(cx.opened_url().as_deref(), Some("https://a.example/1"));
+        assert_eq!(told(cx), None);
+    }
+
+    #[gpui::test]
+    fn a_click_for_something_that_is_gone_leads_to_the_list(cx: &mut TestAppContext) {
+        let (plop, asks, tell) = started(cx);
+        tell.unbounded_send(everything(vec![])).unwrap();
+        cx.run_until_parked();
+        for click in [Click::Copy(id(1)), Click::OpenLink(id(1))] {
+            plop.update(cx, |plop, _| plop.page = Page::Settings);
+            asks.unbounded_send(Ask::Click(click)).unwrap();
+            cx.run_until_parked();
+            plop.update(cx, |plop, _| assert_eq!(plop.page, Page::Received));
+        }
+        assert_eq!(cx.read_from_clipboard(), None);
+        assert_eq!(cx.opened_url(), None);
+
+        // Without the transfer, the folder with everything received is next best, if it's there.
+        asks.unbounded_send(Ask::Click(Click::OpenFolder(id(1))))
+            .unwrap();
+        cx.run_until_parked();
+        plop.update(cx, |plop, _| {
+            let (tone, words) = plop.message.clone().unwrap();
+            assert_eq!(tone, Tone::Bad);
+            assert!(words.ends_with(r"\Plop isn't there any more."), "{words}");
+        });
+    }
+
+    #[gpui::test]
+    fn a_click_opens_the_window_even_when_the_engine_cannot_start(cx: &mut TestAppContext) {
+        let (plop, asks, _tell) = started(cx);
+        plop.update(cx, |plop, _| plop.broken = Some("Why.".into()));
+        asks.unbounded_send(Ask::Click(Click::Settings)).unwrap();
+        asks.unbounded_send(Ask::Click(Click::Copy(id(1)))).unwrap();
+        cx.run_until_parked();
+        plop.update(cx, |plop, _| {
+            assert_eq!(plop.page, Page::Settings);
+            // Nothing waits that would surprise the person much later.
+            assert!(plop.clicks.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn signing_in_again_suggests_the_server_used_before(cx: &mut TestAppContext) {
+        let (plop, _asks, tell) = started(cx);
+        let before = plop.update(cx, |plop, _| plop.server());
+        tell.unbounded_send(everything(vec![])).unwrap();
+        cx.run_until_parked();
+        let after = plop.update(cx, |plop, _| plop.server());
+        assert_ne!(before, after);
+        assert_eq!(after, "https://plop.example/");
+    }
+}

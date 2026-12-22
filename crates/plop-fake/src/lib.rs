@@ -1,0 +1,357 @@
+//! A stand-in for Plop's server, written from the protocol. It keeps everything in memory, checks
+//! what the protocol says a server checks, and can be told to misbehave. For tests only.
+
+mod api;
+mod error;
+mod state;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use axum::body::Bytes as Body;
+use plop_protocol::{Bytes, Id, Identity, KeyStatement, Signature, Statement, StatementKind};
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+
+use state::{Device, State, Tell};
+pub use state::{DeviceState, NewTransfer};
+
+/// The invite code that makes a new account.
+pub const INVITE: &str = "invite";
+
+/// What becomes of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Refuse(u16, &'static str),
+    /// Refuses, with `Retry-After` in seconds.
+    RefuseFor(u16, &'static str, u64),
+    /// Does it, then loses the connection before the answer.
+    LoseAnswer,
+    /// Loses the connection in the middle of the answer, without doing anything.
+    Cut,
+    Delay(Duration),
+}
+
+type Judge = Box<dyn FnMut(&str) -> Verdict + Send>;
+type AlterChunk = Box<dyn FnMut(u64, Vec<u8>) -> Vec<u8> + Send>;
+type AlterAnswer = Box<dyn FnMut(&mut Value) + Send>;
+
+/// The running server. It stops when dropped.
+pub struct FakeServer {
+    pub url: String,
+    fake: Arc<Fake>,
+    task: JoinHandle<()>,
+}
+
+pub(crate) struct Fake {
+    state: Mutex<State>,
+    log: Mutex<Vec<String>>,
+    judge: Mutex<Option<Judge>>,
+    alter_chunk: Mutex<Option<AlterChunk>>,
+    alter_devices: Mutex<Option<AlterAnswer>>,
+    alter_steps: Mutex<Option<AlterAnswer>>,
+    silent: AtomicBool,
+    uploads: AtomicUsize,
+    number: AtomicU64,
+    heartbeat: Duration,
+}
+
+impl FakeServer {
+    pub async fn start() -> Self {
+        Self::start_on(0).await
+    }
+
+    pub async fn start_on(port: u16) -> Self {
+        let listener = TcpListener::bind(("127.0.0.1", port))
+            .await
+            .expect("the port is free");
+        let address = listener.local_addr().expect("it's bound");
+        let fake = Arc::new(Fake {
+            state: Mutex::default(),
+            log: Mutex::default(),
+            judge: Mutex::default(),
+            alter_chunk: Mutex::default(),
+            alter_devices: Mutex::default(),
+            alter_steps: Mutex::default(),
+            silent: AtomicBool::new(false),
+            uploads: AtomicUsize::new(0),
+            number: AtomicU64::new(0),
+            heartbeat: Duration::from_secs(30),
+        });
+        let router = api::router(fake.clone());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("it serves");
+        });
+        Self {
+            url: format!("http://{address}"),
+            fake,
+            task,
+        }
+    }
+
+    /// Runs until the process ends.
+    pub async fn wait(mut self) {
+        let _ = (&mut self.task).await;
+    }
+
+    /// Relay deletes chunks once they're reported, and needs the destination online.
+    pub fn relay(&self) {
+        self.fake.state().relay = true;
+    }
+
+    /// Decides about each request, written like `GET transfers/<id>/chunks/3`.
+    pub fn judge(&self, judge: impl FnMut(&str) -> Verdict + Send + 'static) {
+        *self.fake.judge.lock().unwrap() = Some(Box::new(judge));
+    }
+
+    pub fn stop_judging(&self) {
+        *self.fake.judge.lock().unwrap() = None;
+    }
+
+    /// Changes chunks on their way to the destination.
+    pub fn alter_chunks(&self, alter: impl FnMut(u64, Vec<u8>) -> Vec<u8> + Send + 'static) {
+        *self.fake.alter_chunk.lock().unwrap() = Some(Box::new(alter));
+    }
+
+    /// Changes the answer of `GET devices`.
+    pub fn alter_devices(&self, alter: impl FnMut(&mut Value) + Send + 'static) {
+        *self.fake.alter_devices.lock().unwrap() = Some(Box::new(alter));
+    }
+
+    /// Changes each step of an introduction as it's handed out.
+    pub fn alter_steps(&self, alter: impl FnMut(&mut Value) + Send + 'static) {
+        *self.fake.alter_steps.lock().unwrap() = Some(Box::new(alter));
+    }
+
+    /// Every request so far.
+    pub fn log(&self) -> Vec<String> {
+        self.fake.log.lock().unwrap().clone()
+    }
+
+    pub fn count(&self, start: &str) -> usize {
+        self.log().iter().filter(|r| r.starts_with(start)).count()
+    }
+
+    /// Stops sending anything on event connections, as when a network goes away silently.
+    pub fn go_silent(&self, silent: bool) {
+        self.fake.silent.store(silent, Ordering::Relaxed);
+    }
+
+    /// Drops every event connection.
+    pub fn cut_events(&self) {
+        for (_, socket) in self.fake.state().sockets.values() {
+            let _ = socket.send(Tell::Cut);
+        }
+    }
+
+    pub fn close_events(&self, code: u16) {
+        for (_, socket) in self.fake.state().sockets.values() {
+            let _ = socket.send(Tell::Close(code));
+        }
+    }
+
+    /// Sends an event to a device.
+    pub fn tell(&self, device: &Id, event: Value) {
+        self.fake.state().tell(device, event);
+    }
+
+    pub fn is_online(&self, device: &Id) -> bool {
+        self.fake.state().sockets.contains_key(device)
+    }
+
+    /// Ends every sign-in of the account's devices.
+    pub fn sign_out_all(&self) {
+        self.fake.state().sessions.clear();
+    }
+
+    /// The operator's reset: no devices, statements, sign-ins or password, and a one-time code.
+    pub fn reset_account(&self, username: &str) -> String {
+        let code = Id::random().to_string();
+        let id = self.fake.account_named(username).expect("it exists");
+        let mut state = self.fake.state();
+        let account = state.account(&id);
+        account.devices.clear();
+        account.statements.clear();
+        account.password = None;
+        account.reset_code = Some(code.clone());
+        state.sessions.retain(|_, s| s.account != id);
+        for (_, socket) in state.sockets.values() {
+            let _ = socket.send(Tell::Close(4001));
+        }
+        code
+    }
+
+    pub fn set_password(&self, username: &str, password: &str) {
+        let id = self.fake.account_named(username).expect("it exists");
+        self.fake.state().account(&id).password = Some(password.to_owned());
+    }
+
+    /// Adds a trusted device without its taking part, as if it had been introduced before.
+    pub fn add_device(&self, account: &Id, name: &str, keys: KeyStatement, codecs: &[&str]) -> Id {
+        let id = plop_protocol::device_id(&keys.sign_pub);
+        let device = Device {
+            state: DeviceState::Trusted,
+            kind: "web".into(),
+            platform: "ios".into(),
+            name: name.into(),
+            keys,
+            capabilities: json!({"protocol": 1, "codecs": codecs, "receive": true}),
+            last_seen_at: None,
+        };
+        self.fake
+            .state()
+            .account(account)
+            .devices
+            .insert(id, device);
+        id
+    }
+
+    /// Gives out other keys for a device, without telling anyone.
+    pub fn replace_keys(&self, account: &Id, device: &Id, keys: KeyStatement) {
+        let mut state = self.fake.state();
+        let known = state.account(account).devices.get_mut(device);
+        known.expect("it's a device").keys = keys;
+    }
+
+    pub fn sign_pub(&self, account: &Id, device: &Id) -> plop_protocol::PublicKey {
+        self.fake.state().account(account).devices[device]
+            .keys
+            .sign_pub
+    }
+
+    pub fn device_state(&self, account: &Id, device: &Id) -> Option<DeviceState> {
+        let mut state = self.fake.state();
+        state.account(account).devices.get(device).map(|d| d.state)
+    }
+
+    pub fn add_statements(&self, account: &Id, statements: Vec<Statement>) {
+        let added = self.fake.state().add_statements(*account, statements);
+        added.expect("the statements are valid");
+    }
+
+    /// Adds statements by two devices approving each other.
+    pub fn introduce(&self, account: &Id, a: &Identity, b: &Identity) {
+        let approve = |by: &Identity, subject: &Identity| {
+            let subject = subject.device_id();
+            Statement::sign(by, StatementKind::Approval, account, subject, 1)
+        };
+        self.add_statements(account, vec![approve(a, b), approve(b, a)]);
+    }
+
+    /// Creates a transfer as its sender would.
+    pub fn create(&self, account: &Id, sender: &Id, new: NewTransfer) {
+        let created = self.fake.state().create(*account, *sender, new);
+        created.expect("the server takes it");
+    }
+
+    pub fn put_chunk(&self, id: &Id, chunk: u64, sealed: Vec<u8>) {
+        let mut state = self.fake.state();
+        let found = state.transfers.iter_mut().find(|t| t.new.id == *id);
+        let found = found.expect("it was created");
+        found.stored.insert(chunk, Body::from(sealed));
+        state.changed(id);
+    }
+
+    pub fn complete(&self, sender: &Id, id: &Id, sealed_trailer: Vec<u8>) {
+        let trailer = Bytes(sealed_trailer);
+        let completed = self.fake.state().complete(sender, id, trailer);
+        completed.expect("the server takes it");
+    }
+
+    /// Gives the destination something else than the sender signed.
+    pub fn swap_manifest(&self, id: &Id, sealed: Bytes) {
+        let mut state = self.fake.state();
+        let found = state.transfers.iter_mut().find(|t| t.new.id == *id);
+        found.expect("it was created").new.sealed_manifest = sealed;
+    }
+
+    /// A transfer as one of its ends sees it.
+    pub fn transfer(&self, id: &Id) -> Option<Value> {
+        let state = self.fake.state();
+        let found = state.transfers.iter().find(|t| t.new.id == *id);
+        found.map(|t| t.describe(&t.new.destination_id))
+    }
+
+    /// The sealed chunks a transfer has now.
+    pub fn stored(&self, id: &Id) -> Vec<(u64, Vec<u8>)> {
+        let state = self.fake.state();
+        let found = state.transfers.iter().find(|t| t.new.id == *id);
+        let stored = found.into_iter().flat_map(|t| &t.stored);
+        stored.map(|(n, chunk)| (*n, chunk.to_vec())).collect()
+    }
+
+    pub fn receipt(
+        &self,
+        destination: &Id,
+        id: &Id,
+        outcome: plop_protocol::Outcome,
+        receipt: Signature,
+    ) {
+        let mut state = self.fake.state();
+        let finished = state.finish(destination, id, outcome, None, receipt);
+        finished.expect("the server takes it");
+    }
+
+    pub fn end_transfer(&self, id: &Id, state: &'static str, reason: Option<&str>) {
+        self.fake.state().end_transfer(id, state, reason);
+    }
+}
+
+impl Drop for FakeServer {
+    fn drop(&mut self) {
+        self.task.abort();
+        for (_, socket) in self.fake.state().sockets.values() {
+            let _ = socket.send(Tell::Cut);
+        }
+    }
+}
+
+impl Fake {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn account_named(&self, username: &str) -> Option<Id> {
+        let state = self.state();
+        let mut accounts = state.accounts.iter();
+        accounts
+            .find(|(_, a)| a.username == username)
+            .map(|(id, _)| *id)
+    }
+
+    fn judge(&self, request: &str) -> Verdict {
+        self.log.lock().unwrap().push(request.to_owned());
+        let mut judge = self.judge.lock().unwrap();
+        judge.as_mut().map_or(Verdict::Pass, |judge| judge(request))
+    }
+
+    fn alter_chunk(&self, chunk: u64, sealed: Body) -> Body {
+        match self.alter_chunk.lock().unwrap().as_mut() {
+            Some(alter) => alter(chunk, sealed.to_vec()).into(),
+            None => sealed,
+        }
+    }
+
+    fn alter_devices(&self, answer: &mut Value) {
+        if let Some(alter) = self.alter_devices.lock().unwrap().as_mut() {
+            alter(answer);
+        }
+    }
+
+    fn alter_steps(&self, steps: &mut [Value]) {
+        if let Some(alter) = self.alter_steps.lock().unwrap().as_mut() {
+            steps.iter_mut().for_each(alter);
+        }
+    }
+
+    fn is_silent(&self) -> bool {
+        self.silent.load(Ordering::Relaxed)
+    }
+
+    fn next_number(&self) -> u64 {
+        self.number.fetch_add(1, Ordering::Relaxed)
+    }
+}
