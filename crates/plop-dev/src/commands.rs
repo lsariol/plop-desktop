@@ -21,6 +21,7 @@ Signing in (each asks for the secrets it needs)
   reset <username>                      Set a new password with the operator's code
   join                                  Join with the link from another device's QR code
   join-code <code>                      Join with a short code, then compare a number
+  wait                                  Go on waiting to be approved
   password                              Change the account's password
   logout                                Sign out, keeping this device's keys
   leave                                 Leave the account and erase the keys
@@ -109,6 +110,7 @@ pub async fn run(engine: &Engine, command: &str, args: &Args, name: &str) -> Res
             .await?;
             plop.become_trusted().await
         }
+        "wait" => plop.become_trusted().await,
         "password" => {
             let password = ask("New password")?;
             plop.run(Command::ChangePassword { password }).await?;
@@ -165,14 +167,16 @@ impl Plop<'_> {
         }
     }
 
-    /// Waits until the device list and everything else is current.
+    /// Waits until the device list is the server's, which then shows this device online.
     async fn connect(&mut self) -> Result<Snapshot, String> {
         self.follow(|_, now| match (&now.account, &now.connection) {
             (Account::SignedOut { why }, _) => Some(Err(match why {
                 Some(why) => format!("This profile is signed out ({why:?}). Sign in again."),
                 None => "This profile isn't signed in.".to_owned(),
             })),
-            (_, Connection::Online) if !now.devices.is_empty() => Some(Ok(now.clone())),
+            (_, Connection::Online) if now.devices.iter().any(|d| d.this_device && d.online) => {
+                Some(Ok(now.clone()))
+            }
             (_, Connection::Retrying { why, .. }) => {
                 eprintln!("! {why}");
                 None
@@ -184,6 +188,8 @@ impl Plop<'_> {
     }
 
     async fn become_trusted(&mut self) -> Result<(), String> {
+        // What came before signing in would say that it's still signed out.
+        self.events = self.engine.events();
         if matches!(self.engine.snapshot().account, Account::Waiting(_)) {
             eprintln!("? Waiting to be approved: use \"approve\" on one of the account's devices.");
         }
