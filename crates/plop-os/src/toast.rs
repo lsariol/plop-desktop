@@ -69,7 +69,8 @@ impl Sender {
     pub fn register(&self, name: &str, icon: &Path, command: &str) -> io::Result<()> {
         let key = CURRENT_USER.create(self.id_key())?;
         key.set_string("DisplayName", name)?;
-        key.set_string("IconUri", icon.to_string_lossy())?;
+        // Windows shows no icon if there's a "/" in its path.
+        key.set_string("IconUri", icon.to_string_lossy().replace('/', r"\"))?;
         key.set_string("CustomActivator", format!("{{{:?}}}", self.class_id()))?;
         CURRENT_USER
             .create(format!(r"{}\LocalServer32", self.class_key()))?
