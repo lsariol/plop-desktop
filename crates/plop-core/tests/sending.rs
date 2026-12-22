@@ -176,6 +176,26 @@ async fn a_limited_rate_is_waited_out_however_often_it_happens() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_says_right_away_isnt_flooded() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    for refused in ["POST transfers", "PUT"] {
+        server.judge(move |request| match request.starts_with(refused) {
+            true => Verdict::RefuseFor(429, "rate_limited", 0),
+            false => Verdict::Pass,
+        });
+        let before = server.count(refused);
+        let file = desk.file("a.txt", b"small");
+        let id = desk.send(phone.id, None, vec![file]).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let asked = server.count(refused) - before;
+        assert!((2..10).contains(&asked), "{refused}: {asked}");
+        server.stop_judging();
+        desk.until_state(&id, TransferState::Sent).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_delivery_without_the_destinations_signature_isnt_believed() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;

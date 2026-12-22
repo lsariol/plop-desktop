@@ -636,6 +636,23 @@ async fn a_chunk_the_server_lost_ends_the_transfer() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_that_isnt_there_right_away_isnt_asked_for_without_end() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    server.judge(|request| match request.contains("/chunks/") {
+        true => Verdict::RefuseFor(404, "not_found", 0),
+        false => Verdict::Pass,
+    });
+    let id = phone.send(&phone.pack(&desk, None, &[("a.txt", b"small")]));
+    let asked = || server.count(&format!("GET transfers/{id}/chunks/0"));
+    until(|| asked() > 0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(asked(), 1);
+    server.stop_judging();
+    desk.until_state(&id, TransferState::Delivered).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_declined_transfer_ends_for_both() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;

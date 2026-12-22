@@ -207,7 +207,10 @@ async fn run(
                 }
                 continue;
             }
-            Stop::Wait(trouble, wait) => (trouble, Some(wait.unwrap_or_else(|| backoff.next()))),
+            Stop::Wait(trouble, wait) => {
+                let wait = wait.unwrap_or_default().max(backoff.next());
+                (trouble, Some(wait))
+            }
             Stop::Hold(trouble) => (trouble, None),
             Stop::Error(error) => {
                 tracing::warn!(transfer = %id, err = %error, "a transfer stopped");

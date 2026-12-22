@@ -549,7 +549,7 @@ impl Api {
                 ..
             }) => {
                 let wait = retry_after.unwrap_or(Duration::from_secs(2));
-                return Ok(Chunk::NotYet(wait));
+                return Ok(Chunk::NotYet(wait.max(Duration::from_secs(1))));
             }
             other => other?,
         };
