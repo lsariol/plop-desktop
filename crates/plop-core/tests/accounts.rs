@@ -157,6 +157,51 @@ async fn comparing_a_number_introduces_two_devices() {
     }
 }
 
+/// One desk confirms, then the other closes before it does.
+async fn is_finished_by_comparing_again(first_confirms: bool) {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    let new = let_wait(&server, &mut one, &mut two).await;
+    one.run(Command::Compare { device: new }).await;
+    number(&mut one).await;
+    number(&mut two).await;
+    let (ready, late) = if first_confirms {
+        (&mut one, &mut two)
+    } else {
+        (&mut two, &mut one)
+    };
+    ready.run(Command::NumbersMatch).await;
+    for desk in [late, ready] {
+        desk.stop();
+        desk.start();
+        desk.until_online().await;
+    }
+
+    one.run(Command::Compare { device: new }).await;
+    let numbers = (number(&mut one).await, number(&mut two).await);
+    assert_eq!(numbers.0, numbers.1);
+    let late = if first_confirms { &two } else { &one };
+    late.run(Command::NumbersMatch).await;
+    two.until("being ready", |s| matches!(s.account, Account::Ready(_)))
+        .await;
+    one.until("trusting the second", trusts(new)).await;
+    for desk in [&mut one, &mut two] {
+        desk.until("the comparison ending", |s| s.comparison.is_none())
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_device_that_closed_while_comparing_can_compare_again() {
+    is_finished_by_comparing_again(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trusted_device_that_closed_while_comparing_can_compare_again() {
+    is_finished_by_comparing_again(false).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn different_numbers_turn_the_device_away() {
     let server = FakeServer::start().await;
