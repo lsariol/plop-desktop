@@ -1,4 +1,4 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::limits::{
@@ -14,15 +14,29 @@ const MAX_PIECES: u64 = (1 << 27) - 1;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Manifest {
     pub v: u32,
-    #[serde(default)]
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "or_empty",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub tags: Vec<String>,
     pub chunk_size: u64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "or_empty",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub files: Vec<FileEntry>,
+}
+
+/// A list that may be null, which counts as empty.
+fn or_empty<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<T>, D::Error> {
+    Option::deserialize(deserializer).map(Option::unwrap_or_default)
 }
 
 /// One file of a transfer. Its name is only a suggestion to the receiver.
@@ -65,6 +79,9 @@ impl Manifest {
         }
         if self.tags.len() > MAX_TAGS {
             return wrong("there are more than 20 tags");
+        }
+        if self.tags.iter().any(String::is_empty) {
+            return wrong("a tag is empty");
         }
         if self.tags.iter().any(|t| t.chars().count() > MAX_TAG_LENGTH) {
             return wrong("a tag is longer than 50 characters");
@@ -284,24 +301,32 @@ mod tests {
             Err(Error::UnsupportedVersion)
         );
         invalid("not json");
-        invalid(r#"{"chunk_size":4194304,"text":"x"}"#);
-        invalid(r#"{"v":1,"text":"no chunk size"}"#);
+        invalid(r#"{"created_at":1,"chunk_size":4194304,"text":"x"}"#);
+        invalid(r#"{"v":1,"chunk_size":4194304,"text":"no time"}"#);
+        invalid(r#"{"v":1,"created_at":null,"chunk_size":4194304,"text":"x"}"#);
+        invalid(r#"{"v":1,"Created_At":1,"chunk_size":4194304,"text":"x"}"#);
+        invalid(r#"{"v":1,"created_at":1,"chunk_size":4194304,"files":[{"name":"x"}]}"#);
+        invalid(r#"{"v":1,"created_at":1,"chunk_size":4194304,"files":[{"size":1}]}"#);
+        invalid(r#"{"v":1,"created_at":1,"chunk_size":4194304,"text":"x","tags":[""]}"#);
+        invalid(r#"{"v":1,"created_at":1,"text":"no chunk size"}"#);
         for size in [0, 131_072, 4_194_305, 33_554_432] {
-            invalid(&format!(r#"{{"v":1,"chunk_size":{size},"text":"x"}}"#));
+            invalid(&format!(
+                r#"{{"v":1,"created_at":1,"chunk_size":{size},"text":"x"}}"#
+            ));
         }
-        invalid(r#"{"v":1,"chunk_size":4194304}"#);
-        invalid(r#"{"v":1,"chunk_size":4194304,"text":""}"#);
+        invalid(r#"{"v":1,"created_at":1,"chunk_size":4194304}"#);
+        invalid(r#"{"v":1,"created_at":1,"chunk_size":4194304,"text":""}"#);
         let long = "x".repeat(MAX_TEXT + 1);
         invalid(&format!(
-            r#"{{"v":1,"chunk_size":4194304,"text":"{long}"}}"#
+            r#"{{"v":1,"created_at":1,"chunk_size":4194304,"text":"{long}"}}"#
         ));
         let long = "y".repeat(MAX_TAG_LENGTH + 1);
         invalid(&format!(
-            r#"{{"v":1,"chunk_size":4194304,"text":"x","tags":["{long}"]}}"#
+            r#"{{"v":1,"created_at":1,"chunk_size":4194304,"text":"x","tags":["{long}"]}}"#
         ));
         let tags = vec!["\"a\""; MAX_TAGS + 1].join(",");
         invalid(&format!(
-            r#"{{"v":1,"chunk_size":4194304,"text":"x","tags":[{tags}]}}"#
+            r#"{{"v":1,"created_at":1,"chunk_size":4194304,"text":"x","tags":[{tags}]}}"#
         ));
         for (chunk_size, size) in [
             (4 << 20, 1_u64 << 53),
@@ -309,19 +334,35 @@ mod tests {
             (MIN_CHUNK_SIZE, MIN_CHUNK_SIZE << 27),
         ] {
             invalid(&format!(
-                r#"{{"v":1,"chunk_size":{chunk_size},"files":[{{"name":"x","size":{size}}}]}}"#
+                r#"{{"v":1,"created_at":1,"chunk_size":{chunk_size},"files":[{{"name":"x","size":{size}}}]}}"#
             ));
         }
-        invalid(r#"{"v":1,"chunk_size":4194304,"files":[{"name":"x","size":-1}]}"#);
+        invalid(r#"{"v":1,"created_at":1,"chunk_size":4194304,"files":[{"name":"x","size":-1}]}"#);
         assert!(manifest(&vec![1; MAX_FILES]).validate().is_ok());
         assert!(manifest(&vec![1; MAX_FILES + 1]).validate().is_err());
         assert!(Manifest::open(&sealer, &vec![0; MAX_SEALED_MANIFEST + 1]).is_err());
 
-        let fine = open(r#"{"v":1,"chunk_size":4194304,"text":"hi","new":{"field":1}}"#).unwrap();
+        let fine =
+            open(r#"{"v":1,"created_at":1,"chunk_size":4194304,"text":"hi","new":{"field":1}}"#)
+                .unwrap();
         assert_eq!(fine.text.as_deref(), Some("hi"));
+        let nulls = open(
+            r#"{"v":1,"created_at":1,"chunk_size":4194304,"text":null,"tags":null,
+                "files":[{"name":"x","size":1,"type":null,"modified_at":null}]}"#,
+        );
+        assert_eq!(
+            nulls,
+            Ok(Manifest {
+                created_at: 1,
+                chunk_size: 4 << 20,
+                ..manifest(&[1])
+            })
+        );
+        invalid(r#"{"v":1,"created_at":1,"chunk_size":4194304,"text":null,"files":null}"#);
         // Fifty characters of any size are fine: the limit counts code points.
         let tag = "\u{1f600}".repeat(MAX_TAG_LENGTH);
-        let json = format!(r#"{{"v":1,"chunk_size":4194304,"text":"x","tags":["{tag}"]}}"#);
+        let json =
+            format!(r#"{{"v":1,"created_at":1,"chunk_size":4194304,"text":"x","tags":["{tag}"]}}"#);
         assert!(open(&json).is_ok());
     }
 

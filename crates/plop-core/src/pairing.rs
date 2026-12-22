@@ -40,6 +40,14 @@ struct OpenInvite {
     secret: PairingSecret,
     shown: Instant,
     shown_at: SystemTime,
+    guest: Option<Guest>,
+}
+
+/// The one device a code lets in, until the server is known to trust it.
+struct Guest {
+    device: Id,
+    name: String,
+    approvals: [Statement; 2],
 }
 
 /// One comparison. A has shown it's trusted by some device; B wants to join.
@@ -94,6 +102,7 @@ pub(crate) async fn invite(core: &Core) -> Result<()> {
         secret,
         shown: Instant::now(),
         shown_at: SystemTime::now(),
+        guest: None,
     });
     let mut code = made.code;
     if code.len() == 8 && code.is_ascii() {
@@ -169,7 +178,7 @@ pub(crate) async fn compare(core: &Core, device: Id) -> Result<()> {
     let started = pairing.started.entry(device).or_default();
     if *started >= MAX_ATTEMPTS {
         return Err(Error::refused(
-            "Three comparisons were started already. The new device must sign in again.",
+            "Three comparisons with that device were started already. Turn it away and sign in on it again: it then comes back as a new device.",
         ));
     }
     let nonce = Nonce::random();
@@ -288,18 +297,65 @@ async fn steps(session: &Session, joining: &Id) -> Result<Vec<Step>> {
     }
 }
 
-/// A's side of a QR code: lets in the one device that proves it saw the code.
+/// A's side of a QR code: lets in the one device that proves it saw the code. The answer to that
+/// may get lost, so it's done only once the device is trusted.
 async fn check_invite(core: &Core, session: &Session, pairing: &mut Pairing) -> Result<()> {
-    let Some(invite) = &pairing.invite else {
+    let Some(invite) = &mut pairing.invite else {
         return Ok(());
     };
-    let limit = core.options.timing.pairing;
-    // Both clocks, since one may stand still while the PC sleeps and the other can be changed.
-    if invite.shown.elapsed() > limit || invite.shown_at.elapsed().is_ok_and(|e| e > limit) {
-        pairing.invite = None;
-        core.emit(Event::Invite(None));
-        return Ok(());
+    if invite.guest.is_none() {
+        let limit = core.options.timing.pairing;
+        // Both clocks, since one may stand still while the PC sleeps and the other can be changed.
+        if invite.shown.elapsed() > limit || invite.shown_at.elapsed().is_ok_and(|e| e > limit) {
+            pairing.invite = None;
+            core.emit(Event::Invite(None));
+            return Ok(());
+        }
+        invite.guest = find_guest(session, invite).await?;
+        if invite.guest.is_some() {
+            // One code lets in one device, so nobody else needs to see it.
+            core.emit(Event::Invite(None));
+        }
     }
+    if let Some(Guest {
+        device,
+        name,
+        approvals,
+    }) = &invite.guest
+    {
+        let is_in = |d: &KnownDevice| d.listed && d.state == DeviceState::Trusted;
+        if !session.device(device).is_some_and(|d| is_in(&d)) {
+            let approval = approvals[0].clone();
+            let posted = session
+                .api
+                .post_step(device, &Step::Approve { approval })
+                .await;
+            match posted {
+                Err(error)
+                    if matches!(
+                        error.code(),
+                        Some(Code::NotFound | Code::WrongState | Code::Conflict)
+                    ) =>
+                {
+                    tracing::warn!(err = %error, "the device that scanned the code is gone");
+                    pairing.invite = None;
+                    return Ok(());
+                }
+                posted => posted?,
+            }
+        }
+        devices::add_statements(core, session, approvals)?;
+        core.tell(Notice::Paired {
+            device: *device,
+            name: name.clone(),
+        });
+        pairing.invite = None;
+    }
+    Ok(())
+}
+
+/// The first waiting device that proves it saw the code.
+async fn find_guest(session: &Session, invite: &OpenInvite) -> Result<Option<Guest>> {
     let waiting: Vec<KnownDevice> = {
         let known = session.known();
         let waiting = known.devices.iter().filter(|d| d.listed);
@@ -324,26 +380,17 @@ async fn check_invite(core: &Core, session: &Session, pairing: &mut Pairing) -> 
                     .secret
                     .verify_mac(account, id, &session.me, &device.id, &mac)
                 && is_approval(session, &approval, &device.id);
-            if !is_proof {
-                continue;
+            if is_proof {
+                let mine = session.state(StatementKind::Approval, device.id);
+                return Ok(Some(Guest {
+                    device: device.id,
+                    name: device.name,
+                    approvals: [mine, approval],
+                }));
             }
-            let mine = session.state(StatementKind::Approval, device.id);
-            let step = Step::Approve {
-                approval: mine.clone(),
-            };
-            session.api.post_step(&device.id, &step).await?;
-            // One code lets in one device.
-            pairing.invite = None;
-            core.emit(Event::Invite(None));
-            devices::add_statements(core, session, &[approval, mine])?;
-            core.tell(Notice::Paired {
-                device: device.id,
-                name: device.name,
-            });
-            return Ok(());
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Whether a statement is `by`'s own approval of this device.
@@ -370,6 +417,11 @@ async fn go_on_as_a(core: &Core, session: &Session, pairing: &mut Pairing) -> Re
         return Ok(());
     };
     let peer = attempt.peer;
+    // Once it's turned away, the server forgets the device and its messages.
+    if !session.device(&peer).is_some_and(|d| d.listed) {
+        end(core, pairing, ComparisonEnd::Rejected);
+        return Ok(());
+    }
     let log = steps(session, &peer).await?;
     keep_approvals(core, session, &log, &peer)?;
     let Some((_, commit, answers)) = newest_attempt(&log) else {

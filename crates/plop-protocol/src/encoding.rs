@@ -31,6 +31,13 @@ impl Fixed<16> {
     pub fn random() -> Self {
         Self(crate::random())
     }
+
+    /// The part of a device's ID that people see, such as `1D73 1D05`. It tells devices with the
+    /// same name apart, and proves nothing.
+    pub fn short(&self) -> String {
+        let [a, b, c, d, ..] = self.0;
+        format!("{a:02X}{b:02X} {c:02X}{d:02X}")
+    }
 }
 
 impl<const N: usize> Fixed<N> {
@@ -137,6 +144,13 @@ mod tests {
         assert_eq!(decode_b64("-_8"), Ok(vec![0xfb, 0xff]));
         assert_eq!(decode_b64(""), Ok(vec![]));
         assert_eq!("AAAA".parse::<Id>(), Err(Error::Length(3, 16)));
+    }
+
+    #[test]
+    fn a_device_has_a_short_code() {
+        let mut id = Fixed([0; 16]);
+        id.0[..4].copy_from_slice(&[0x1d, 0x73, 0x1d, 0x05]);
+        assert_eq!(id.short(), "1D73 1D05");
     }
 
     #[test]

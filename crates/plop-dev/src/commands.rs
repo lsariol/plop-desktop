@@ -33,6 +33,7 @@ Devices
   invite                                Show a link and a short code, and wait for a device
   approve [device]                      Compare a number with a waiting device
   reject <device>                       Turn a waiting device away
+  rename <device> <name>                Give a device another name
   revoke <device>                       Remove a device, and those it brought
 
 Transfers
@@ -46,7 +47,7 @@ Flags
   -y, --yes               Answer yes to every question
   -v, --verbose           Show the engine's log
 
-A device is given by its name or the start of its ID.";
+A device is given by its name or its short code, such as \"1D73 1D05\".";
 
 pub async fn run(engine: &Engine, command: &str, args: &Args, name: &str) -> Result<(), String> {
     let mut plop = Plop {
@@ -131,6 +132,15 @@ pub async fn run(engine: &Engine, command: &str, args: &Args, name: &str) -> Res
             let device = find(&now.devices, &word("reject <device>")?)?.id;
             plop.run(Command::Reject { device }).await?;
             done("Turned away.")
+        }
+        "rename" => {
+            let form = "rename <device> <name>";
+            let now = plop.connect().await?;
+            let device = find(&now.devices, &word(form)?)?.id;
+            let name = args.words.get(2).cloned();
+            let name = name.ok_or(format!("Usage: plop-dev {form}"))?;
+            plop.run(Command::Rename { device, name }).await?;
+            done("Renamed.")
         }
         "revoke" => plop.revoke(&word("revoke <device>")?).await,
         "send" => {
@@ -249,8 +259,8 @@ impl Plop<'_> {
         let now = self.connect().await?;
         if let Account::Waiting(me) | Account::Ready(me) = &now.account {
             println!("Server:   {}", me.server);
-            println!("Account:  {}", me.account);
-            println!("Device:   {} ({})", me.device_name, me.device);
+            println!("Account:  {} ({})", me.username, me.account);
+            println!("Device:   {} ({})", me.device_name, me.device.short());
         }
         println!("Files:    {}", now.settings.receive_folder.display());
         Ok(())
@@ -266,7 +276,12 @@ impl Plop<'_> {
             note(device.waiting, "waiting to be approved");
             note(!device.trusted && !device.waiting, "not trusted");
             note(device.keys_refused, "its keys changed without its word");
-            println!("{}  {}  {}", device.id, device.name, notes.join(", "));
+            println!(
+                "{}  {}  {}",
+                device.id.short(),
+                device.name,
+                notes.join(", ")
+            );
         }
         eprintln!("{} devices.", now.devices.len());
         Ok(())
@@ -304,7 +319,11 @@ impl Plop<'_> {
             None => waiting.first().ok_or("No device is waiting.")?,
         };
         let id = device.id;
-        eprintln!("? Comparing a number with \"{}\" ({id}).", device.name);
+        eprintln!(
+            "? Comparing a number with \"{}\" ({}).",
+            device.name,
+            id.short()
+        );
         self.run(Command::Compare { device: id }).await?;
         let number = self
             .follow(|event, now| match event {
@@ -342,7 +361,8 @@ impl Plop<'_> {
         for other in lost {
             let question = format!(
                 "It approved \"{}\" ({}). Keep that one?",
-                other.name, other.id
+                other.name,
+                other.id.short()
             );
             let list = if self.confirm(&question)? {
                 &mut keep
@@ -436,7 +456,8 @@ impl Plop<'_> {
 }
 
 fn find<'a>(devices: &'a [Device], which: &str) -> Result<&'a Device, String> {
-    let is_it = |d: &&Device| d.name == which || d.id.to_string().starts_with(which);
+    let code = which.replace(' ', "").to_uppercase();
+    let is_it = |d: &&Device| d.name == which || d.id.short().replace(' ', "") == code;
     let mut found = devices.iter().filter(is_it);
     match (found.next(), found.next()) {
         (Some(device), None) => Ok(device),
@@ -444,7 +465,7 @@ fn find<'a>(devices: &'a [Device], which: &str) -> Result<&'a Device, String> {
             "There's no device \"{which}\". See plop-dev devices."
         )),
         _ => Err(format!(
-            "Several devices are called \"{which}\". Give the start of its ID."
+            "Several devices are called \"{which}\". Give its short code instead."
         )),
     }
 }
@@ -490,7 +511,7 @@ fn describe(transfer: &Transfer) -> String {
 fn tell(notice: &Notice, now: &Snapshot) -> String {
     let name = |id: &Id| {
         let device = now.devices.iter().find(|d| d.id == *id);
-        device.map_or_else(|| id.to_string(), |d| format!("\"{}\"", d.name))
+        device.map_or_else(|| id.short(), |d| format!("\"{}\"", d.name))
     };
     match notice {
         Notice::DeviceWaiting { name, .. } => format!("\"{name}\" waits to be approved."),
@@ -527,5 +548,36 @@ fn ask(what: &str) -> Result<Private, String> {
     match read {
         Ok(1..) => Ok(Private(line.trim_end_matches(['\r', '\n']).to_owned())),
         _ => Err(format!("No answer to \"{what}\".")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_is_found_by_name_or_short_code() {
+        let device = |name: &str| Device {
+            id: Id::random(),
+            name: name.into(),
+            kind: "web".into(),
+            platform: String::new(),
+            this_device: false,
+            trusted: true,
+            waiting: false,
+            online: false,
+            can_receive: true,
+            keys_refused: false,
+            approved_by: vec![],
+            last_seen_at: None,
+        };
+        let devices = [device("Phone"), device("Laptop"), device("Laptop")];
+        assert_eq!(find(&devices, "Phone").unwrap().id, devices[0].id);
+        assert!(find(&devices, "Laptop").is_err());
+        assert!(find(&devices, "Tablet").is_err());
+        let code = devices[2].id.short();
+        for typed in [code.clone(), code.replace(' ', "").to_lowercase()] {
+            assert_eq!(find(&devices, &typed).unwrap().id, devices[2].id);
+        }
     }
 }

@@ -11,6 +11,7 @@ use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::error::{Error, Result};
+use crate::partial::hex;
 use crate::secrets::{SecretStore, Vault};
 use crate::store::Store;
 use crate::view::{
@@ -21,6 +22,7 @@ use crate::{account, devices, pairing, transfers};
 /// How many events an interface may fall behind before it gets the whole snapshot instead.
 const EVENT_BACKLOG: usize = 256;
 const RECEIVE_FOLDER: &str = "receive_folder";
+const PARTIALS: &str = "partials";
 
 /// Where an engine keeps things, and as what it introduces itself.
 #[derive(Clone)]
@@ -68,6 +70,8 @@ pub struct Timing {
     pub pairing: Duration,
     /// How long a transfer waits for news before asking.
     pub poll: Duration,
+    /// The same once it's sent, then twice as long each time, up to an hour.
+    pub ask_again: Duration,
 }
 
 impl Default for Timing {
@@ -78,6 +82,7 @@ impl Default for Timing {
             longest_retry: Duration::from_secs(60),
             pairing: Duration::from_secs(600),
             poll: Duration::from_secs(30),
+            ask_again: Duration::from_secs(300),
         }
     }
 }
@@ -214,6 +219,7 @@ async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
             keep,
             remove,
         } => devices::revoke(core, device, &keep, &remove).await?,
+        C::Rename { device, name } => devices::rename(core, device, &name).await?,
         C::ReplaceKey => devices::replace_key(core).await?,
         C::Send {
             to,
@@ -241,6 +247,8 @@ pub(crate) struct Core {
     pub options: Options,
     pub store: Store,
     pub vault: Vault,
+    /// The folder for this Plop's unfinished transfers in a receive folder that others may share.
+    pub partials: String,
     view: Mutex<View>,
     session: Mutex<Option<Arc<crate::account::Session>>>,
     /// Held by a command that changes who is signed in.
@@ -256,6 +264,14 @@ impl Core {
     fn open(options: Options) -> Result<Arc<Self>> {
         let store = Store::open(&options.data_folder.join("plop.db"))?;
         let receive_folder = store.setting(RECEIVE_FOLDER)?;
+        let partials = match store.setting(PARTIALS)? {
+            Some(partials) => partials,
+            None => {
+                let new = hex(&Id::random().0);
+                store.set(PARTIALS, &new)?;
+                new
+            }
+        };
         let snapshot = Snapshot {
             account: Account::SignedOut { why: None },
             connection: Connection::Offline,
@@ -271,6 +287,7 @@ impl Core {
             vault: Vault(options.secrets.clone()),
             options,
             store,
+            partials,
             view: Mutex::new(View {
                 snapshot,
                 sender: broadcast::Sender::new(EVENT_BACKLOG),
@@ -319,6 +336,10 @@ impl Core {
             self.emit(Event::Transfer(Box::new(transfer.view)));
         }
         Ok(())
+    }
+
+    pub fn is_online(&self) -> bool {
+        self.view().snapshot.connection == Connection::Online
     }
 
     pub fn receive_folder(&self) -> PathBuf {

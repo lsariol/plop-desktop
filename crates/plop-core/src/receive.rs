@@ -17,13 +17,13 @@ use crate::devices;
 use crate::engine::Core;
 use crate::error::{Error, Result};
 use crate::partial::{
-    Content, Partial, finish_files, partial_folder, prepare, reason, remove_partial, resume_saving,
+    Content, Partial, file_names, finish_files, partial_folder, prepare, reason, remove_partial,
+    resume_saving,
 };
 use crate::store::{NewTransfer, StoredTransfer, Unreadable};
 use crate::transfers::{Hint, Moving, Progress, Stop};
 use crate::view::{Notice, TransferState, Trouble};
 
-/// Holds transfers that aren't complete, one folder each.
 /// Received pieces are flushed to disk and reported after this much, or this long.
 const CHECKPOINT_BYTES: u64 = 64 << 20;
 const CHECKPOINT_TIME: Duration = Duration::from_secs(2);
@@ -155,13 +155,17 @@ fn add(
     content: &Content,
 ) -> Result<StoredTransfer> {
     let sender = session.device(&record.sender_id);
+    let mut shown = content.manifest.clone();
+    for (file, name) in shown.files.iter_mut().zip(file_names(&content.manifest)) {
+        file.name = name;
+    }
     core.store.add_transfer(&NewTransfer {
         id: record.id,
         account: session.account,
         peer: record.sender_id,
         peer_name: sender.as_ref().map_or("", |d| &d.name),
         key_no: record.key_no,
-        manifest: &content.manifest,
+        manifest: &shown,
         manifest_hash: content.manifest_hash,
         outgoing: None,
     })?;
@@ -200,7 +204,7 @@ fn refuse_unreadable(
 /// Tells the server how a transfer ended here, as often as it takes.
 async fn answer(core: &Core, session: &Session, known: &StoredTransfer) -> Result<(), Stop> {
     let id = known.view.id;
-    clean_up(known).await?;
+    clean_up(core, known).await?;
     let outcome = match known.view.state {
         TransferState::Delivered => Outcome::Delivered,
         TransferState::Declined => Outcome::Declined,
@@ -245,7 +249,7 @@ async fn ended(
     reason: Option<&str>,
 ) -> Result<(), Stop> {
     let id = known.view.id;
-    clean_up(known).await?;
+    clean_up(core, known).await?;
     let is_news = core.store.finish(&id, state, reason)?;
     core.store.settle(&id)?;
     core.show(&id)?;
@@ -256,12 +260,12 @@ async fn ended(
 }
 
 /// Removes what was received of a transfer that won't be saved.
-async fn clean_up(known: &StoredTransfer) -> Result<()> {
+async fn clean_up(core: &Core, known: &StoredTransfer) -> Result<()> {
     let Some(root) = known.root.clone() else {
         return Ok(());
     };
-    let id = known.view.id;
-    blocking(move || remove_partial(&partial_folder(&root, &id))).await
+    let folder = partial_folder(core, &root, &known.view.id);
+    blocking(move || remove_partial(&folder)).await
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
@@ -284,10 +288,8 @@ impl Receiving<'_> {
         hint: &mut watch::Receiver<Hint>,
         checked: &mut bool,
     ) -> Result<(), Stop> {
-        let (core, id) = (self.core.clone(), self.id);
-        let old_root = known.root.clone();
-        let check = !*checked;
-        let prepare = move || prepare(&core, &id, old_root, content, check);
+        let (core, known, check) = (self.core.clone(), known.clone(), !*checked);
+        let prepare = move || prepare(&core, &known, content, check);
         let partial = Arc::new(blocking(prepare).await?);
         *checked = true;
 
@@ -317,7 +319,7 @@ impl Receiving<'_> {
             done += partial.piece(chunk).size;
         }
         let mut batch = Batch::new(self, partial, Progress::new(self.core, self.id, done));
-        while !here.is_full() {
+        loop {
             let status = self.session.api.chunks(&self.id).await?;
             let stored = ChunkSet::from_ranges(total, &status.stored);
             let received = ChunkSet::from_ranges(total, &status.received);
@@ -329,6 +331,19 @@ impl Receiving<'_> {
                 return Err(Stop::Failed("chunks_lost"));
             }
             self.core.set_trouble(&self.id, None)?;
+            // A lost report is made again, or the server would keep these for nothing.
+            let unreported = (0..total)
+                .filter(|c| here.contains(*c) && stored.contains(*c) && !received.contains(*c));
+            let unreported = to_ranges(unreported);
+            if !unreported.is_empty() {
+                self.session
+                    .api
+                    .report_received(&self.id, &unreported)
+                    .await?;
+            }
+            if here.is_full() {
+                return Ok(());
+            }
             let ready: Vec<u64> = here.missing().filter(|c| stored.contains(*c)).collect();
             if ready.is_empty() {
                 self.wait_for_news(hint).await?;
@@ -341,7 +356,6 @@ impl Receiving<'_> {
             batch.checkpoint().await?;
             fetched?;
         }
-        Ok(())
     }
 
     async fn fetch_all(

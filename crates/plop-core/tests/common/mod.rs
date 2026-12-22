@@ -128,6 +128,20 @@ impl Desk {
         .await;
     }
 
+    /// Makes every use of a table fail until it's given back, like a database in trouble.
+    pub fn take_table(&self, name: &'static str) -> impl FnOnce() + use<> {
+        let file = self.options.data_folder.join("plop.db");
+        let rename = move |from: &str, to: &str| {
+            let db = rusqlite::Connection::open(&file).unwrap();
+            db.busy_timeout(Duration::from_secs(5)).unwrap();
+            let sql = format!("ALTER TABLE {from} RENAME TO {to}");
+            db.execute_batch(&sql).unwrap();
+        };
+        let away = format!("{name}_away");
+        rename(name, &away);
+        move || rename(&away, name)
+    }
+
     /// Stops Plop at once, as a crash or a restart of the PC would.
     pub fn stop(&mut self) {
         self.engine = None;
@@ -213,6 +227,14 @@ impl Desk {
     /// Whether nothing is left of unfinished transfers.
     pub fn has_no_leftovers(&self) -> bool {
         !self.received().join(".plop-partial").exists()
+    }
+
+    /// The folder a transfer's files are in until it's complete.
+    pub fn partial(&self, id: &Id) -> PathBuf {
+        let name = id.0.map(|b| format!("{b:02x}")).concat();
+        let all = std::fs::read_dir(self.received().join(".plop-partial")).unwrap();
+        let mut folders = all.map(|own| own.unwrap().path().join(&name));
+        folders.find(|f| f.is_dir()).expect("it's being received")
     }
 
     pub fn file(&self, name: &str, content: &[u8]) -> PathBuf {

@@ -12,7 +12,9 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use crate::api::{Api, Capabilities, Code, DeviceState, NewDevice, SignIn, check_server};
+use crate::api::{
+    Api, Capabilities, Code, DeviceState, NewDevice, NewSession, SignIn, check_server,
+};
 use crate::engine::{Core, lock};
 use crate::error::{Error, Result};
 use crate::events::{self, Work};
@@ -41,6 +43,7 @@ const TRIES: u32 = 3;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct StoredAccount {
     server: String,
+    username: String,
     account: Id,
     device_name: String,
     /// Whether the server ever called this device trusted.
@@ -53,7 +56,8 @@ pub(crate) struct Session {
     pub account: Id,
     pub me: Id,
     server: String,
-    device_name: String,
+    username: String,
+    device_name: Mutex<String>,
     keys: Mutex<Keys>,
     known: Mutex<Known>,
     trusted: Mutex<bool>,
@@ -118,15 +122,13 @@ impl Session {
     }
 
     pub fn set_online(&self, core: &Core, device: Id, online: bool) {
-        {
-            let mut known = self.known();
-            if online {
-                known.online.insert(device);
-            } else {
-                known.online.remove(&device);
-            }
+        let mut known = self.known();
+        if online {
+            known.online.insert(device);
+        } else {
+            known.online.remove(&device);
         }
-        devices::show(core, self);
+        devices::show(core, self, &known);
     }
 
     /// Signs a statement about another device.
@@ -146,11 +148,23 @@ impl Session {
         Ok(())
     }
 
+    /// Records what the account calls this device now.
+    pub fn is_called(&self, core: &Core, name: String) -> Result<()> {
+        if *lock(&self.device_name) == name {
+            return Ok(());
+        }
+        *lock(&self.device_name) = name;
+        core.store.set(ACCOUNT, &self.stored())?;
+        core.emit(Event::Account(self.view()));
+        Ok(())
+    }
+
     fn stored(&self) -> StoredAccount {
         StoredAccount {
             server: self.server.clone(),
+            username: self.username.clone(),
             account: self.account,
-            device_name: self.device_name.clone(),
+            device_name: lock(&self.device_name).clone(),
             trusted: self.is_trusted(),
         }
     }
@@ -158,9 +172,10 @@ impl Session {
     fn view(&self) -> Account {
         let signed_in = SignedIn {
             server: self.server.clone(),
+            username: self.username.clone(),
             account: self.account,
             device: self.me,
-            device_name: self.device_name.clone(),
+            device_name: lock(&self.device_name).clone(),
         };
         if self.is_trusted() {
             Account::Ready(signed_in)
@@ -208,7 +223,9 @@ pub(crate) fn resume(core: &Arc<Core>) -> Result<()> {
     };
     let Some(keys) = core.vault.keys()? else {
         // A sign-in without keys is worth nothing: this has to become a new device.
-        forget_device(core, SignedOut::KeysLost)?;
+        core.vault.forget_sign_in()?;
+        forget_keys(core)?;
+        core.store.set(SIGNED_OUT, &SignedOut::KeysLost)?;
         signed_out(Some(SignedOut::KeysLost));
         return Ok(());
     };
@@ -227,7 +244,8 @@ fn start_session(
         account: stored.account,
         me: keys.current().device_id(),
         server: stored.server,
-        device_name: stored.device_name,
+        username: stored.username,
+        device_name: Mutex::new(stored.device_name),
         keys: Mutex::new(keys),
         known: Mutex::default(),
         trusted: Mutex::new(stored.trusted),
@@ -408,7 +426,8 @@ async fn become_device(
     if resets && !reset_before && matches!(signed_in, Err(Error::Api { .. })) {
         core.store.unset(RESETTING)?;
     }
-    let mut token = signed_in?;
+    let NewSession { username, token } = signed_in?;
+    let mut token = Zeroizing::new(token);
     if resets || reset_before {
         // The account starts over: what this device trusted before may be in a thief's hands.
         forget_keys(core)?;
@@ -427,29 +446,39 @@ async fn become_device(
             result => result?,
         };
         token = Zeroizing::new(registered.token);
+        let signed_in = Api::new(&server, &core.options.client, Some(token.clone()))?;
         let was_trusted = core
             .store
             .setting::<StoredAccount>(ACCOUNT)?
             .is_some_and(|known| known.account == account && known.trusted);
-        let lost_its_place = match registered.device.state {
-            DeviceState::Trusted => false,
+        let was_reset = match registered.device.state {
+            // It came back first, to an account that knows nobody it trusted.
+            DeviceState::Trusted => {
+                !core.store.statements()?.is_empty()
+                    && signed_in.devices().await?.statements.is_empty()
+            }
             DeviceState::Pending => was_trusted,
             DeviceState::Revoked => true,
         };
-        if lost_its_place && !is_new {
-            // The waiting device this just made isn't kept. A sign-in is good for one device,
-            // so the new one needs its own.
-            let api = Api::new(&server, &core.options.client, Some(token))?;
-            let _ = api.delete_self().await;
+        if was_reset && !is_new {
+            // A sign-in is good for one device, so the new one needs its own. Until the old one is
+            // gone its keys are needed to remove it.
+            signed_in.delete_self().await?;
             forget_keys(core)?;
             is_new = true;
-            token = api.sign_in(how).await?;
+            if matches!(how, SignIn::Link { .. } | SignIn::Code(_)) {
+                return Err(Error::refused(
+                    "The account no longer knows this device, so it has to join as a new one. Show a new code and use that.",
+                ));
+            }
+            token = Zeroizing::new(api.sign_in(how).await?.token);
             continue;
         }
         let stored = StoredAccount {
             server,
+            username,
             account,
-            device_name: name.to_owned(),
+            device_name: registered.device.name,
             trusted: registered.device.state == DeviceState::Trusted,
         };
         core.vault.save_token(&token)?;
@@ -513,8 +542,14 @@ async fn repeat<T, F: Future<Output = Result<T>>>(
 pub(crate) async fn sign_out(core: &Arc<Core>) -> Result<()> {
     let _signing = core.signing.lock().await;
     let session = core.session()?;
+    let tell = async {
+        match session.is_trusted() {
+            true => session.api.log_out().await,
+            false => session.api.delete_self().await,
+        }
+    };
     // Offline, the server ends it by itself in time; this PC forgets it either way.
-    let told = tokio::time::timeout(Duration::from_secs(5), session.api.log_out()).await;
+    let told = tokio::time::timeout(Duration::from_secs(5), tell).await;
     if !matches!(told, Ok(Ok(()))) {
         tracing::warn!("the server wasn't told about signing out");
     }
@@ -547,12 +582,7 @@ pub(crate) async fn leave(core: &Arc<Core>) -> Result<()> {
         let revocation = session.state(StatementKind::Revocation, session.me);
         session.api.post_statements(&[revocation]).await?;
     }
-    match session.api.delete_self().await {
-        Err(e) if !matches!(e.code(), Some(Code::SignedOut | Code::DeviceRevoked)) => {
-            return Err(e);
-        }
-        _ => {}
-    }
+    session.api.delete_self().await?;
     core.end_session();
     forget_keys(core)?;
     end(core, None)
@@ -573,10 +603,17 @@ pub(crate) fn end_later(core: &Arc<Core>, session: &Arc<Session>, why: SignedOut
 }
 
 fn end(core: &Core, why: Option<SignedOut>) -> Result<()> {
+    let waiting = core.session().is_ok_and(|s| !s.is_trusted());
+    let why = match why {
+        // That's all a waiting device hears when it's turned away.
+        Some(SignedOut::Expired) if waiting => Some(SignedOut::Removed),
+        why => why,
+    };
     core.end_session();
-    match why {
-        Some(why @ (SignedOut::Removed | SignedOut::KeysLost)) => forget_device(core, why)?,
-        _ => core.vault.forget_sign_in()?,
+    core.vault.forget_sign_in()?;
+    // A device nobody trusts has nothing to lose, and as a new one it can be compared again.
+    if waiting || matches!(why, Some(SignedOut::Removed | SignedOut::KeysLost)) {
+        forget_keys(core)?;
     }
     match why {
         Some(why) => core.store.set(SIGNED_OUT, &why)?,
@@ -591,12 +628,6 @@ fn end(core: &Core, why: Option<SignedOut>) -> Result<()> {
 }
 
 /// This device isn't part of the account any more: it must return as a new one, trusting nobody.
-fn forget_device(core: &Core, why: SignedOut) -> Result<()> {
-    core.vault.forget_sign_in()?;
-    forget_keys(core)?;
-    core.store.set(SIGNED_OUT, &why)
-}
-
 fn forget_keys(core: &Core) -> Result<()> {
     core.vault.forget_keys()?;
     core.store.forget_account()?;
