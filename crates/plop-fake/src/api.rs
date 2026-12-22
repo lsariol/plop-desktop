@@ -195,6 +195,7 @@ fn start_session(fake: &Fake, account: Id) -> Answer {
         Session {
             account,
             device: None,
+            claimed_by: None,
             challenge: None,
         },
     );
@@ -348,6 +349,9 @@ async fn register_device(
     if !proven {
         return refuse(400, "invalid_signature");
     }
+    if caller.session.claimed_by.is_some_and(|by| by != id) {
+        return refuse(409, "conflict");
+    }
     let mut state = fake.state();
     let known = state.account(&account);
     let device_state = match known.devices.get(&id) {
@@ -376,9 +380,13 @@ async fn register_device(
     let session = Session {
         account,
         device: Some(id),
+        claimed_by: Some(id),
         challenge: None,
     };
     state.sessions.insert(token.clone(), session);
+    if let Some(sign_in) = state.sessions.get_mut(&caller.token) {
+        sign_in.claimed_by = Some(id);
+    }
     if device_state == DeviceState::Pending {
         let event = json!({"type": "pairing_request", "device_id": id});
         state.tell_trusted(&account, &event);

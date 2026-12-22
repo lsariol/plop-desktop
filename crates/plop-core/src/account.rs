@@ -432,8 +432,13 @@ async fn become_device(
             DeviceState::Revoked => true,
         };
         if lost_its_place && !is_new {
+            // The waiting device this just made isn't kept. A sign-in is good for one device,
+            // so the new one needs its own.
+            let api = Api::new(&server, &core.options.client, Some(token))?;
+            let _ = api.delete_self().await;
             forget_keys(core)?;
             is_new = true;
+            token = api.sign_in(how).await?;
             continue;
         }
         let stored = StoredAccount {

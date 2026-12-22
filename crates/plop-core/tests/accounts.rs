@@ -113,7 +113,11 @@ async fn a_code_whose_device_has_other_keys_is_refused() {
 
 /// Signs a second desk in with the password, so it waits for the first one's approval.
 async fn let_wait(server: &FakeServer, one: &mut Desk, two: &mut Desk) -> Id {
-    two.run(sign_in(server, "password")).await;
+    let_wait_with(server, "password", one, two).await
+}
+
+async fn let_wait_with(server: &FakeServer, password: &str, one: &mut Desk, two: &mut Desk) -> Id {
+    two.run(sign_in(server, password)).await;
     let new = two.account().1;
     assert!(matches!(two.snapshot().account, Account::Waiting(_)));
     two.until_online().await;
@@ -155,6 +159,51 @@ async fn comparing_a_number_introduces_two_devices() {
             .await;
         assert_eq!(desk.snapshot().comparison, None);
     }
+}
+
+/// One desk confirms, then the other closes before it does.
+async fn is_finished_by_comparing_again(first_confirms: bool) {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    let new = let_wait(&server, &mut one, &mut two).await;
+    one.run(Command::Compare { device: new }).await;
+    number(&mut one).await;
+    number(&mut two).await;
+    let (ready, late) = if first_confirms {
+        (&mut one, &mut two)
+    } else {
+        (&mut two, &mut one)
+    };
+    ready.run(Command::NumbersMatch).await;
+    for desk in [late, ready] {
+        desk.stop();
+        desk.start();
+        desk.until_online().await;
+    }
+
+    one.run(Command::Compare { device: new }).await;
+    let numbers = (number(&mut one).await, number(&mut two).await);
+    assert_eq!(numbers.0, numbers.1);
+    let late = if first_confirms { &two } else { &one };
+    late.run(Command::NumbersMatch).await;
+    two.until("being ready", |s| matches!(s.account, Account::Ready(_)))
+        .await;
+    one.until("trusting the second", trusts(new)).await;
+    for desk in [&mut one, &mut two] {
+        desk.until("the comparison ending", |s| s.comparison.is_none())
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_device_that_closed_while_comparing_can_compare_again() {
+    is_finished_by_comparing_again(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trusted_device_that_closed_while_comparing_can_compare_again() {
+    is_finished_by_comparing_again(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -396,6 +445,35 @@ async fn a_reset_whose_answer_was_lost_still_starts_over() {
     assert_ne!(desk.account().1, before);
     let snapshot = desk.until("the list", |s| !s.devices.is_empty()).await;
     assert_eq!(snapshot.devices.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_from_before_a_reset_returns_as_a_new_one() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    join_by_link(&mut one, &mut two).await;
+    let before = two.account().1;
+    two.run(Command::SignOut).await;
+    let code = server.reset_account("someone");
+    let is_out = |s: &Snapshot| matches!(s.account, Account::SignedOut { why: Some(_) });
+    one.until("being signed out", is_out).await;
+    one.run(Command::ResetPassword {
+        server: server.url.clone(),
+        username: "someone".into(),
+        code: code.as_str().into(),
+        password: "new password".into(),
+        device_name: "Desk".into(),
+    })
+    .await;
+    one.until_online().await;
+
+    let new = let_wait_with(&server, "new password", &mut one, &mut two).await;
+    assert_ne!(new, before);
+    let snapshot = two.until("the list", |s| !s.devices.is_empty()).await;
+    assert!(snapshot.devices.iter().all(|d| d.this_device || !d.trusted));
+    let waits = |s: &Snapshot| s.devices.iter().filter(|d| d.waiting).count() == 1;
+    one.until("only the new one waiting", waits).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -157,7 +157,8 @@ pub(crate) async fn compare(core: &Core, device: Id) -> Result<()> {
         .device(&device)
         .filter(|d| d.listed && d.id != session.me)
         .ok_or_else(|| Error::refused("That device isn't waiting any more."))?;
-    if session.trusts(&device) {
+    // One that's still waiting may have missed the end of an earlier comparison.
+    if session.trusts(&device) && peer.state != DeviceState::Pending {
         return Err(Error::refused("That device is trusted already."));
     }
     if session.known().trust.revoked.contains(&device) {
@@ -431,7 +432,7 @@ async fn go_on_as_b(core: &Arc<Core>, session: &Arc<Session>, pairing: &mut Pair
         .as_ref()
         .is_none_or(|c| c.commit != commit)
     {
-        if mine.is_some() || session.trusts(&from) {
+        if mine.is_some() || session.is_trusted() && session.trusts(&from) {
             // Answered before a restart, so its nonce is gone; or already over.
             return Ok(());
         }
@@ -516,10 +517,13 @@ fn keep_approvals(core: &Core, session: &Session, log: &[Step], peer: &Id) -> Re
 
 /// A comparison is over once both devices have approved each other.
 fn finish_if_done(core: &Core, session: &Session, pairing: &mut Pairing) {
-    let Some(attempt) = pairing.comparison.as_ref().filter(|a| a.confirmed) else {
+    let Some(attempt) = &pairing.comparison else {
         return;
     };
     let peer = attempt.peer;
+    if !session.trusts(&peer) {
+        return;
+    }
     let approved = session
         .known()
         .statements
