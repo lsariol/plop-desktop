@@ -44,6 +44,8 @@ pub(crate) struct Account {
 pub(crate) struct Session {
     pub account: Id,
     pub device: Option<Id>,
+    /// The one device that may come of a sign-in.
+    pub claimed_by: Option<Id>,
     pub challenge: Option<Hash>,
 }
 
