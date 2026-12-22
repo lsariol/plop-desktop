@@ -183,7 +183,7 @@ fn version(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
     };
     let button = match update {
         Update::Ready(_) => {
-            Some(main_button("install", "Install now").on_click(act(Plop::install_update)))
+            Some(main_button("install", "Install now").on_click(act(Plop::ask_to_install)))
         }
         Update::NotInstalled | Update::Checking => None,
         _ => Some(plain_button("check", "Check now", cx).on_click(act(Plop::check_for_update))),

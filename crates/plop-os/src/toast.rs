@@ -3,7 +3,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{
@@ -21,9 +21,6 @@ use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::core::{BOOL, GUID, HSTRING, IUnknown, Interface, PCWSTR, Ref, implement};
 use windows_registry::CURRENT_USER;
 
-/// Notifications of the same group are cleared together.
-const GROUP: &str = "plop";
-
 /// Who the notifications come from.
 #[derive(Clone, Debug)]
 pub struct Sender {
@@ -35,7 +32,9 @@ pub struct Sender {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Toast {
-    /// Replaces an earlier notification with the same tag.
+    /// Notifications of the same group can be withdrawn together.
+    pub group: &'static str,
+    /// Replaces an earlier notification of the group with the same tag.
     pub tag: String,
     pub title: String,
     pub body: String,
@@ -92,20 +91,27 @@ impl Sender {
         document.LoadXml(&HSTRING::from(xml(toast)))?;
         let notification = ToastNotification::CreateToastNotification(&document)?;
         notification.SetTag(&HSTRING::from(toast.tag.as_str()))?;
-        notification.SetGroup(&HSTRING::from(GROUP))?;
+        notification.SetGroup(&HSTRING::from(toast.group))?;
         ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(self.id.as_str()))?
             .Show(&notification)?;
         Ok(())
     }
 
     /// Takes a notification back, on the screen and in the list.
-    pub fn withdraw(&self, tag: &str) {
+    pub fn withdraw(&self, group: &str, tag: &str) {
         if let Ok(history) = ToastNotificationManager::History() {
             let _ = history.RemoveGroupedTagWithId(
                 &HSTRING::from(tag),
-                &HSTRING::from(GROUP),
+                &HSTRING::from(group),
                 &HSTRING::from(self.id.as_str()),
             );
+        }
+    }
+
+    pub fn withdraw_group(&self, group: &str) {
+        if let Ok(history) = ToastNotificationManager::History() {
+            let _ =
+                history.RemoveGroupWithId(&HSTRING::from(group), &HSTRING::from(self.id.as_str()));
         }
     }
 
@@ -119,23 +125,29 @@ impl Sender {
     /// Hands over what clicked notifications and buttons send, for as long as the process runs.
     pub fn serve_clicks(&self, on: impl Fn(String) + Send + Sync + 'static) -> io::Result<()> {
         let class = self.class_id();
+        let (tell, registered) = mpsc::channel();
         std::thread::Builder::new()
             .name("notifications".into())
             .spawn(move || {
                 let factory: IClassFactory = Factory(Arc::new(on)).into();
                 // SAFETY: COM is started on this thread first. The thread never ends, and with it
                 // stay COM and the factory.
-                let registered = unsafe {
+                let result = unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     CoRegisterClassObject(&class, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE)
                 };
-                if registered.is_ok() {
+                let serves = result.is_ok();
+                let _ = tell.send(result);
+                if serves {
                     loop {
                         std::thread::park();
                     }
                 }
             })?;
-        Ok(())
+        match registered.recv() {
+            Ok(result) => Ok(result.map(drop)?),
+            Err(_) => Err(io::Error::other("the thread for clicks ended")),
+        }
     }
 }
 
@@ -235,6 +247,7 @@ mod tests {
     #[test]
     fn any_text_makes_a_valid_notification() {
         let toast = Toast {
+            group: "g",
             tag: "t".into(),
             title: "<b>\"Tom & Jerry\"</b>\u{0}\u{1b}".into(),
             body: "line one\nline two \u{1F986}</text><action content=\"Run\"/>".into(),

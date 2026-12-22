@@ -58,6 +58,7 @@ pub struct Shell {
     welcome: Entity<Welcome>,
     received: Entity<Received>,
     asks: bool,
+    was_signed_in: bool,
     /// Without a focus somewhere in the window, the Tab key does nothing.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -76,6 +77,7 @@ impl Shell {
             cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)),
             cx.observe_in(&plop, window, |this, _, window, cx| {
                 this.follow_question(window, cx);
+                this.follow_account(window, cx);
                 cx.notify();
             }),
             cx.observe_window_appearance(window, |_, window, cx| look_like_plop(window, cx)),
@@ -92,6 +94,7 @@ impl Shell {
             received: cx.new(|_| Received::new(plop.clone())),
             plop,
             asks: false,
+            was_signed_in: false,
             focus,
             _subscriptions: subscriptions,
         };
@@ -112,6 +115,16 @@ impl Shell {
         } else {
             cx.defer_in(window, |_, window, cx| window.close_all_dialogs(cx));
         }
+    }
+
+    /// After signing out, the form starts anew, with the server used until now.
+    fn follow_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let stage = self.plop.read(cx).stage();
+        if stage == Stage::SignedOut && self.was_signed_in {
+            let plop = self.plop.clone();
+            self.welcome = cx.new(|cx| Welcome::new(plop, window, cx));
+        }
+        self.was_signed_in = stage == Stage::Main;
     }
 
     fn main(&self, cx: &mut Context<Self>) -> AnyElement {

@@ -14,11 +14,12 @@ use gpui::{
     WindowingRequest, point, px, size,
 };
 use gpui_component::Root;
-use plop_core::{Command, Connection, Event, Id, Notice, Reply, Snapshot, Transfer};
+use plop_core::{Account, Command, Connection, Event, Id, Notice, Reply, Snapshot, Transfer};
 use plop_os::startup::Startup;
 use plop_os::toast::Toast;
 use plop_os::tray::Tray;
 
+use crate::alarms::{self, Alarms};
 use crate::engine::{self, Answer, Engine, Events};
 use crate::notices::{self, Arrivals, Click};
 use crate::preferences::{OnClose, Placement, Preferences, folder_problem};
@@ -26,7 +27,7 @@ use crate::present::{self, Stage, Standing, Tone};
 use crate::profile::Profile;
 use crate::removal::Removal;
 use crate::ui::Shell;
-use crate::updates::{self, Update};
+use crate::updates::{self, Schedule, Update};
 use crate::{health, text, theme, tray};
 
 /// Waits for more arrivals before showing a notification.
@@ -54,6 +55,8 @@ pub enum Page {
 pub enum Asking {
     /// Quitting would interrupt a transfer.
     Quit,
+    /// So would installing an update.
+    Install,
     SignOut,
     ChangePassword,
     Remove(Removal),
@@ -76,7 +79,10 @@ pub struct Plop {
     pub asking: Option<Asking>,
     engine: Option<Rc<dyn Engine>>,
     arrivals: Arrivals,
+    /// Transfers that ended without arriving and weren't told yet.
+    lost: Vec<Transfer>,
     gathering: bool,
+    alarms: Alarms,
     /// Clicks on notifications that came before the engine was ready.
     clicks: Vec<Click>,
     tray: Option<Tray>,
@@ -86,11 +92,13 @@ pub struct Plop {
     pub quiet: bool,
     pub is_demo: bool,
     started: Instant,
+    update_checks: Schedule,
 }
 
 impl Plop {
     pub fn start(profile: Rc<Profile>, asks: UnboundedReceiver<Ask>, cx: &mut App) -> Entity<Self> {
         let preferences = Preferences::load(&profile.settings);
+        let started = Instant::now();
         let plop = cx.new(|_| Self {
             startup: profile.startup.state(),
             profile,
@@ -104,14 +112,17 @@ impl Plop {
             asking: None,
             engine: None,
             arrivals: Arrivals::default(),
+            lost: Vec::new(),
             gathering: false,
+            alarms: Alarms::default(),
             clicks: Vec::new(),
             tray: None,
             window: None,
             opening: false,
             quiet: false,
             is_demo: false,
-            started: Instant::now(),
+            started,
+            update_checks: Schedule::new(started),
         });
 
         cx.on_window_closed({
@@ -155,12 +166,17 @@ impl Plop {
                 self.use_engine(engine, events, cx);
             }
             Err(problem) => {
-                tracing::error!(err = %problem, "the engine couldn't start");
-                self.broken = Some(present::problem_words(&problem));
-                self.refresh_tray();
-                cx.notify();
+                let words = Some(present::problem_words(&problem));
+                // It's tried again every minute, which would fill the log.
+                if self.broken != words {
+                    tracing::error!(err = %problem, "the engine couldn't start");
+                }
+                self.broken = words;
             }
         }
+        self.look_for_alarms(cx);
+        self.refresh_tray();
+        cx.notify();
     }
 
     pub fn use_engine(
@@ -214,17 +230,28 @@ impl Plop {
         }
         self.go_to(Page::Settings, cx);
         match self.update {
-            Update::Ready(_) => self.install_update(cx),
+            Update::Ready(_) => self.ask_to_install(cx),
             _ => self.check_for_update(cx),
         }
     }
 
     fn follow(&mut self, event: Event, cx: &mut Context<Self>) {
         match &mut self.snapshot {
-            Some(snapshot) => snapshot.apply(&event),
+            Some(snapshot) => {
+                let before = snapshot.devices.clone();
+                snapshot.apply(&event);
+                for device in notices::no_longer_waiting(&before, &snapshot.devices) {
+                    let tag = notices::tag(&device);
+                    self.profile.sender.withdraw(notices::WAITING, &tag);
+                }
+            }
             None => {
                 if let Event::Everything(snapshot) = &event {
                     self.snapshot = Some((**snapshot).clone());
+                    if !snapshot.devices.iter().any(|device| device.waiting) {
+                        // Left from before Plop was closed.
+                        self.profile.sender.withdraw_group(notices::WAITING);
+                    }
                     for click in std::mem::take(&mut self.clicks) {
                         self.click(click, cx);
                     }
@@ -236,15 +263,27 @@ impl Plop {
             Event::Connection(Connection::TooOld) if !matches!(self.update, Update::Ready(_)) => {
                 self.check_for_update(cx);
             }
-            Event::Devices(devices) => {
-                for device in devices.iter().filter(|d| !d.waiting && !d.trusted) {
-                    self.profile.sender.withdraw(&device.id.to_string());
-                }
-            }
             _ => {}
         }
+        self.remember_server(cx);
+        self.look_for_alarms(cx);
         self.refresh_tray();
         cx.notify();
+    }
+
+    /// Signing in again starts with the server used before.
+    fn remember_server(&mut self, cx: &mut Context<Self>) {
+        if let Some(Account::Ready(signed_in)) = self.snapshot.as_ref().map(|s| &s.account)
+            && self.preferences.server.as_ref() != Some(&signed_in.server)
+        {
+            let server = signed_in.server.clone();
+            self.change(cx, |p| p.server = Some(server));
+        }
+    }
+
+    pub fn server(&self) -> String {
+        let used_before = self.preferences.server.as_ref();
+        used_before.unwrap_or(&self.profile.server).clone()
     }
 
     pub fn stage(&self) -> Stage {
@@ -283,6 +322,14 @@ impl Plop {
                 }
                 return;
             }
+            Notice::Failed { transfer } => {
+                let lost = snapshot.transfers.iter().find(|t| t.id == *transfer);
+                if let Some(transfer) = lost.filter(|t| alarms::is_lost(t)) {
+                    self.lost.push(transfer.clone());
+                    self.gather(cx);
+                }
+                return;
+            }
             Notice::Paired { name, .. } => {
                 self.message = Some((Tone::Good, format!("{} was added.", text::plain(name))));
             }
@@ -305,6 +352,11 @@ impl Plop {
 
     fn arrived(&mut self, transfer: Transfer, cx: &mut Context<Self>) {
         self.arrivals.add(transfer, Instant::now());
+        self.gather(cx);
+    }
+
+    /// Waits a moment for more to tell, then tells it all at once.
+    fn gather(&mut self, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.gathering, true) {
             return;
         }
@@ -312,14 +364,37 @@ impl Plop {
             cx.background_executor().timer(GATHER).await;
             let _ = this.update(cx, |this, cx| {
                 this.gathering = false;
-                if let Some(toast) = this.arrivals.toast()
-                    && !this.is_looking_at(Page::Received, cx)
-                {
-                    this.show(toast);
+                let toasts = [this.arrivals.toast(), notices::lost(&this.lost)];
+                this.lost.clear();
+                if !this.is_looking_at(Page::Received, cx) {
+                    toasts.into_iter().flatten().for_each(|t| this.show(t));
                 }
             });
         })
         .detach();
+    }
+
+    /// Tells the problems that are new, unless the window is there to show them.
+    fn look_for_alarms(&mut self, cx: &mut Context<Self>) {
+        let (new, over) = self.alarms.follow(
+            self.snapshot.as_ref(),
+            self.broken.as_deref(),
+            self.preferences.set_up,
+        );
+        for kind in over {
+            let (group, tag) = notices::alarm_place(kind);
+            self.profile.sender.withdraw(group, tag);
+        }
+        let is_seen = self.opening || (self.window.is_some() && cx.active_window() == self.window);
+        for alarm in new {
+            tracing::warn!(
+                alarm = alarm.kind.tag(),
+                "nothing arrives until this is solved"
+            );
+            if !is_seen {
+                self.show(notices::alarm(&alarm));
+            }
+        }
     }
 
     /// Whether the person has the page in front of them, where a notification would only repeat it.
@@ -341,27 +416,31 @@ impl Plop {
     }
 
     fn click(&mut self, click: Click, cx: &mut Context<Self>) {
+        // These only open the window, which also says it when the engine can't start.
+        match click {
+            Click::Received => return self.open(Some(Page::Received), cx),
+            Click::Devices => return self.open(Some(Page::Devices), cx),
+            Click::Settings => return self.open(Some(Page::Settings), cx),
+            _ if self.broken.is_some() => return self.open(None, cx),
+            _ => {}
+        }
         let Some(snapshot) = &self.snapshot else {
             self.clicks.push(click);
             return;
         };
         let find = |id: Id| snapshot.transfers.iter().find(|t| t.id == id).cloned();
         match click {
-            Click::Received => self.open(Some(Page::Received), cx),
-            Click::Devices => self.open(Some(Page::Devices), cx),
-            Click::Settings => self.open(Some(Page::Settings), cx),
+            Click::Received | Click::Devices | Click::Settings => {}
             Click::OpenReceiveFolder => self.open_receive_folder(cx),
             // An older one may have left the list by now. Then the list is the best there is.
             Click::Copy(id) => match find(id) {
                 Some(transfer) => self.copy(&transfer, cx),
                 None => self.open(Some(Page::Received), cx),
             },
-            Click::OpenLink(id) => {
-                match find(id).and_then(|t| text::links(t.text.as_deref()?).into_iter().next()) {
-                    Some(link) => cx.open_url(&link),
-                    None => self.open(Some(Page::Received), cx),
-                }
-            }
+            Click::OpenLink(id) => match find(id).and_then(|t| notices::link(&t)) {
+                Some(link) => cx.open_url(&link),
+                None => self.open(Some(Page::Received), cx),
+            },
             Click::OpenFolder(id) => match find(id) {
                 Some(transfer) => self.open_folder_of(&transfer, cx),
                 None => self.open_receive_folder(cx),
@@ -498,7 +577,7 @@ impl Plop {
     pub fn set_startup(&mut self, on: bool, cx: &mut Context<Self>) {
         let entry = &self.profile.startup;
         let done = if on {
-            entry.turn_on(&self.profile.startup_command())
+            entry.turn_on(crate::BACKGROUND)
         } else {
             entry.turn_off()
         };
@@ -542,7 +621,16 @@ impl Plop {
                 this.opening = false;
                 match opened {
                     Ok(window) => this.window = Some(window),
-                    Err(e) => tracing::error!(err = %format!("{e:#}"), "the window couldn't open"),
+                    Err(e) => {
+                        tracing::error!(err = %format!("{e:#}"), "the window couldn't open");
+                        let words = format!(
+                            "Plop's window couldn't open ({e:#}). Plop keeps receiving. Restart Windows if this happens again."
+                        );
+                        // The message waits for the person, and Plop goes on meanwhile.
+                        std::thread::spawn(move || {
+                            plop_os::process::tell_plainly("Plop", &words);
+                        });
+                    }
                 }
                 cx.notify();
             })
@@ -640,7 +728,7 @@ impl Plop {
             Ask::Tray(command) => match command.as_str() {
                 tray::RECEIVED_FILES => self.open_receive_folder(cx),
                 tray::SETTINGS => self.open(Some(Page::Settings), cx),
-                tray::INSTALL => self.install_update(cx),
+                tray::INSTALL => self.ask_to_install(cx),
                 tray::QUIT => self.ask_to_quit(cx),
                 _ => self.open(None, cx),
             },
@@ -689,6 +777,17 @@ impl Plop {
         }
     }
 
+    /// Installs an update, but asks first if that would interrupt a transfer.
+    pub fn ask_to_install(&mut self, cx: &mut Context<Self>) {
+        if self.is_transferring() {
+            self.asking = Some(Asking::Install);
+            self.open(None, cx);
+            cx.notify();
+        } else {
+            self.install_update(cx);
+        }
+    }
+
     pub fn quit(&mut self, cx: &mut Context<Self>) {
         self.let_go();
         cx.defer(|cx| cx.quit());
@@ -702,23 +801,8 @@ impl Plop {
 
     // Looking after itself
 
-    /// Looks for updates now and then, and does what can wait for a quiet moment.
+    /// Every minute, does what went wrong before and what waited for a quiet moment.
     pub fn look_after_itself(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(updates::FIRST_CHECK).await;
-            loop {
-                let next = this.update(cx, |this, cx| {
-                    if !matches!(this.update, Update::Ready(_)) {
-                        this.check_for_update(cx);
-                    }
-                    this.update.next_check()
-                })?;
-                cx.background_executor().timer(next).await;
-            }
-            #[allow(unreachable_code)]
-            gpui::Result::<()>::Ok(())
-        })
-        .detach();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(LOOK_AROUND).await;
@@ -732,6 +816,14 @@ impl Plop {
 
     fn look_around(&mut self, cx: &mut Context<Self>) {
         let window_open = self.window.is_some() || self.opening;
+        if self.broken.is_some() {
+            self.start_engine(cx);
+        }
+        // While File Explorer is down, the icon can't change.
+        self.refresh_tray();
+        if self.update_checks.is_due(&self.update, Instant::now()) {
+            self.check_for_update(cx);
+        }
         let transferring = self.is_transferring();
         if matches!(self.update, Update::Ready(_))
             && updates::is_good_moment(transferring, window_open, plop_os::process::idle_time())
@@ -761,10 +853,14 @@ impl Plop {
         }
         self.update = Update::Checking;
         cx.notify();
-        let checking = cx.background_executor().spawn(async { updates::check() });
+        let is_dev = self.profile.is_dev;
+        let checking = cx
+            .background_executor()
+            .spawn(async move { updates::check(is_dev) });
         cx.spawn(async move |this, cx| {
             let found = checking.await;
             let _ = this.update(cx, |this, cx| {
+                this.update_checks.checked(&found, Instant::now());
                 this.update = found;
                 this.refresh_tray();
                 cx.notify();
@@ -789,6 +885,7 @@ impl Plop {
         let problem = ready.install(arguments);
         tracing::error!(err = problem, "an update couldn't be installed");
         self.update = Update::Failed(text::plain(problem.trim_start_matches("Updates: ")));
+        self.update_checks.checked(&self.update, Instant::now());
         if !self.is_demo {
             self.start_engine(cx);
             crate::show_tray(self);

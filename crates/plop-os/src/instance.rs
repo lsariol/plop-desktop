@@ -22,6 +22,8 @@ use windows::core::HSTRING;
 
 const LONGEST_LINE: u64 = 4096;
 const BUFFER: u32 = 4096;
+/// The first instance needs a moment before it listens, longer while Windows is still starting.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Held for as long as this process is the only instance.
 pub struct Instance(HANDLE);
@@ -111,7 +113,12 @@ fn answer_forever(mut pipe: File, answer: impl Fn(&str) -> String) {
             ConnectNamedPipe(handle, None).is_ok() || GetLastError() == ERROR_PIPE_CONNECTED
         };
         if !connected {
-            return;
+            // Most likely the other side is gone already. Freeing the pipe lets the next one in.
+            // SAFETY: as above.
+            if unsafe { DisconnectNamedPipe(handle) }.is_err() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            continue;
         }
         let mut line = String::new();
         if BufReader::new((&pipe).take(LONGEST_LINE))
@@ -131,7 +138,7 @@ fn answer_forever(mut pipe: File, answer: impl Fn(&str) -> String) {
 /// bring a window to the front, which Windows gives to the program a person just started.
 pub fn send(name: &str, line: &str) -> io::Result<String> {
     let path = pipe(name);
-    let until = Instant::now() + Duration::from_secs(2);
+    let until = Instant::now() + PATIENCE;
     let mut pipe = loop {
         match OpenOptions::new().read(true).write(true).open(&path) {
             Ok(pipe) => break pipe,
@@ -174,6 +181,13 @@ mod tests {
         serve(&name, |line| format!("got {line}")).unwrap();
         assert_eq!(send(&name, "open").unwrap(), "got open");
         assert_eq!(send(&name, "again").unwrap(), "got again");
+
+        // Those that leave without a word don't keep the next one out.
+        for _ in 0..50 {
+            let path = pipe(&name);
+            let _ = OpenOptions::new().read(true).write(true).open(path);
+        }
+        assert_eq!(send(&name, "still there").unwrap(), "got still there");
 
         let waiting = std::thread::spawn({
             let name = name.clone();

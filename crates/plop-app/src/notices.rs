@@ -1,17 +1,28 @@
 //! What notifications say, what their buttons do, and how many arrivals become one.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use plop_core::{Id, Notice, Snapshot, Transfer};
+use plop_core::{Device, Id, Notice, Snapshot, Transfer};
 use plop_os::toast::Toast;
 
-use crate::present::{device_name, files_words};
-use crate::text::{count, links, plain, shorten};
+use crate::alarms::Alarm;
+use crate::present::{device_name, failure_words, files_words};
+use crate::text::{count, plain, shorten, show};
 
 /// Arrivals closer together than this share one notification.
 const TOGETHER: Duration = Duration::from_secs(4);
 /// How much of a message a notification shows.
 const PREVIEW: usize = 200;
+/// Windows shows about four lines of 50 characters. A link is offered only if it's surely seen
+/// whole, so it has to end within these lines and characters.
+const SEEN: (usize, usize) = (3, 120);
+
+// Groups of notifications that are withdrawn together.
+const NEWS: &str = "news";
+const ALARMS: &str = "alarms";
+/// Devices that wait for approval.
+pub const WAITING: &str = "waiting";
 
 /// What a click on a notification or one of its buttons does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +68,7 @@ impl Click {
 }
 
 fn toast(
+    group: &'static str,
     tag: String,
     title: String,
     body: String,
@@ -64,6 +76,7 @@ fn toast(
     buttons: &[(&str, Click)],
 ) -> Toast {
     Toast {
+        group,
         tag,
         title,
         body,
@@ -77,23 +90,25 @@ fn toast(
 }
 
 /// Tags are at most 64 characters; this one is 22.
-fn tag(id: &Id) -> String {
+pub fn tag(id: &Id) -> String {
     id.to_string()
 }
 
 /// The notification for something that isn't an arrival. None for what only the window shows.
 pub fn announce(notice: &Notice, snapshot: &Snapshot) -> Option<Toast> {
     let review = [("Review", Click::Devices)];
-    let about = |id: &Id, title: String, body: String| {
-        Some(toast(tag(id), title, body, Click::Devices, &review))
+    let about = |group, id: &Id, title: String, body: String| {
+        Some(toast(group, tag(id), title, body, Click::Devices, &review))
     };
     match notice {
         Notice::DeviceWaiting { device, name } => about(
+            WAITING,
             device,
             format!("{} wants to join", plain(name)),
             "Approve it only if you're adding this device now.".into(),
         ),
         Notice::DeviceAdded { device, name, by } => about(
+            NEWS,
             device,
             format!("{} was added", plain(name)),
             format!(
@@ -102,6 +117,7 @@ pub fn announce(notice: &Notice, snapshot: &Snapshot) -> Option<Toast> {
             ),
         ),
         Notice::DeviceLost { device, name, by } => about(
+            NEWS,
             device,
             format!("{} was removed", plain(name)),
             match by {
@@ -110,6 +126,7 @@ pub fn announce(notice: &Notice, snapshot: &Snapshot) -> Option<Toast> {
             },
         ),
         Notice::PasswordChanged { name, .. } => Some(toast(
+            NEWS,
             "password".into(),
             "Your password was changed".into(),
             match name {
@@ -130,9 +147,87 @@ pub fn announce(notice: &Notice, snapshot: &Snapshot) -> Option<Toast> {
     }
 }
 
+/// The devices whose approval was decided, here or on another device.
+pub fn no_longer_waiting(before: &[Device], after: &[Device]) -> Vec<Id> {
+    let waiting = |devices: &[Device]| -> HashSet<Id> {
+        let waiting = devices.iter().filter(|d| d.waiting);
+        waiting.map(|d| d.id).collect()
+    };
+    let still = waiting(after);
+    let mut decided = waiting(before);
+    decided.retain(|id| !still.contains(id));
+    decided.into_iter().collect()
+}
+
+/// Something that keeps things from arriving.
+pub fn alarm(alarm: &Alarm) -> Toast {
+    let label = if alarm.click == Click::Settings {
+        "Open settings"
+    } else {
+        "Open Plop"
+    };
+    toast(
+        ALARMS,
+        alarm.kind.tag().into(),
+        alarm.title.into(),
+        alarm.body.clone(),
+        alarm.click,
+        &[(label, alarm.click)],
+    )
+}
+
+/// Where an alarm's notification is, to withdraw it.
+pub fn alarm_place(kind: crate::alarms::Kind) -> (&'static str, &'static str) {
+    (ALARMS, kind.tag())
+}
+
+/// Transfers that ended without arriving, all in one notification.
+pub fn lost(transfers: &[Transfer]) -> Option<Toast> {
+    let first = transfers.first()?;
+    let from = plain(&first.peer_name);
+    let (title, body) = match transfers.len() {
+        1 => (
+            format!("Something from {from} didn't arrive"),
+            failure_words(first.reason.as_deref()),
+        ),
+        many => (
+            format!("{many} things didn't arrive"),
+            "Open Plop to see which ones, then send them again.".to_owned(),
+        ),
+    };
+    Some(toast(
+        NEWS,
+        tag(&first.id),
+        title,
+        body,
+        Click::Received,
+        &[("Show", Click::Received)],
+    ))
+}
+
+/// Said when Plop crashed again and again and stays closed. The click starts it.
+pub fn stays_closed() -> Toast {
+    toast(
+        ALARMS,
+        "crashed".into(),
+        "Plop stopped working".into(),
+        "It crashed several times, so it stays closed and nothing arrives. Open it to try again."
+            .into(),
+        Click::Received,
+        &[("Open Plop", Click::Received)],
+    )
+}
+
+/// The link a notification for this transfer opens, if it has one.
+pub fn link(transfer: &Transfer) -> Option<String> {
+    let mut shown = show(transfer.text.as_deref()?, SEEN.0, SEEN.1).links;
+    shown.pop().filter(|_| shown.is_empty())
+}
+
 /// Said the first time the window is closed while Plop keeps running.
 pub fn still_running() -> Toast {
     toast(
+        NEWS,
         "tray".into(),
         "Plop is still running".into(),
         "Things keep arriving. To quit, right-click Plop's icon beside the clock.".into(),
@@ -172,20 +267,20 @@ fn single(transfer: &Transfer) -> Toast {
     let from = plain(&transfer.peer_name);
     let id = transfer.id;
     let text = transfer.text.as_deref().map(str::trim).unwrap_or_default();
-    let found = links(text);
-    let has_link = found.len() == 1;
 
     if transfer.files.is_empty() {
-        let is_link = has_link && found[0] == text;
+        let link = link(transfer);
+        let is_link = link.as_deref() == Some(text);
         let title = format!("{} from {from}", if is_link { "Link" } else { "Message" });
         let mut buttons = vec![("Copy", Click::Copy(id))];
-        if has_link {
+        if link.is_some() {
             buttons.push(("Open link", Click::OpenLink(id)));
         }
         return toast(
+            NEWS,
             tag(&id),
             title,
-            shorten(text, PREVIEW),
+            preview(text),
             Click::Received,
             &buttons,
         );
@@ -196,15 +291,20 @@ fn single(transfer: &Transfer) -> Toast {
     let mut body = shorten(&names.join(", "), PREVIEW);
     if !text.is_empty() {
         buttons.push(("Copy text", Click::Copy(id)));
-        body = format!("{}\n{body}", shorten(text, PREVIEW));
+        body = format!("{}\n{body}", preview(text));
     }
     toast(
+        NEWS,
         tag(&id),
         format!("{} from {from}", files_words(&refs)),
         body,
         Click::Received,
         &buttons,
     )
+}
+
+fn preview(text: &str) -> String {
+    shorten(&show(text, PREVIEW, 2 * PREVIEW).text, PREVIEW)
 }
 
 fn together(tag: String, transfers: &[Transfer]) -> Toast {
@@ -242,6 +342,7 @@ fn together(tag: String, transfers: &[Transfer]) -> Toast {
         ]
     };
     toast(
+        NEWS,
         tag,
         format!("{} from {sender}", parts.join(" and ")),
         shorten(&files.join(", "), PREVIEW),
@@ -253,7 +354,8 @@ fn together(tag: String, transfers: &[Transfer]) -> Toast {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::present::tests::{arrived, id, ready};
+    use crate::alarms;
+    use crate::present::tests::{arrived, device, id, ready};
 
     fn labels(toast: &Toast) -> Vec<&str> {
         toast
@@ -307,6 +409,79 @@ mod tests {
         let both = single(&arrived(1, Some("Us"), &["a.jpg"]));
         assert_eq!(both.title, "1 photo from iPhone");
         assert_eq!(labels(&both), ["Open folder", "Copy text"]);
+    }
+
+    #[test]
+    fn a_link_is_offered_only_where_it_can_be_seen() {
+        let offers_link = |text: &str| {
+            let message = arrived(1, Some(text), &[]);
+            let shown = single(&message);
+            assert_eq!(link(&message).is_some(), labels(&shown).len() == 2);
+            link(&message)
+        };
+        let long = "a word or two ".repeat(9);
+        assert_eq!(offers_link(&format!("{long}https://a.example")), None);
+        assert_eq!(offers_link("1\n2\n3\n4\nhttps://a.example"), None);
+        let endless = format!("https://a.example/{}", "x".repeat(200));
+        assert_eq!(offers_link(&endless), None);
+        assert_eq!(offers_link("https://a.example@evil.example"), None);
+        // The one that's seen is the one that's opened.
+        let two = format!("https://a.example {long} https://b.example");
+        assert_eq!(offers_link(&two).as_deref(), Some("https://a.example"));
+        let turned = arrived(1, Some("https://a.example/\u{202e}gpj.exe"), &[]);
+        assert_eq!(link(&turned), Some(single(&turned).body));
+    }
+
+    #[test]
+    fn a_device_waits_until_someone_decided() {
+        let mut before = vec![device(1, "Desk"), device(3, "Pixel"), device(4, "Tablet")];
+        before[1].waiting = true;
+        before[2].waiting = true;
+        assert!(no_longer_waiting(&before, &before).is_empty());
+        let mut added = before.clone();
+        added[1].waiting = false;
+        assert_eq!(no_longer_waiting(&before, &added), [id(3)]);
+        assert_eq!(no_longer_waiting(&before, &before[..2]), [id(4)]);
+
+        let snapshot = ready();
+        let (device, name) = (id(3), "Pixel".to_owned());
+        let waiting = Notice::DeviceWaiting {
+            device,
+            name: name.clone(),
+        };
+        let added = Notice::DeviceAdded {
+            device,
+            name,
+            by: id(2),
+        };
+        // Taking back that it waits leaves the news that it was added.
+        assert_eq!(announce(&waiting, &snapshot).unwrap().group, WAITING);
+        assert_ne!(announce(&added, &snapshot).unwrap().group, WAITING);
+    }
+
+    #[test]
+    fn what_did_not_arrive_is_told_together() {
+        let mut one = arrived(1, None, &["a.jpg"]);
+        one.reason = Some("digest_mismatch".into());
+        let shown = lost(std::slice::from_ref(&one)).unwrap();
+        assert_eq!(shown.title, "Something from iPhone didn't arrive");
+        assert!(shown.body.contains("damaged"));
+        assert_eq!(
+            lost(&[one.clone(), one]).unwrap().title,
+            "2 things didn't arrive"
+        );
+        assert_eq!(lost(&[]), None);
+    }
+
+    #[test]
+    fn an_alarm_leads_to_where_it_is_solved() {
+        let mut snapshot = ready();
+        snapshot.connection = plop_core::Connection::TooOld;
+        let alarms = alarms::current(Some(&snapshot), None, true);
+        let shown = alarm(&alarms[0]);
+        assert_eq!(shown.title, "Plop needs an update");
+        assert_eq!(Click::decode(&shown.click), Click::Settings);
+        assert_eq!(labels(&shown), ["Open settings"]);
     }
 
     #[test]

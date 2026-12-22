@@ -1,6 +1,7 @@
 //! Plop for Windows: receives messages, photos and files from your other devices.
 #![windows_subsystem = "windows"]
 
+mod alarms;
 mod app;
 #[cfg(debug_assertions)]
 mod demo;
@@ -40,6 +41,10 @@ const BACKGROUND: &str = "--background";
 const TOAST: &str = "--toast";
 /// This Plop replaces one that is about to end.
 const RESTARTED: &str = "--restarted";
+/// It replaces one that crashed, and when that happened follows.
+const CRASHES: &str = "--crashes=";
+/// Only shows the notification that Plop stays closed after crashing again and again.
+const STAYS_CLOSED: &str = "--stays-closed";
 const LOG_DAYS: usize = 7;
 
 static ASKS: OnceLock<UnboundedSender<Ask>> = OnceLock::new();
@@ -49,7 +54,10 @@ fn main() -> ExitCode {
     let shielded = plop_os::process::keep_overlays_out();
     let mut profile = match Profile::find() {
         Ok(profile) => profile,
-        Err(_) => return ExitCode::FAILURE,
+        Err(e) => {
+            plop_os::process::tell_plainly("Plop", &format!("Plop couldn't start. {e}"));
+            return ExitCode::FAILURE;
+        }
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |wanted: &str| args.iter().any(|arg| arg == wanted);
@@ -58,6 +66,15 @@ fn main() -> ExitCode {
         profile.instance = "Plop-demo";
     }
     install_hooks(&profile);
+    if has(STAYS_CLOSED) {
+        let shown = register_notifications(&profile)
+            .and_then(|()| profile.sender.show(&notices::stays_closed()));
+        return if shown.is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
 
     let wait = if has(RESTARTED) {
         Duration::from_secs(10)
@@ -65,11 +82,18 @@ fn main() -> ExitCode {
         Duration::ZERO
     };
     let Some(_only) = plop_os::instance::claim(profile.instance, wait) else {
-        let background = has(BACKGROUND) || has(TOAST);
-        if !background && plop_os::instance::send(profile.instance, "open").is_err() {
-            return ExitCode::FAILURE;
+        if has(BACKGROUND) || has(TOAST) {
+            return ExitCode::SUCCESS;
         }
-        return ExitCode::SUCCESS;
+        let answer = plop_os::instance::send(profile.instance, "open");
+        if answer.is_ok_and(|answer| answer == "ok") {
+            return ExitCode::SUCCESS;
+        }
+        plop_os::process::tell_plainly(
+            "Plop",
+            "Plop is already running, but it doesn't answer. End it in Task Manager, then open it again.",
+        );
+        return ExitCode::FAILURE;
     };
 
     start_log(&profile);
@@ -77,7 +101,8 @@ fn main() -> ExitCode {
         tracing::warn!(err = %e, "other programs' overlays may enter Plop and keep memory");
     }
     if !is_demo {
-        restart_after_crashes(&profile);
+        let earlier = args.iter().find_map(|arg| arg.strip_prefix(CRASHES));
+        restart_after_crashes(Crashes::from_argument(earlier.unwrap_or_default()));
     }
     run(Rc::new(profile), &args, is_demo);
     ExitCode::SUCCESS
@@ -124,12 +149,17 @@ fn start_log(profile: &Profile) {
 
 /// A crash on GPUI's thread or in a driver ends Plop, and nothing would arrive any more. The
 /// engine's own threads survive their panics.
-fn restart_after_crashes(profile: &Profile) {
-    let crashes = Crashes::new(&profile.data);
+fn restart_after_crashes(earlier: Crashes) {
     let start_over = move || {
-        if crashes.record(jiff::Timestamp::now()) {
-            start_again();
-        }
+        match earlier.after_another(jiff::Timestamp::now()) {
+            Some(crashes) => start_plop(&[
+                BACKGROUND,
+                RESTARTED,
+                &format!("{CRASHES}{}", crashes.to_argument()),
+            ]),
+            // A process of its own: this one may be too broken to show anything.
+            None => start_plop(&[STAYS_CLOSED]),
+        };
     };
     plop_os::process::on_crash(start_over.clone());
     let main_thread = std::thread::current().id();
@@ -145,10 +175,14 @@ fn restart_after_crashes(profile: &Profile) {
 
 /// Starts a new Plop, which waits until this one is gone.
 fn start_again() -> bool {
+    start_plop(&[BACKGROUND, RESTARTED])
+}
+
+fn start_plop(arguments: &[&str]) -> bool {
     const DETACHED_PROCESS: u32 = 0x8;
     std::env::current_exe().is_ok_and(|exe| {
         Command::new(exe)
-            .args([BACKGROUND, RESTARTED])
+            .args(arguments)
             .creation_flags(DETACHED_PROCESS)
             .spawn()
             .is_ok()
@@ -195,11 +229,11 @@ fn run(profile: Rc<Profile>, args: &[String], is_demo: bool) {
                 }
                 let _ = scene;
                 keep_startup_quiet(&plop.profile);
-                plop.start_engine(cx);
-                plop.look_after_itself(cx);
                 if !background {
                     plop.open(None, cx);
                 }
+                plop.start_engine(cx);
+                plop.look_after_itself(cx);
             });
         });
 }
@@ -253,12 +287,9 @@ fn register_notifications(profile: &Profile) -> std::io::Result<()> {
 
 /// The installer's startup entry doesn't say to stay in the tray, so Plop completes it.
 fn keep_startup_quiet(profile: &Profile) {
-    let wanted = profile.startup_command();
-    let launcher = profile.launcher.to_string_lossy().to_lowercase();
-    let is_ours =
-        |command: &String| *command != wanted && command.to_lowercase().contains(&launcher);
-    if profile.startup.command().as_ref().is_some_and(is_ours)
-        && let Err(e) = profile.startup.turn_on(&wanted)
+    let is_loud = |command: String| !command.ends_with(BACKGROUND);
+    if profile.startup.command().is_some_and(is_loud)
+        && let Err(e) = profile.startup.turn_on(BACKGROUND)
     {
         tracing::warn!(err = %e, "Plop opens its window when Windows starts");
     }

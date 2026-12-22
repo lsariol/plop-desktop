@@ -19,7 +19,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     SetFileAttributesW,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Documents, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath,
+};
 
 pub use credentials::{delete_credential, load_credential, save_credential};
 
@@ -54,11 +56,18 @@ pub fn hide(path: &Path) -> io::Result<()> {
     }
 }
 
-/// The user's Documents folder, wherever they moved it.
+/// The user's Documents folder, wherever they moved it, even if its drive isn't there now.
 pub fn documents_folder() -> io::Result<PathBuf> {
     let mut path = null_mut();
     // SAFETY: the folder's ID is Windows' own constant, and `path` receives a string to be freed below.
-    let result = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, 0, null_mut(), &mut path) };
+    let result = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Documents,
+            KF_FLAG_DONT_VERIFY as u32,
+            null_mut(),
+            &mut path,
+        )
+    };
     let folder = if result == 0 {
         // SAFETY: on success `path` is a string that ends in a zero.
         let text = unsafe {

@@ -159,8 +159,9 @@ impl Ask {
         act: fn(&mut Self, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        // Quitting is the one question where staying is the better answer.
-        let safest = matches!(self.plop.read(cx).asking, Some(Asking::Quit));
+        // While something arrives, staying is the better answer.
+        let asking = &self.plop.read(cx).asking;
+        let safest = matches!(asking, Some(Asking::Quit | Asking::Install));
         v_flex()
             .gap(px(14.))
             .children(
@@ -287,6 +288,20 @@ impl Render for Ask {
                 "Keep running",
                 "Quit anyway",
                 |this, cx| this.plop.update(cx, Plop::quit),
+                cx,
+            ))
+            .into_any_element(),
+            Some(Asking::Install) => question(
+                "Something is still on its way",
+                "If Plop updates now, it stops and goes on right after. Otherwise the update waits for a quiet moment.",
+            )
+            .child(self.buttons(
+                "Update later",
+                "Install now",
+                |this, cx| {
+                    this.close(cx);
+                    this.plop.update(cx, Plop::install_update);
+                },
                 cx,
             ))
             .into_any_element(),

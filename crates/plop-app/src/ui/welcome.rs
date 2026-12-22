@@ -50,7 +50,8 @@ pub struct Welcome {
 
 impl Welcome {
     pub fn new(plop: Entity<Plop>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let server = plop.read(cx).profile.server.clone();
+        let server = plop.read(cx).server();
+        let shows_server = server != plop.read(cx).profile.server;
         let device = std::env::var("COMPUTERNAME").unwrap_or_default();
         let mut field = |value: String, secret: bool| {
             cx.new(|cx| {
@@ -84,7 +85,7 @@ impl Welcome {
             code,
             device,
             server,
-            shows_server: false,
+            shows_server,
             busy: false,
             error: None,
             _subscriptions: subscriptions,

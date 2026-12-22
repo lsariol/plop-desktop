@@ -14,6 +14,10 @@ use windows::Win32::System::Threading::{
     TerminateProcess,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::WindowsAndMessaging::{
+    MB_ICONWARNING, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+};
+use windows::core::HSTRING;
 
 /// Keeps other programs' window hooks out of this process. Some overlays, such as a sound
 /// driver's, hold on to the graphics card and make every opened window leak about 40 MB.
@@ -60,6 +64,20 @@ pub fn idle_time() -> Duration {
     }
     // Both count milliseconds since Windows started and begin again after 49 days.
     Duration::from_millis(now.wrapping_sub(last.dwTime).into())
+}
+
+/// Says something in a plain window of Windows' own, for when Plop can't draw one. It waits
+/// until the person has closed it.
+pub fn tell_plainly(title: &str, words: &str) {
+    // SAFETY: both texts end in a zero.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(words),
+            &HSTRING::from(title),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        );
+    }
 }
 
 static ON_CRASH: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();

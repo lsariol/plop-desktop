@@ -24,6 +24,8 @@ pub struct Preferences {
     pub set_up: bool,
     /// The person was told that closing the window keeps Plop running.
     pub told_about_tray: bool,
+    /// The server this PC was last signed in to.
+    pub server: Option<String>,
     pub window: Option<Placement>,
 }
 
@@ -34,6 +36,7 @@ impl Default for Preferences {
             notifications: true,
             set_up: false,
             told_about_tray: false,
+            server: None,
             window: None,
         }
     }
@@ -99,6 +102,7 @@ mod tests {
         let changed = Preferences {
             on_close: OnClose::Quit,
             notifications: false,
+            server: Some("https://plop.example".into()),
             ..Preferences::default()
         };
         changed.save(&folder).unwrap();
