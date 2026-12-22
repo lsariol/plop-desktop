@@ -211,6 +211,8 @@ async fn a_stop_before_the_move_is_finished_later() {
     let waiting = |t: &plop_core::Transfer| t.state == TransferState::Saving && t.trouble.is_some();
     let stuck = desk.until_transfer(&id, "trouble", waiting).await;
     assert_eq!(stuck.folder, None, "nothing is shown before it's there");
+    let decline = desk.engine().run(Command::Decline { transfer: id }).await;
+    assert!(decline.is_err(), "it's too late for that");
     desk.stop();
     std::fs::remove_file(&in_the_way).unwrap();
     desk.start();
@@ -839,4 +841,118 @@ async fn a_lost_report_is_made_again() {
     phone.upload(&parcel, [1]);
     phone.complete(&parcel);
     desk.until_state(&parcel.id, TransferState::Delivered).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_database_error_is_waited_out() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let give_back = desk.take_table("pieces");
+    let id = phone.send(&phone.pack(&desk, None, &[("a.txt", b"content")]));
+    until(|| server.count(&format!("GET transfers/{id}")) >= 8).await;
+    let shown = |t: &plop_core::Transfer| t.trouble.is_some();
+    desk.until_transfer(&id, "saying so", shown).await;
+    give_back();
+    let done = desk.until_state(&id, TransferState::Delivered).await;
+    assert_eq!(read(&done.folder.unwrap(), "a.txt"), b"content");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn news_during_a_database_error_isnt_lost() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let give_back = desk.take_table("transfers");
+    let ids = [1, 2].map(|n| phone.send(&phone.pack(&desk, None, &[("a.txt", &[n])])));
+    // The desk hears of them while it can't look anything up.
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    give_back();
+    for id in ids {
+        desk.until_state(&id, TransferState::Delivered).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn catching_up_is_tried_until_it_works() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    desk.stop();
+    let id = phone.send(&phone.pack(&desk, Some("hello"), &[]));
+    let mut asked = 0;
+    server.judge(move |request| {
+        asked += u32::from(request.starts_with("GET transfers?"));
+        match request.starts_with("GET transfers?") && asked <= 6 {
+            true => Verdict::Refuse(400, "invalid_request"),
+            false => Verdict::Pass,
+        }
+    });
+    desk.start();
+    desk.until_state(&id, TransferState::Delivered).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trouble_with_pairing_doesnt_hold_up_transfers() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    desk.stop();
+    let id = phone.send(&phone.pack(&desk, Some("hello"), &[]));
+    server.judge(|request| match request.starts_with("GET pairings/") {
+        true => Verdict::Refuse(400, "invalid_request"),
+        false => Verdict::Pass,
+    });
+    desk.start();
+    desk.until_state(&id, TransferState::Delivered).await;
+}
+
+/// Secrets where retiring an old key takes a while.
+struct SlowToRetire {
+    secrets: plop_core::MemorySecrets,
+    retiring: AtomicBool,
+}
+
+impl plop_core::SecretStore for SlowToRetire {
+    fn load(&self, name: &str) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, String> {
+        self.secrets.load(name)
+    }
+
+    fn save(&self, name: &str, secret: &[u8]) -> Result<(), String> {
+        let before = self.load(name)?.map_or(0, |s| s.len());
+        if name == "keys" && secret.len() < before {
+            self.retiring.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        self.secrets.save(name, secret)
+    }
+
+    fn delete(&self, name: &str) -> Result<(), String> {
+        self.secrets.delete(name)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn retiring_a_key_never_takes_a_newer_one_along() {
+    let server = FakeServer::start().await;
+    let secrets = Arc::new(SlowToRetire {
+        secrets: plop_core::MemorySecrets::default(),
+        retiring: AtomicBool::new(false),
+    });
+    let mut desk = Desk::with(|o| o.secrets = secrets.clone());
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    // An open transfer keeps the old key alive until it's canceled.
+    let open = phone.pack(&desk, Some("sealed to the old key"), &[]);
+    phone.create(&open);
+    desk.until_state(&open.id, TransferState::Receiving).await;
+    desk.run(Command::ReplaceKey).await;
+    server.end_transfer(&open.id, "canceled", None);
+    desk.until_state(&open.id, TransferState::Canceled).await;
+    server.cut_events();
+    // Waiting with Tokio's own timers would stop while a secret is being saved.
+    while !secrets.retiring.load(Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    desk.run(Command::ReplaceKey).await;
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(desk.identity().key_no(), 3);
+    let id = phone.send(&phone.pack(&desk, Some("sealed to the newest key"), &[]));
+    desk.until_state(&id, TransferState::Delivered).await;
 }

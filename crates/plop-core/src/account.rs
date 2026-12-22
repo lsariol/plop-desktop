@@ -118,15 +118,13 @@ impl Session {
     }
 
     pub fn set_online(&self, core: &Core, device: Id, online: bool) {
-        {
-            let mut known = self.known();
-            if online {
-                known.online.insert(device);
-            } else {
-                known.online.remove(&device);
-            }
+        let mut known = self.known();
+        if online {
+            known.online.insert(device);
+        } else {
+            known.online.remove(&device);
         }
-        devices::show(core, self);
+        devices::show(core, self, &known);
     }
 
     /// Signs a statement about another device.

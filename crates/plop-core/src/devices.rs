@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use plop_protocol::{Id, Statement, StatementKind, trust};
 
-use crate::account::{Session, end_later};
+use crate::account::{Known, Session, end_later};
 use crate::api::DeviceState;
 use crate::engine::Core;
 use crate::error::{Error, Result};
@@ -87,6 +87,8 @@ fn is_waiting(device: &KnownDevice) -> bool {
 
 /// Works out trust again from everything recorded, and tells about what changed.
 pub(crate) fn recompute(core: &Core, session: &Session) -> Result<()> {
+    // Held all along, so an older result never follows a newer one.
+    let mut known = session.known();
     let devices = core.store.devices()?;
     let statements = core.store.statements()?;
     let new = trust(&session.account, session.me, &statements);
@@ -94,15 +96,12 @@ pub(crate) fn recompute(core: &Core, session: &Session) -> Result<()> {
     core.store.set_trusted(&trusted)?;
 
     let notices = changes(session.me, &devices, &statements, &new.trusted);
-    let changed = {
-        let mut known = session.known();
-        let changed = known.trust != new;
-        known.devices = devices;
-        known.statements = statements;
-        known.trust = new;
-        changed
-    };
-    show(core, session);
+    let changed = known.trust != new;
+    known.devices = devices;
+    known.statements = statements;
+    known.trust = new;
+    show(core, session, &known);
+    drop(known);
     for notice in notices {
         core.tell(notice);
     }
@@ -158,30 +157,27 @@ fn changes(
 }
 
 /// Shows the devices as they're known now.
-pub(crate) fn show(core: &Core, session: &Session) {
-    let devices = {
-        let known = session.known();
-        let shown = known.devices.iter().filter(|d| {
-            let trusted = known.trust.trusted.contains(&d.id);
-            trusted || d.listed && d.state != DeviceState::Revoked
-        });
-        shown
-            .map(|d| Device {
-                id: d.id,
-                name: d.name.clone(),
-                kind: d.kind.clone(),
-                platform: d.platform.clone(),
-                this_device: d.id == session.me,
-                trusted: known.trust.trusted.contains(&d.id),
-                waiting: is_waiting(d),
-                online: known.online.contains(&d.id),
-                can_receive: d.capabilities.receive,
-                keys_refused: d.keys_refused,
-                approved_by: approvers(&known.statements, &known.trust.trusted, &d.id),
-                last_seen_at: d.last_seen_at,
-            })
-            .collect()
-    };
+pub(crate) fn show(core: &Core, session: &Session, known: &Known) {
+    let shown = known.devices.iter().filter(|d| {
+        let trusted = known.trust.trusted.contains(&d.id);
+        trusted || d.listed && d.state != DeviceState::Revoked
+    });
+    let devices = shown
+        .map(|d| Device {
+            id: d.id,
+            name: d.name.clone(),
+            kind: d.kind.clone(),
+            platform: d.platform.clone(),
+            this_device: d.id == session.me,
+            trusted: known.trust.trusted.contains(&d.id),
+            waiting: is_waiting(d),
+            online: known.online.contains(&d.id),
+            can_receive: d.capabilities.receive,
+            keys_refused: d.keys_refused,
+            approved_by: approvers(&known.statements, &known.trust.trusted, &d.id),
+            last_seen_at: d.last_seen_at,
+        })
+        .collect();
     core.emit(Event::Devices(devices));
 }
 
@@ -296,18 +292,21 @@ pub(crate) async fn replace_key(core: &Arc<Core>) -> Result<()> {
     published
 }
 
-/// Erases encryption keys older than any an unfinished transfer needs.
-pub(crate) fn retire_keys(
+/// Erases encryption keys older than any an unfinished transfer needs. `published` is the key the
+/// server gave others before it was asked which transfers are unfinished.
+pub(crate) async fn retire_keys(
     core: &Core,
     session: &Session,
+    published: Option<u64>,
     in_use: impl Iterator<Item = u64>,
 ) -> Result<()> {
-    let keys = session.keys();
-    if !keys.has_old() {
+    if !session.keys().has_old() {
         return Ok(());
     }
+    // Held from reading the keys to saving them, so one that's being made isn't erased.
+    let _signing = core.signing.lock().await;
+    let keys = session.keys();
     // Only once the server hands out the new key can no new transfer use the old one.
-    let published = session.device(&session.me).map(|d| d.keys.key_no);
     if published != Some(keys.current().key_no()) {
         return Ok(());
     }

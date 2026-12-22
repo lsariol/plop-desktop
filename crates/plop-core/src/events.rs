@@ -30,6 +30,8 @@ const MAX_MESSAGE: usize = 256 << 10;
 pub(crate) struct Work {
     pending: Mutex<Pending>,
     wake: Notify,
+    /// The server can be reached again, so there's no use in waiting before the next try.
+    connected: Notify,
 }
 
 #[derive(Default)]
@@ -52,6 +54,7 @@ impl Work {
         self.add(|p| {
             (p.devices, p.pairing, p.account, p.all_transfers) = (true, true, true, true);
         });
+        self.connected.notify_one();
     }
 
     pub fn devices(&self) {
@@ -62,89 +65,84 @@ impl Work {
         self.add(|p| p.transfers.push((id, state)));
     }
 
-    /// Gives up until something changes again.
-    fn clear(&self) {
-        *lock(&self.pending) = Pending::default();
-    }
-
     pub fn pairing(&self) {
         self.add(|p| (p.devices, p.pairing) = (true, true));
     }
 }
 
-/// How often work the server refuses is tried before waiting for the next change.
-const TRIES: u32 = 3;
-
-/// Does the pending work, for as long as the session lasts.
+/// Does the pending work, for as long as the session lasts. What fails is tried until it works:
+/// it may be the only word of a transfer.
 pub(crate) async fn work(core: Arc<Core>, session: Arc<Session>) {
     let mut backoff = Backoff::new(&core.options.timing);
     loop {
         session.work.wake.notified().await;
-        let mut tries = 0;
         while let Err(error) = work_once(&core, &session).await {
             if session.ended_by(&core, &error) {
                 return;
             }
             tracing::warn!(err = %error, "couldn't catch up with the server");
-            tries += 1;
-            if tries >= TRIES && !error.is_temporary() {
-                session.work.clear();
-                break;
+            tokio::select! {
+                () = tokio::time::sleep(backoff.next()) => {}
+                () = session.work.connected.notified() => {}
             }
-            tokio::time::sleep(backoff.next()).await;
         }
         backoff.reset();
     }
 }
 
-/// Puts work back when it fails, so the next try does it again.
+/// Does each kind of work, whether or not another one fails, and puts back what failed. Returns
+/// the first error.
 async fn work_once(core: &Arc<Core>, session: &Arc<Session>) -> Result<()> {
+    let pending = &session.work.pending;
+    let mut result = Ok(());
     let (devices, pairing) = {
-        let mut pending = lock(&session.work.pending);
+        let mut pending = lock(pending);
         (
             std::mem::take(&mut pending.devices),
             std::mem::take(&mut pending.pairing),
         )
     };
     if devices || pairing {
-        let introduce = async {
-            devices::refresh(core, session).await?;
-            if pairing {
-                pairing::refresh(core, session).await?;
-            }
-            Ok::<(), Error>(())
-        };
-        introduce.await.inspect_err(|_| {
-            let mut pending = lock(&session.work.pending);
-            pending.devices |= devices;
+        // Everything else relies on knowing whom to trust.
+        devices::refresh(core, session).await.inspect_err(|_| {
+            let mut pending = lock(pending);
+            pending.devices = true;
             pending.pairing |= pairing;
         })?;
+    }
+    if pairing {
+        result = pairing::refresh(core, session)
+            .await
+            .inspect_err(|_| lock(pending).pairing = true);
+    }
+    if devices || pairing {
         devices::announce_waiting(core, session);
     }
     if !session.is_trusted() {
-        return Ok(());
+        return result;
     }
-    let (all, changed) = {
-        let mut pending = lock(&session.work.pending);
-        (
-            std::mem::take(&mut pending.all_transfers),
-            std::mem::take(&mut pending.transfers),
-        )
-    };
-    if all {
-        transfers::catch_up(core, session)
+    if std::mem::take(&mut lock(pending).all_transfers) {
+        let caught_up = transfers::catch_up(core, session)
             .await
-            .inspect_err(|_| lock(&session.work.pending).all_transfers = true)?;
+            .inspect_err(|_| lock(pending).all_transfers = true);
+        result = result.and(caught_up);
     }
-    for (id, state) in changed {
-        transfers::changed(core, session, id, state)?;
+    let mut changed = std::mem::take(&mut lock(pending).transfers).into_iter();
+    while let Some((id, state)) = changed.next() {
+        if let Err(error) = transfers::changed(core, session, id, state) {
+            let left = std::iter::once((id, state)).chain(changed);
+            lock(pending).transfers.splice(..0, left);
+            result = result.and(Err(error));
+            break;
+        }
     }
-    if std::mem::take(&mut lock(&session.work.pending).account) {
-        account::check_password(core, session)
+    if std::mem::take(&mut lock(pending).account) {
+        let checked = account::check_password(core, session)
             .await
-            .inspect_err(|_| lock(&session.work.pending).account = true)?;
+            .inspect_err(|_| lock(pending).account = true);
+        result = result.and(checked);
     }
-    Ok(())
+    result
 }
 
 /// Why a connection ended.

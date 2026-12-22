@@ -19,8 +19,8 @@ use crate::events::retry_after;
 use crate::view::{Direction, Event, Notice, TransferState, Trouble};
 use crate::{receive, send};
 
-/// After this many errors in a row a transfer waits for news instead of trying by itself.
-const MANY: u32 = 5;
+/// How often a transfer may be looked at again at once, before waiting in between.
+const LOOKS_AT_ONCE: u32 = 5;
 /// How often a received file may disappear before the transfer fails.
 const DISAPPEARANCES: u32 = 3;
 /// How many chunks of one transfer move at once, if the budget for all of them allows.
@@ -164,7 +164,7 @@ async fn run(
 ) {
     let mut backoff = Backoff::new(&core.options.timing);
     let mut checked = false;
-    let (mut progress, mut errors, mut changes, mut vanished) = (0, 0, 0, 0);
+    let (mut progress, mut changes, mut vanished) = (0, 0, 0);
     loop {
         hint.mark_unchanged();
         let ended = match direction {
@@ -177,7 +177,7 @@ async fn run(
         let done = core.store.transfer(&id).ok().flatten();
         let done = done.map_or(0, |t| t.view.done_bytes);
         if done > progress {
-            (progress, errors) = (done, 0);
+            progress = done;
             backoff.reset();
         }
         let stop = match stop {
@@ -202,7 +202,7 @@ async fn run(
             // Looking again at once is right a few times, but never forever.
             Stop::Changed | Stop::Failed(_) | Stop::Vanished(_) => {
                 changes += 1;
-                if changes % MANY == 0 {
+                if changes % LOOKS_AT_ONCE == 0 {
                     tokio::time::sleep(backoff.next()).await;
                 }
                 continue;
@@ -214,12 +214,13 @@ async fn run(
                 if session.ended_by(&core, &error) {
                     break;
                 }
-                errors += 1;
-                let again = (errors < MANY).then(|| backoff.next());
                 let trouble = Trouble::Other {
                     message: error.to_string(),
                 };
-                (trouble, again.max(retry_after(&error)))
+                (
+                    trouble,
+                    Some(backoff.next().max(retry_after(&error).unwrap_or_default())),
+                )
             }
         };
         let trouble = match (direction, trouble) {
@@ -358,9 +359,8 @@ impl<'a> Progress<'a> {
 
 /// Lines up what's unfinished here with what's unfinished on the server.
 pub(crate) async fn catch_up(core: &Arc<Core>, session: &Arc<Session>) -> Result<()> {
+    let published = session.device(&session.me).map(|d| d.keys.key_no);
     let listed = session.api.unfinished_transfers().await?;
-    let used = listed.iter().filter(|t| t.destination_id == session.me);
-    retire_keys(core, session, used.map(|t| t.key_no))?;
     // Unfinished ones go first, in the order they began; news about them is in the API.
     for (id, direction) in core.store.unsettled_transfers()? {
         if !session.transfers.hint(&id, None) {
@@ -371,7 +371,8 @@ pub(crate) async fn catch_up(core: &Arc<Core>, session: &Arc<Session>) -> Result
     for transfer in listed.iter().rev() {
         changed(core, session, transfer.id, transfer.state)?;
     }
-    Ok(())
+    let used = listed.iter().filter(|t| t.destination_id == session.me);
+    retire_keys(core, session, published, used.map(|t| t.key_no)).await
 }
 
 /// Starts work on a transfer the server says is new or changed, if there's any to do.
@@ -443,38 +444,41 @@ pub(crate) async fn send_again(core: &Arc<Core>, transfer: Id) -> Result<Id> {
 }
 
 pub(crate) async fn cancel(core: &Arc<Core>, transfer: Id) -> Result<()> {
-    let state = TransferState::Canceled;
-    end_by_person(core, transfer, Direction::Outgoing, state).await
+    let session = core.session()?;
+    find(core, &transfer, Direction::Outgoing)?;
+    let ended = core
+        .store
+        .finish(&transfer, TransferState::Canceled, None)?;
+    end_by_person(core, &session, transfer, Direction::Outgoing, ended).await
 }
 
+/// Moving files into place isn't interrupted halfway: once that began, it's delivered.
 pub(crate) async fn decline(core: &Arc<Core>, transfer: Id) -> Result<()> {
-    let state = TransferState::Declined;
-    end_by_person(core, transfer, Direction::Incoming, state).await
+    let session = core.session()?;
+    find(core, &transfer, Direction::Incoming)?;
+    let (receiving, declined) = (TransferState::Receiving, TransferState::Declined);
+    let ended = core.store.advance(&transfer, receiving, declined)?;
+    end_by_person(core, &session, transfer, Direction::Incoming, ended).await
 }
 
-/// Ends a transfer here, then goes on until the server knows.
+/// Goes on until the server knows that a transfer `ended` here.
 async fn end_by_person(
     core: &Arc<Core>,
+    session: &Arc<Session>,
     id: Id,
     direction: Direction,
-    state: TransferState,
+    ended: bool,
 ) -> Result<()> {
-    let known = find(core, &id, direction)?;
-    let session = core.session()?;
-    // Moving files into place isn't interrupted halfway: once that began, it's delivered.
-    let is_over = known.view.state.is_finished() || known.view.state == TransferState::Saving;
-    let ended = !is_over && core.store.finish(&id, state, None)?;
-    // Recorded first, so work that starts from here on already knows.
+    if !ended {
+        return Err(Error::refused(
+            "It's too late: the transfer is already over.",
+        ));
+    }
+    // It's recorded, so work that starts from here on already knows.
     session.transfers.stop(&id).await;
     core.show(&id)?;
-    Transfers::start(core, &session, id, direction);
-    if ended {
-        Ok(())
-    } else {
-        Err(Error::refused(
-            "It's too late: the transfer is already over.",
-        ))
-    }
+    Transfers::start(core, session, id, direction);
+    Ok(())
 }
 
 pub(crate) fn retry(core: &Arc<Core>, transfer: Id) -> Result<()> {
