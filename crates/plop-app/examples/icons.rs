@@ -35,7 +35,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// The drawing made for a size in pixels.
 fn drawing(size: u32) -> &'static str {
-    if size < 24 {
+    if size <= 24 {
         include_str!("../assets/icon/plop-small.svg")
     } else {
         include_str!("../assets/icon/plop.svg")
