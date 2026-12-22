@@ -41,7 +41,8 @@ if (-not $NoBuild) {
 # then Plop wouldn't start there.
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (Test-Path $vswhere) {
-    $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
+    # -all also finds an installation that its setup calls incomplete.
+    $dumpbin = & $vswhere -all -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -Last 1
 }
 if (-not $dumpbin) { Stop-Packaging "dumpbin.exe not found. Install Visual Studio's C++ build tools." }
 $dlls = & $dumpbin /nologo /dependents "target\release\plop.exe" |
