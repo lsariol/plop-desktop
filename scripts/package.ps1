@@ -49,9 +49,10 @@ $dlls = & $dumpbin /nologo /dependents "target\release\plop.exe" |
     ForEach-Object { if ($_ -match '^\s+(\S+\.dll)$') { $Matches[1] } }
 if (-not $dlls) { Stop-Packaging "dumpbin didn't say which DLLs plop.exe needs." }
 $foreign = $dlls | Where-Object {
-    $file = Get-Item (Join-Path $env:SystemRoot "System32\$_") -ErrorAction SilentlyContinue
+    $file = Join-Path $env:SystemRoot "System32\$_"
     # Names that start this way are Windows' own, and stand for other files.
-    $_ -notlike 'api-ms-win-*' -and $file.VersionInfo.ProductName -notmatch 'Windows'
+    $_ -notlike 'api-ms-win-*' -and
+        -not ((Test-Path $file) -and (Get-AuthenticodeSignature $file).IsOSBinary)
 }
 if ($foreign) { Stop-Packaging "plop.exe needs $($foreign -join ', '), which isn't part of Windows. Link it statically; see .cargo/config.toml." }
 
