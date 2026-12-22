@@ -119,6 +119,13 @@ This draws every state of the window, in the light, dark and contrast themes, in
 cargo test -p plop-app pictures -- --ignored
 ```
 
+This shows real notifications and presses their buttons, under a name of its own. It takes over the
+screen for about a minute, so leave the PC alone meanwhile:
+
+```powershell
+cargo run -p plop-os --example notifications
+```
+
 This builds the installer and the update files into `.dev\releases`. It says which tools it needs
 and how to install them:
 
