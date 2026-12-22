@@ -1,0 +1,558 @@
+//! Signing in and out, adding and removing devices, and the event connection.
+
+mod common;
+
+use std::time::Duration;
+
+use common::{Desk, Phone, join_by_link, until};
+use plop_core::{
+    Account, Command, ComparisonEnd, Connection, Engine, Id, Notice, Problem, ProblemKind, Reply,
+    SignedOut, Snapshot, TransferState,
+};
+use plop_fake::{DeviceState, FakeServer, INVITE, Verdict};
+use plop_protocol::{Identity, KeyStatement, Statement, StatementKind};
+use serde_json::json;
+
+fn is_signed_out(why: Option<SignedOut>) -> impl Fn(&Snapshot) -> bool {
+    move |s| s.account == Account::SignedOut { why }
+}
+
+fn trusts(id: Id) -> impl Fn(&Snapshot) -> bool {
+    move |s| s.devices.iter().any(|d| d.id == id && d.trusted)
+}
+
+fn sign_in(server: &FakeServer, password: &str) -> Command {
+    Command::SignIn {
+        server: server.url.clone(),
+        username: "someone".into(),
+        password: password.into(),
+        device_name: "Desk".into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_out_and_in_stays_the_same_trusted_device() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let (_, me) = desk.account();
+    desk.run(Command::SignOut).await;
+    desk.until("being signed out", is_signed_out(None)).await;
+    assert!(desk.snapshot().devices.is_empty());
+    desk.stop();
+    desk.start();
+    desk.until("still being signed out", is_signed_out(None))
+        .await;
+
+    let wrong = desk.engine().run(sign_in(&server, "wrong")).await;
+    let kind = ProblemKind::Server("forbidden".into());
+    assert_eq!(wrong.unwrap_err().kind, kind);
+    desk.run(sign_in(&server, "password")).await;
+    desk.until_online().await;
+    assert_eq!(desk.account().1, me);
+    assert!(matches!(desk.snapshot().account, Account::Ready(_)));
+    desk.until("trusting the phone", trusts(phone.id)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scanned_code_introduces_two_devices() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    one.run(Command::Invite).await;
+    let invite = one.snapshot().invite.unwrap();
+    assert_eq!(invite.code.0.len(), 9);
+    join_by_link(&mut one, &mut two).await;
+    let new = two.account().1;
+    one.until("the code going away", |s| s.invite.is_none())
+        .await;
+    one.until_notice(
+        "a notice",
+        |n| matches!(n, Notice::Paired { device, .. } if *device == new),
+    )
+    .await;
+
+    // The first code was replaced by the one join_by_link used.
+    let mut third = Desk::new();
+    let link = invite.link;
+    let device_name = "Third".into();
+    let join = Command::JoinLink { link, device_name };
+    assert!(third.engine().run(join).await.is_err());
+    assert!(matches!(
+        third.snapshot().account,
+        Account::SignedOut { .. }
+    ));
+    third.stop();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_whose_device_has_other_keys_is_refused() {
+    let server = FakeServer::start().await;
+    let (mut one, two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    one.run(Command::Invite).await;
+    let link = one.snapshot().invite.unwrap().link;
+    let (account, _) = one.account();
+    // A server in between answers with keys of its own under the scanned device's ID.
+    let own: KeyStatement = Identity::generate().statement(&account);
+    let own = serde_json::to_value(own).unwrap();
+    server.alter_devices(move |answer| {
+        for device in answer["devices"].as_array_mut().unwrap() {
+            for field in ["sign_pub", "enc_pub", "key_sig"] {
+                device[field] = own[field].clone();
+            }
+        }
+    });
+    let device_name = "Second".into();
+    let join = Command::JoinLink { link, device_name };
+    let refused = two.engine().run(join).await.unwrap_err();
+    assert_eq!(refused.kind, ProblemKind::Refused);
+    assert_eq!(server.count("POST pairings/requests"), 0);
+}
+
+/// Signs a second desk in with the password, so it waits for the first one's approval.
+async fn let_wait(server: &FakeServer, one: &mut Desk, two: &mut Desk) -> Id {
+    two.run(sign_in(server, "password")).await;
+    let new = two.account().1;
+    assert!(matches!(two.snapshot().account, Account::Waiting(_)));
+    two.until_online().await;
+    one.until_notice(
+        "a notice",
+        |n| matches!(n, Notice::DeviceWaiting { device, .. } if *device == new),
+    )
+    .await;
+    new
+}
+
+async fn number(desk: &mut Desk) -> String {
+    let shown = |s: &Snapshot| s.comparison.as_ref().is_some_and(|c| c.number.is_some());
+    let snapshot = desk.until("a number", shown).await;
+    snapshot.comparison.unwrap().number.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn comparing_a_number_introduces_two_devices() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    let new = let_wait(&server, &mut one, &mut two).await;
+    one.run(Command::Compare { device: new }).await;
+    let numbers = (number(&mut one).await, number(&mut two).await);
+    assert_eq!(numbers.0, numbers.1);
+    assert!(numbers.0.len() == 7 && numbers.0.as_bytes()[3] == b' ');
+
+    one.run(Command::NumbersMatch).await;
+    assert!(!trusts(one.account().1)(&two.snapshot()));
+    two.run(Command::NumbersMatch).await;
+    let first = one.account().1;
+    two.until("trusting the first", trusts(first)).await;
+    two.until("being ready", |s| matches!(s.account, Account::Ready(_)))
+        .await;
+    one.until("trusting the second", trusts(new)).await;
+    for desk in [&mut one, &mut two] {
+        desk.until_notice("a notice", |n| matches!(n, Notice::Paired { .. }))
+            .await;
+        assert_eq!(desk.snapshot().comparison, None);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn different_numbers_turn_the_device_away() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    let new = let_wait(&server, &mut one, &mut two).await;
+    one.run(Command::Compare { device: new }).await;
+    number(&mut two).await;
+    one.run(Command::NumbersDiffer).await;
+    two.until("being removed", is_signed_out(Some(SignedOut::Removed)))
+        .await;
+    assert!(!trusts(new)(&one.snapshot()));
+
+    // It can come back, but only as another device.
+    two.run(sign_in(&server, "password")).await;
+    assert_ne!(two.account().1, new);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_swapped_nonce_is_noticed() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    let new = let_wait(&server, &mut one, &mut two).await;
+    server.alter_steps(|step| {
+        if step["step"] == "nonce_a" {
+            step["nonce"] = json!("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        }
+    });
+    one.run(Command::Compare { device: new }).await;
+    let tampered = |n: &Notice| {
+        let why = ComparisonEnd::Tampered;
+        matches!(n, Notice::ComparisonEnded { why: found, .. } if *found == why)
+    };
+    two.until_notice("the warning", tampered).await;
+    assert_eq!(two.snapshot().comparison, None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn three_attempts_are_all_there_are() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    let new = let_wait(&server, &mut one, &mut two).await;
+    let mut numbers = vec![];
+    for _ in 0..3 {
+        one.run(Command::Compare { device: new }).await;
+        numbers.push(number(&mut one).await);
+    }
+    numbers.dedup();
+    assert_eq!(numbers.len(), 3, "each attempt has new nonces");
+    let fourth = one.engine().run(Command::Compare { device: new }).await;
+    assert_eq!(fourth.unwrap_err().kind, ProblemKind::Refused);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_typed_in_waits_for_a_comparison() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    one.run(Command::Invite).await;
+    let code = one.snapshot().invite.unwrap().code;
+    two.run(Command::JoinCode {
+        server: server.url.clone(),
+        code: code.0.to_lowercase().as_str().into(),
+        device_name: "Second".into(),
+    })
+    .await;
+    assert!(matches!(two.snapshot().account, Account::Waiting(_)));
+    let new = two.account().1;
+    one.run(Command::Invite).await;
+    one.until("the waiting device", |s| {
+        s.devices.iter().any(|d| d.id == new && d.waiting)
+    })
+    .await;
+    one.run(Command::Compare { device: new }).await;
+    assert_eq!(number(&mut one).await, number(&mut two).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_a_device_asks_about_those_it_brought() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two, mut three) = (Desk::new(), Desk::new(), Desk::new());
+    one.register(&server).await;
+    join_by_link(&mut one, &mut two).await;
+    join_by_link(&mut two, &mut three).await;
+    let (second, third) = (two.account().1, three.account().1);
+    one.until("trusting the third", trusts(third)).await;
+    one.until_notice("a notice", |n| {
+        matches!(n, Notice::DeviceAdded { device, by, .. } if *device == third && *by == second)
+    })
+    .await;
+
+    let plan = one.run(Command::PlanRevoke { device: second }).await;
+    let Reply::WouldLose(lost) = plan else {
+        panic!("{plan:?}");
+    };
+    assert_eq!(lost.len(), 1);
+    assert_eq!((lost[0].id, &lost[0].approved_by), (third, &vec![second]));
+
+    let revoke = |keep: Vec<Id>, remove: Vec<Id>| Command::Revoke {
+        device: second,
+        keep,
+        remove,
+    };
+    let undecided = one.engine().run(revoke(vec![], vec![])).await;
+    assert_eq!(undecided.unwrap_err().kind, ProblemKind::Refused);
+    one.run(revoke(vec![third], vec![])).await;
+    two.until("being removed", is_signed_out(Some(SignedOut::Removed)))
+        .await;
+    let snapshot = one.snapshot();
+    assert!(trusts(third)(&snapshot) && !trusts(second)(&snapshot));
+
+    // A removed device erased its keys, so it returns as another one.
+    assert!(two.options.secrets.load("keys").unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hidden_revocation_and_a_forged_approval_change_nothing() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let removed = Phone::new(&server, &mut desk).await;
+    desk.run(Command::Revoke {
+        device: removed.id,
+        keep: vec![],
+        remove: vec![],
+    })
+    .await;
+    // The server forgets the revocation, and brings a device nobody approved.
+    let account = phone.account;
+    let intruder = Identity::generate();
+    let mut forged = Statement::sign(
+        &intruder,
+        StatementKind::Approval,
+        &account,
+        intruder.device_id(),
+        1,
+    );
+    forged.by = phone.id;
+    forged.by_sign_pub = phone.identity.sign_pub();
+    let id = server.add_device(&account, "Intruder", intruder.statement(&account), &[]);
+    server.alter_devices(move |answer| {
+        let statements = answer["statements"].as_array_mut().unwrap();
+        statements.retain(|s| s["kind"] == "approval");
+        statements.push(serde_json::to_value(&forged).unwrap());
+    });
+    server.tell(&phone.desk, json!({"type": "devices"}));
+    desk.until("the intruder", |s| s.devices.iter().any(|d| d.id == id))
+        .await;
+    let snapshot = desk.snapshot();
+    assert!(trusts(phone.id)(&snapshot));
+    assert!(!trusts(id)(&snapshot) && !trusts(removed.id)(&snapshot));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn leaving_removes_the_keys_and_keeps_the_files() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let id = phone.send(&phone.pack(&desk, Some("keep me"), &[]));
+    let done = desk.until_state(&id, TransferState::Delivered).await;
+    let (account, me) = desk.account();
+    let Reply::WouldLose(lost) = desk.run(Command::PlanLeave).await else {
+        panic!("no plan");
+    };
+    assert_eq!(lost, [], "the phone loses nobody else");
+    desk.run(Command::Leave).await;
+    assert_eq!(
+        server.device_state(&account, &me),
+        Some(DeviceState::Revoked)
+    );
+    assert!(desk.options.secrets.load("keys").unwrap().is_none());
+    assert!(desk.options.secrets.load("token").unwrap().is_none());
+    assert!(done.folder.unwrap().join("message.txt").exists());
+    assert_eq!(desk.snapshot().transfers.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_account_starts_over() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let id = phone.send(&phone.pack(&desk, Some("from before"), &[]));
+    desk.until_state(&id, TransferState::Delivered).await;
+    let before = desk.account().1;
+    let code = server.reset_account("someone");
+    // Which one it hears first, the closed connection or a refused request, is chance.
+    let is_out = |s: &Snapshot| matches!(s.account, Account::SignedOut { why: Some(_) });
+    desk.until("being signed out", is_out).await;
+
+    let reset = |code: &str| Command::ResetPassword {
+        server: server.url.clone(),
+        username: "someone".into(),
+        code: code.into(),
+        password: "new password".into(),
+        device_name: "Desk".into(),
+    };
+    let wrong = desk.engine().run(reset("wrong")).await.unwrap_err();
+    assert_eq!(wrong.kind, ProblemKind::Server("invalid_code".into()));
+    desk.run(reset(&code)).await;
+    desk.until_online().await;
+    assert!(matches!(desk.snapshot().account, Account::Ready(_)));
+    assert_ne!(desk.account().1, before);
+    let snapshot = desk.until("the list", |s| !s.devices.is_empty()).await;
+    assert_eq!(snapshot.devices.len(), 1, "nobody from before is trusted");
+    assert_eq!(snapshot.transfers.len(), 1, "the history stays");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_whose_answer_was_lost_still_starts_over() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    Phone::new(&server, &mut desk).await;
+    let before = desk.account().1;
+    desk.run(Command::SignOut).await;
+    let code = server.reset_account("someone");
+    server.judge(|request| match request {
+        "POST auth/reset" => Verdict::LoseAnswer,
+        _ => Verdict::Pass,
+    });
+    let reset = Command::ResetPassword {
+        server: server.url.clone(),
+        username: "someone".into(),
+        code: code.as_str().into(),
+        password: "new password".into(),
+        device_name: "Desk".into(),
+    };
+    let lost = desk.engine().run(reset).await.unwrap_err();
+    assert_eq!(lost.kind, ProblemKind::Offline);
+    desk.run(sign_in(&server, "new password")).await;
+    desk.until_online().await;
+    assert_ne!(desk.account().1, before);
+    let snapshot = desk.until("the list", |s| !s.devices.is_empty()).await;
+    assert_eq!(snapshot.devices.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_password_changed_elsewhere_is_told_even_later() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    join_by_link(&mut one, &mut two).await;
+    let (first, second) = (one.account().1, two.account().1);
+    until(|| server.count("GET account") >= 2).await;
+
+    two.run(Command::ChangePassword {
+        password: "second password".into(),
+    })
+    .await;
+    let is_change = |n: &Notice| matches!(n, Notice::PasswordChanged { .. });
+    let told = one.until_notice("the news", is_change).await;
+    let Notice::PasswordChanged { by, name, .. } = told else {
+        unreachable!();
+    };
+    assert_eq!((by, name.as_deref()), (Some(second), Some("Second")));
+
+    // The one that changed it doesn't hear about it, one that was away does.
+    two.stop();
+    one.run(Command::ChangePassword {
+        password: "third password".into(),
+    })
+    .await;
+    two.start();
+    let told = two.until_notice("the news", is_change).await;
+    assert!(matches!(told, Notice::PasswordChanged { by, .. } if by == Some(first)));
+    let own = |n: &Notice| matches!(n, Notice::PasswordChanged { by, .. } if *by == Some(first));
+    assert!(!one.notices.iter().any(own));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_sign_in_can_be_renewed() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let me = desk.account().1;
+    server.sign_out_all();
+    server.close_events(4002);
+    desk.until("being signed out", is_signed_out(Some(SignedOut::Expired)))
+        .await;
+    desk.run(sign_in(&server, "password")).await;
+    desk.until_online().await;
+    assert_eq!(desk.account().1, me);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_strands_nobody() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    let mut lost = false;
+    server.judge(move |request| match request {
+        "POST devices" if !std::mem::replace(&mut lost, true) => Verdict::LoseAnswer,
+        _ => Verdict::Pass,
+    });
+    desk.register(&server).await;
+    assert!(matches!(desk.snapshot().account, Account::Ready(_)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_connection_comes_back_by_itself() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::with(|o| o.timing.silence = Duration::from_millis(400));
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let is_back = |s: &Snapshot| s.connection == Connection::Online;
+    let is_away = |s: &Snapshot| matches!(s.connection, Connection::Retrying { .. });
+
+    server.cut_events();
+    desk.until("losing it", is_away).await;
+    desk.until("having it back", is_back).await;
+
+    // Silence counts as lost, and what was sent meanwhile is found afterwards.
+    server.go_silent(true);
+    let id = phone.send(&phone.pack(&desk, Some("while silent"), &[]));
+    desk.until("losing it", is_away).await;
+    server.go_silent(false);
+    desk.until_state(&id, TransferState::Delivered).await;
+
+    server.close_events(1001);
+    desk.until("losing it", is_away).await;
+    desk.until("having it back", is_back).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_connection_wins_until_asked_otherwise() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    server.close_events(4004);
+    desk.until("being replaced", |s| s.connection == Connection::Replaced)
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(desk.snapshot().connection, Connection::Replaced);
+    desk.run(Command::Connect).await;
+    desk.until_online().await;
+
+    server.close_events(4003);
+    desk.until("being too old", |s| s.connection == Connection::TooOld)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_desk_asks_nothing() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::with(|o| o.timing.poll = Duration::from_millis(50));
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let received = phone.send(&phone.pack(&desk, Some("done"), &[]));
+    desk.until_state(&received, TransferState::Delivered).await;
+    // Even one that's waiting for its destination takes no asking.
+    let sent = desk.send(phone.id, Some("waiting"), vec![]).await;
+    desk.until_state(&sent, TransferState::Sent).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = server.log().len();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(server.log()[before..], [] as [String; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mistakes_are_explained() {
+    let server = FakeServer::start().await;
+    let desk = Desk::new();
+    let try_it = async |command| -> Problem { desk.engine().run(command).await.unwrap_err() };
+    let register = |server: &str, invite: &str| Command::Register {
+        server: server.into(),
+        invite: invite.into(),
+        username: "someone".into(),
+        password: "password".into(),
+        device_name: "Desk".into(),
+    };
+    let problem = try_it(register("http://plop.example", INVITE)).await;
+    assert_eq!(problem.kind, ProblemKind::Refused);
+    let problem = try_it(register(&server.url, "wrong")).await;
+    assert_eq!(problem.kind, ProblemKind::Server("invalid_code".into()));
+    let problem = try_it(register("http://127.0.0.1:1", INVITE)).await;
+    assert_eq!(problem.kind, ProblemKind::Offline);
+    let problem = try_it(Command::Invite).await;
+    assert_eq!(problem.kind, ProblemKind::SignedOut);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn commands_can_be_given_from_outside_the_runtime() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let engine: Engine = desk.engine.take().unwrap();
+    let elsewhere = std::thread::spawn(move || {
+        // An executor that knows nothing of Tokio, like an interface's own.
+        let reply = futures_executor::block_on(engine.run(Command::PlanLeave));
+        (reply, engine)
+    });
+    let (reply, engine) = elsewhere.join().unwrap();
+    assert_eq!(reply, Ok(Reply::WouldLose(vec![])));
+    drop(engine);
+}

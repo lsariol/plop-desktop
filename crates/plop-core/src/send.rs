@@ -12,7 +12,7 @@ use plop_protocol::{
     verify_receipt,
 };
 use tokio::sync::watch;
-use tokio::task::{JoinSet, spawn_blocking};
+use tokio::task::spawn_blocking;
 
 use crate::account::Session;
 use crate::api::{Code, NewTransfer as ServerTransfer, ServerState, TransferRecord};
@@ -23,7 +23,7 @@ use crate::error::{Error, Result};
 use crate::events::retry_after;
 use crate::partial::read_at;
 use crate::store::{KnownDevice, NewTransfer, Outgoing, StoredTransfer, now};
-use crate::transfers::{AT_ONCE, Hint, Progress, Stop};
+use crate::transfers::{Hint, Moving, Progress, Stop};
 use crate::view::{Notice, TransferState, Trouble};
 
 /// Checks and records a transfer, ready to be sent.
@@ -293,6 +293,7 @@ impl Sending<'_> {
         let mut progress = Progress::new(self.core, self.id, done);
         let uploaded = self.upload_all(source, &there, &mut progress, hint).await;
         self.core.store.set_done(&self.id, progress.done)?;
+        progress.show();
         uploaded
     }
 
@@ -304,17 +305,17 @@ impl Sending<'_> {
         hint: &mut watch::Receiver<Hint>,
     ) -> Result<(), Stop> {
         let mut missing = there.missing();
-        let mut running = JoinSet::new();
+        let mut moving = Moving::new();
         loop {
-            while running.len() < AT_ONCE
+            while moving.has_room()
                 && let Some(chunk) = missing.next()
             {
                 let (core, session) = (self.core.clone(), self.session.clone());
-                running.spawn(upload_one(core, session, source.clone(), self.id, chunk));
+                moving.start(upload_one(core, session, source.clone(), self.id, chunk));
             }
             tokio::select! {
-                next = running.join_next() => match next {
-                    Some(next) => progress.add(next.expect("uploading doesn't panic")?),
+                next = moving.next() => match next {
+                    Some(size) => progress.add(size?),
                     None => return Ok(()),
                 },
                 news = hint.changed() => {

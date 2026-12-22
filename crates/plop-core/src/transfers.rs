@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use plop_protocol::Id;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::account::Session;
 use crate::api::{Code, ServerState};
@@ -22,7 +22,9 @@ use crate::{receive, send};
 /// After this many errors in a row a transfer waits for news instead of trying by itself.
 const MANY: u32 = 5;
 /// How many chunks of one transfer move at once, if the budget for all of them allows.
-pub(crate) const AT_ONCE: usize = 8;
+const AT_ONCE: usize = 8;
+/// How long the others may go on after one of them failed.
+const LAST_CHUNKS: Duration = Duration::from_secs(15);
 /// How often progress is shown.
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -81,7 +83,7 @@ fn disk_trouble(path: PathBuf, error: &std::io::Error) -> Trouble {
     }
 }
 
-/// News for a running transfer: the state the server last gave, if it said one.
+/// News for a running transfer: the last state an event gave, if there was one.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Hint {
     pub state: Option<ServerState>,
@@ -101,7 +103,9 @@ impl Transfers {
     pub fn hint(&self, id: &Id, state: Option<ServerState>) -> bool {
         match lock(&self.0).get(id) {
             Some(running) => {
-                running.hint.send_modify(|hint| hint.state = state);
+                running
+                    .hint
+                    .send_modify(|hint| hint.state = state.or(hint.state));
                 true
             }
             None => false,
@@ -110,7 +114,7 @@ impl Transfers {
 
     pub fn hint_all(&self) {
         for running in lock(&self.0).values() {
-            running.hint.send_modify(|hint| hint.state = None);
+            running.hint.send_modify(|_| {});
         }
     }
 
@@ -220,7 +224,17 @@ async fn run(
             }
         }
     }
-    lock(&session.transfers.0).remove(&id);
+    let missed = {
+        let mut running = lock(&session.transfers.0);
+        // Hints need the same lock, so this sees every one that came too late.
+        let is_news = hint.has_changed().unwrap_or(false);
+        let state = hint.borrow_and_update().state;
+        running.remove(&id);
+        state.filter(|_| is_news)
+    };
+    if let Some(state) = missed {
+        session.work.transfer(id, state);
+    }
 }
 
 fn fail(core: &Core, id: &Id, reason: &str) -> Result<()> {
@@ -229,6 +243,54 @@ fn fail(core: &Core, id: &Id, reason: &str) -> Result<()> {
         core.tell(Notice::Failed { transfer: *id });
     }
     Ok(())
+}
+
+/// The chunks of one transfer that are moving now.
+pub(crate) struct Moving<T> {
+    running: JoinSet<Result<T, Stop>>,
+    /// Why no more are started, and how long the others may take to finish.
+    stopped: Option<(Stop, tokio::time::Instant)>,
+}
+
+impl<T: Send + 'static> Moving<T> {
+    pub fn new() -> Self {
+        Self {
+            running: JoinSet::new(),
+            stopped: None,
+        }
+    }
+
+    pub fn has_room(&self) -> bool {
+        self.stopped.is_none() && self.running.len() < AT_ONCE
+    }
+
+    pub fn start(&mut self, work: impl Future<Output = Result<T, Stop>> + Send + 'static) {
+        self.running.spawn(work);
+    }
+
+    /// The next one that's done. When something temporary stops one of them, the others still
+    /// finish first: on a slow connection, what they already moved is worth keeping.
+    pub async fn next(&mut self) -> Option<Result<T, Stop>> {
+        loop {
+            let next = match &self.stopped {
+                Some((_, until)) => {
+                    let next = tokio::time::timeout_at(*until, self.running.join_next()).await;
+                    next.unwrap_or(None)
+                }
+                None => self.running.join_next().await,
+            };
+            let Some(next) = next else {
+                return self.stopped.take().map(|(stop, _)| Err(stop));
+            };
+            match next.expect("moving a chunk doesn't panic") {
+                Err(stop @ Stop::Wait(..)) => {
+                    let until = tokio::time::Instant::now() + LAST_CHUNKS;
+                    self.stopped.get_or_insert((stop, until));
+                }
+                done => return Some(done),
+            }
+        }
+    }
 }
 
 /// Shows progress now and then, not for every chunk.
@@ -259,7 +321,8 @@ impl<'a> Progress<'a> {
         }
     }
 
-    fn show(&self) {
+    /// Shows where it stands now, however recently it was shown.
+    pub fn show(&self) {
         self.core.emit(Event::Progress {
             transfer: self.id,
             done_bytes: self.done,
@@ -372,10 +435,11 @@ async fn end_by_person(
 ) -> Result<()> {
     let known = find(core, &id, direction)?;
     let session = core.session()?;
-    session.transfers.stop(&id).await;
     // Moving files into place isn't interrupted halfway: once that began, it's delivered.
     let is_over = known.view.state.is_finished() || known.view.state == TransferState::Saving;
     let ended = !is_over && core.store.finish(&id, state, None)?;
+    // Recorded first, so work that starts from here on already knows.
+    session.transfers.stop(&id).await;
     core.show(&id)?;
     Transfers::start(core, &session, id, direction);
     if ended {
