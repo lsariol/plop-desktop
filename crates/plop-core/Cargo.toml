@@ -1,0 +1,17 @@
+[package]
+name = "plop-core"
+description = "Plop's desktop engine: account, devices, sending and receiving, without an interface."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+plop-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true
