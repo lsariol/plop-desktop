@@ -796,6 +796,7 @@ async fn put_chunk(
     if !found.received.contains(&chunk) {
         found.stored.entry(chunk).or_insert(body);
     }
+    state.renew(&id);
     state.changed(&id);
     Ok(StatusCode::NO_CONTENT)
 }
@@ -854,6 +855,7 @@ async fn received(
             }
         }
     }
+    state.renew(&id);
     state.changed(&id);
     Ok(StatusCode::NO_CONTENT)
 }

@@ -550,6 +550,7 @@ async fn an_impossible_size_reserves_nothing() {
     let (server, mut desk) = start().await;
     server.set_policy(Policy {
         max_transfer_bytes: u64::MAX,
+        pending_bytes: u64::MAX,
         ..Policy::queue()
     });
     let phone = Phone::new(&server, &mut desk).await;

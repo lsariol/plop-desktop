@@ -1,6 +1,7 @@
 //! What the server knows, and the protocol's rules about changing it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::time::Duration;
 
 use axum::body::Bytes as Body;
 use jiff::{SignedDuration, Timestamp};
@@ -70,9 +71,12 @@ pub(crate) struct Transfer {
     pub result: Option<Outcome>,
     pub receipt: Option<Signature>,
     pub trailer: Option<Bytes>,
+    /// What it takes of the account's room.
+    pub reserved: u64,
     pub stored: BTreeMap<u64, Body>,
     pub received: BTreeSet<u64>,
     pub created_at: Timestamp,
+    pub ready_at: Option<Timestamp>,
     pub expires_at: Option<Timestamp>,
 }
 
@@ -105,6 +109,11 @@ pub struct Policy {
     /// None until delivered.
     pub hold_seconds: Option<i64>,
     pub max_transfer_bytes: u64,
+    /// The most that may wait here at once.
+    pub pending_bytes: u64,
+    pub pending_transfers: usize,
+    /// How long an unfinished upload may stand still.
+    pub open_idle: Duration,
 }
 
 impl Policy {
@@ -113,6 +122,9 @@ impl Policy {
             name: "queue",
             hold_seconds: Some(24 * 3600),
             max_transfer_bytes: 10 << 30,
+            pending_bytes: 1_048_576_000,
+            pending_transfers: 50,
+            open_idle: Duration::from_secs(3600),
         }
     }
 
@@ -129,6 +141,7 @@ impl Policy {
         Self {
             name: "relay",
             hold_seconds: Some(600),
+            open_idle: Duration::from_secs(600),
             ..Self::queue()
         }
     }
@@ -141,8 +154,8 @@ impl Policy {
         json!({
             "policy": self.name,
             "hold_seconds": self.hold_seconds,
-            "pending_bytes": 1_048_576_000,
-            "pending_transfers": 50,
+            "pending_bytes": self.pending_bytes,
+            "pending_transfers": self.pending_transfers,
             "max_transfer_bytes": self.max_transfer_bytes,
         })
     }
@@ -204,6 +217,7 @@ impl Transfer {
             "direct": self.new.direct,
             "route": null,
             "created_at": self.created_at,
+            "ready_at": self.ready_at,
             "expires_at": self.expires_at,
             "sealed_key": sealed.then_some(&self.new.sealed_key),
             "sealed_manifest": sealed.then_some(&self.new.sealed_manifest),
@@ -405,9 +419,6 @@ impl State {
         if policy.is_relay() && !online {
             return refuse(409, "destination_offline");
         }
-        if new.bytes > policy.max_transfer_bytes {
-            return refuse(413, "too_large");
-        }
         let route = Route {
             account,
             transfer: new.id,
@@ -420,6 +431,7 @@ impl State {
         if verify_transfer(&route, &sender_key, key, manifest, &new.signature).is_err() {
             return refuse(400, "invalid_signature");
         }
+        let reserved = self.reserve(&account, &new)?;
         let id = new.id;
         self.transfers.push(Transfer {
             new,
@@ -430,13 +442,58 @@ impl State {
             result: None,
             receipt: None,
             trailer: None,
+            reserved,
             stored: BTreeMap::new(),
             received: BTreeSet::new(),
             created_at: Timestamp::now(),
-            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
+            ready_at: None,
+            expires_at: Some(Timestamp::now() + policy.open_idle),
         });
         self.changed(&id);
         Ok(self.transfers.last().expect("just added").describe(&sender))
+    }
+
+    /// The room to set aside for a new transfer, if there's enough.
+    fn reserve(&self, account: &Id, new: &NewTransfer) -> Result<u64, Refusal> {
+        let policy = &self.policy;
+        let stays = !policy.is_relay() && !new.direct;
+        if new.bytes > policy.max_transfer_bytes || (stays && new.bytes > policy.pending_bytes) {
+            return refuse(413, "too_large");
+        }
+        let waiting = self.transfers.iter();
+        let waiting: Vec<&Transfer> = waiting
+            .filter(|t| t.account == *account && !t.is_final())
+            .collect();
+        let used: u64 = waiting.iter().map(|t| t.reserved).sum();
+        if waiting.len() >= policy.pending_transfers {
+            return match policy.is_relay() {
+                true => Err(Refusal::new(429, "buffer_full").after(2)),
+                false => refuse(429, "quota_full"),
+            };
+        }
+        if stays && used + new.bytes > policy.pending_bytes {
+            return refuse(429, "quota_full");
+        }
+        Ok(if stays { new.bytes } else { 0 })
+    }
+
+    /// Ends what waited too long, as the server's cleanup does.
+    pub fn expire_overdue(&mut self) {
+        let now = Timestamp::now();
+        let overdue = |t: &&Transfer| !t.is_final() && t.expires_at.is_some_and(|at| at <= now);
+        let overdue = self.transfers.iter().filter(overdue).map(|t| t.new.id);
+        for id in overdue.collect::<Vec<_>>() {
+            self.end_transfer(&id, "expired", None);
+        }
+    }
+
+    /// An unfinished upload that moves gets its time again.
+    pub fn renew(&mut self, id: &Id) {
+        let until = Timestamp::now() + self.policy.open_idle;
+        let found = self.transfers.iter_mut().find(|t| t.new.id == *id);
+        if let Some(transfer) = found.filter(|t| t.state == "open") {
+            transfer.expires_at = Some(until);
+        }
     }
 
     /// Finds a transfer for one of its ends.
@@ -457,6 +514,8 @@ impl State {
             }
             transfer.trailer = Some(trailer);
             transfer.state = "ready";
+            transfer.ready_at = Some(Timestamp::now());
+            transfer.reserved = transfer.stored.values().map(|c| c.len() as u64).sum();
             transfer.expires_at = hold.map(|hold| Timestamp::now() + hold);
         } else if transfer.trailer.is_none() {
             return refuse(409, "wrong_state");

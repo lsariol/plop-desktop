@@ -266,6 +266,7 @@ impl FakeServer {
         let found = state.transfers.iter_mut().find(|t| t.new.id == *id);
         let found = found.expect("it was created");
         found.stored.insert(chunk, Body::from(sealed));
+        state.renew(id);
         state.changed(id);
     }
 
@@ -325,7 +326,9 @@ impl Drop for FakeServer {
 
 impl Fake {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.expire_overdue();
+        state
     }
 
     fn account_named(&self, username: &str) -> Option<Id> {
