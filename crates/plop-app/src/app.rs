@@ -65,6 +65,23 @@ pub enum Page {
     Settings,
 }
 
+/// What File Explorer is asked to show.
+enum Shown {
+    File(PathBuf),
+    Folder(PathBuf),
+    /// A folder that isn't there any more.
+    Gone(PathBuf),
+}
+
+impl Shown {
+    fn folder(folder: PathBuf) -> Self {
+        match folder.is_dir() {
+            true => Self::Folder(folder),
+            false => Self::Gone(folder),
+        }
+    }
+}
+
 /// A question in front of everything else.
 pub enum Asking {
     /// Quitting would interrupt a transfer.
@@ -588,18 +605,18 @@ impl Plop {
 
     /// Shows a transfer's files in File Explorer. It never opens the files themselves.
     pub fn open_folder_of(&mut self, transfer: &Transfer, cx: &mut Context<Self>) {
-        if let [file] = &transfer.files[..]
-            && let Some(path) = file.path.as_deref().filter(|path| path.is_file())
-        {
-            cx.reveal_path(path);
-            return;
-        }
+        let only = match &transfer.files[..] {
+            [file] => file.path.clone(),
+            _ => None,
+        };
         // What was sent has no folder of its own: its files are wherever they were chosen.
         let first = transfer.files.first().and_then(|file| file.path.as_deref());
         let folder = transfer.folder.as_deref().or(first.and_then(Path::parent));
-        if let Some(folder) = folder.map(Path::to_owned) {
-            self.open_folder(&folder, cx);
-        }
+        let folder = folder.map(Path::to_owned);
+        self.show_in_explorer(cx, move || match only.filter(|file| file.is_file()) {
+            Some(file) => Some(Shown::File(file)),
+            None => folder.map(Shown::folder),
+        });
     }
 
     pub fn open_receive_folder(&mut self, cx: &mut Context<Self>) {
@@ -607,21 +624,34 @@ impl Plop {
             return;
         };
         let folder = snapshot.settings.receive_folder.clone();
-        // It's made when the first file arrives, but looking earlier is fine.
-        let _ = std::fs::create_dir_all(&folder);
-        self.open_folder(&folder, cx);
+        self.show_in_explorer(cx, move || {
+            // It's made when the first file arrives, but looking earlier is fine.
+            let _ = std::fs::create_dir_all(&folder);
+            Some(Shown::folder(folder))
+        });
     }
 
-    fn open_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
-        if folder.is_dir() {
-            cx.open_with_system(folder);
-        } else {
-            self.message = Some((
-                Tone::Bad,
-                format!("{} isn't there any more.", folder.display()),
-            ));
-            self.open(None, cx);
-        }
+    /// Shows what `find` finds. It may take long, since a network drive can be out of reach.
+    fn show_in_explorer(
+        &mut self,
+        cx: &mut Context<Self>,
+        find: impl FnOnce() -> Option<Shown> + Send + 'static,
+    ) {
+        let finding = cx.background_executor().spawn(async move { find() });
+        cx.spawn(async move |this, cx| {
+            let found = finding.await;
+            let _ = this.update(cx, |this, cx| match found {
+                Some(Shown::File(file)) => cx.reveal_path(&file),
+                Some(Shown::Folder(folder)) => cx.open_with_system(&folder),
+                Some(Shown::Gone(folder)) => {
+                    let words = format!("{} isn't there any more.", folder.display());
+                    this.tell(Tone::Bad, words, cx);
+                    this.open(None, cx);
+                }
+                None => {}
+            });
+        })
+        .detach();
     }
 
     /// Asks where received files should go.
