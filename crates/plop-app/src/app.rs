@@ -1210,8 +1210,11 @@ pub fn handle(window: &Window) -> isize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::{Cell, RefCell};
+
     use futures::channel::mpsc::{UnboundedSender, unbounded};
+    use futures::channel::oneshot;
     use gpui::TestAppContext;
 
     use super::*;
@@ -1242,7 +1245,7 @@ mod tests {
         (plop, asks, tell)
     }
 
-    fn everything(transfers: Vec<Transfer>) -> Event {
+    pub fn everything(transfers: Vec<Transfer>) -> Event {
         let mut snapshot = ready();
         snapshot.transfers = transfers;
         // A folder can't be made inside a file.
@@ -1252,7 +1255,7 @@ mod tests {
 
     #[gpui::test]
     fn a_code_that_ran_out_is_replaced_for_an_hour(cx: &mut TestAppContext) {
-        struct Counting(Rc<std::cell::Cell<u8>>);
+        struct Counting(Rc<Cell<u8>>);
         impl Engine for Counting {
             fn run(&self, command: Command) -> Answer {
                 if matches!(command, Command::Invite) {
@@ -1263,7 +1266,7 @@ mod tests {
         }
         let (plop, _asks, _) = started(cx);
         let (tell, events) = unbounded();
-        let made = Rc::new(std::cell::Cell::new(0));
+        let made = Rc::new(Cell::new(0));
         let invite = |expires_at| {
             Event::Invite(Some(plop_core::Invite {
                 link: plop_core::Private("https://plop.example.com/phone#1".to_owned()),
@@ -1396,9 +1399,21 @@ mod tests {
     }
 
     /// An engine that takes everything it's given to send, or refuses it.
-    struct Taking {
-        sent: Rc<std::cell::RefCell<Vec<Command>>>,
-        refuses: Rc<std::cell::Cell<bool>>,
+    #[derive(Clone, Default)]
+    pub struct Taking {
+        pub sent: Rc<RefCell<Vec<Command>>>,
+        pub refuses: Rc<Cell<bool>>,
+        /// Answers only once `let_through` is called.
+        pub is_slow: Rc<Cell<bool>>,
+        waiting: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
+    }
+
+    impl Taking {
+        pub fn let_through(&self) {
+            for waiting in self.waiting.take() {
+                waiting.send(()).unwrap();
+            }
+        }
     }
 
     impl Engine for Taking {
@@ -1409,22 +1424,108 @@ mod tests {
             } else {
                 Ok(Reply::Sending(id(50)))
             };
-            async { answer }.boxed()
+            let (go_on, waiting) = oneshot::channel();
+            match self.is_slow.get() {
+                true => self.waiting.borrow_mut().push(go_on),
+                false => go_on.send(()).unwrap(),
+            }
+            async move {
+                let _ = waiting.await;
+                answer
+            }
+            .boxed()
         }
+    }
+
+    /// A Plop that keeps its files in a folder of its own, unlike a demo, which keeps none.
+    pub struct Trial {
+        pub plop: Entity<Plop>,
+        pub engine: Taking,
+        pub tell: UnboundedSender<Event>,
+        pub folder: PathBuf,
+        _asks: UnboundedSender<Ask>,
+    }
+
+    impl Trial {
+        pub fn new(name: &str, cx: &mut TestAppContext) -> Self {
+            let folder = format!("plop-test-{name}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(folder);
+            let mut profile = Profile::find().unwrap();
+            profile.settings = folder.join("settings");
+            profile.data = folder.join("data");
+            std::fs::create_dir_all(&profile.data).unwrap();
+            let (asks, asked) = unbounded();
+            let (tell, events) = unbounded();
+            let engine = Taking::default();
+            let plop = cx.update(|cx| Plop::start(Rc::new(profile), asked, cx));
+            plop.update(cx, |plop, cx| {
+                plop.preferences.set_up = true;
+                plop.use_engine(Rc::new(engine.clone()), events, cx);
+            });
+            tell.unbounded_send(everything(vec![])).unwrap();
+            cx.run_until_parked();
+            Self {
+                plop,
+                engine,
+                tell,
+                folder,
+                _asks: asks,
+            }
+        }
+
+        /// Pretends that both windows are open.
+        pub fn show_windows(&self, cx: &mut TestAppContext) {
+            let main = cx.add_window(|_, _| gpui::Empty);
+            let quick = cx.add_window(|_, _| gpui::Empty);
+            self.plop.update(cx, |plop, _| {
+                plop.window = Some(main.into());
+                plop.quick = Some(quick.into());
+            });
+        }
+    }
+
+    impl Drop for Trial {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    #[gpui::test]
+    fn a_double_click_sends_again_once(cx: &mut TestAppContext) {
+        let trial = Trial::new("double-click", cx);
+        trial.engine.is_slow.set(true);
+        let click = |cx: &mut TestAppContext| {
+            trial.plop.update(cx, |plop, cx| plop.send_again(id(1), cx));
+            cx.run_until_parked();
+            trial.engine.sent.borrow().len()
+        };
+        assert_eq!((click(cx), click(cx)), (1, 1));
+        // However long the answer takes.
+        cx.executor().advance_clock(DOUBLE_CLICK * 2);
+        assert_eq!(click(cx), 1);
+        trial.engine.let_through();
+        cx.run_until_parked();
+        assert_eq!(click(cx), 2);
+        // And answered at once, the second click still belongs to the first.
+        trial.engine.let_through();
+        cx.executor().advance_clock(DOUBLE_CLICK);
+        cx.run_until_parked();
+        trial.engine.is_slow.set(false);
+        assert_eq!((click(cx), click(cx)), (3, 3));
+        cx.executor().advance_clock(DOUBLE_CLICK);
+        cx.run_until_parked();
+        assert_eq!(click(cx), 4);
     }
 
     #[gpui::test]
     fn a_draft_stays_until_the_engine_took_it(cx: &mut TestAppContext) {
         let (plop, _asks, _) = started(cx);
         let (tell, events) = unbounded();
-        let sent = Rc::new(std::cell::RefCell::new(vec![]));
-        let refuses = Rc::new(std::cell::Cell::new(true));
+        let engine = Taking::default();
+        let (sent, refuses) = (&engine.sent, &engine.refuses);
+        refuses.set(true);
         plop.update(cx, |plop, cx| {
-            let engine = Taking {
-                sent: sent.clone(),
-                refuses: refuses.clone(),
-            };
-            plop.use_engine(Rc::new(engine), events, cx);
+            plop.use_engine(Rc::new(engine.clone()), events, cx);
         });
         tell.unbounded_send(everything(vec![])).unwrap();
         cx.run_until_parked();

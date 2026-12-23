@@ -561,9 +561,13 @@ impl Plop {
 
 #[cfg(test)]
 mod tests {
-    use plop_core::{Direction, SignedIn, TransferState};
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use gpui::{Image, ImageFormat, TestAppContext};
+    use plop_core::SignedIn;
 
     use super::*;
+    use crate::app::tests::{Trial, everything};
     use crate::present::tests::{arrived, device, id, ready};
 
     fn file(name: &str, size: u64) -> Attached {
@@ -716,5 +720,256 @@ mod tests {
         s.transfers[0].finished_at = Some(1000);
         s.transfers[0].state = TransferState::Delivered;
         assert!(!is_needed(&outbox, &s));
+        for lost in [
+            TransferState::Failed,
+            TransferState::Expired,
+            TransferState::Declined,
+            TransferState::Canceled,
+        ] {
+            s.transfers[0].state = lost;
+            assert!(is_needed_at(&outbox, &s, 1000 + PICTURES_KEPT - 1));
+            assert!(!is_needed_at(&outbox, &s, 1000 + PICTURES_KEPT));
+        }
+        // Sent again, it's needed until that one is delivered.
+        transfer.id = id(2);
+        s.transfers.push(transfer);
+        assert!(is_needed(&outbox, &s));
+        s.transfers[1].state = TransferState::Delivered;
+        s.transfers[1].finished_at = Some(2000);
+        assert!(!is_needed(&outbox, &s));
+    }
+
+    impl Trial {
+        fn file(&self, name: &str) -> PathBuf {
+            let path = self.folder.join(name);
+            std::fs::write(&path, name).unwrap();
+            path
+        }
+
+        fn draft(&self, place: Place, cx: &mut TestAppContext, change: impl FnOnce(&mut Draft)) {
+            self.plop
+                .update(cx, |plop, cx| plop.draft(place, cx, change));
+        }
+
+        fn add(&self, place: Place, file: &Path, cx: &mut TestAppContext) {
+            let files = vec![file.to_owned()];
+            self.plop
+                .update(cx, |plop, cx| plop.add_files(place, files, cx));
+            cx.run_until_parked();
+        }
+
+        /// Pastes a picture and answers where it's kept.
+        fn paste(&self, cx: &mut TestAppContext) -> PathBuf {
+            self.plop.update(cx, |plop, cx| {
+                assert!(plop.paste(Place::Page, &picture(), cx));
+            });
+            cx.run_until_parked();
+            self.plop.update(cx, |plop, _| {
+                let files = &plop.outbox.at(Place::Page).draft.files;
+                files.last().unwrap().path.clone()
+            })
+        }
+
+        fn send(&self, place: Place, cx: &mut TestAppContext) {
+            self.plop.update(cx, |plop, cx| plop.send_draft(place, cx));
+            cx.run_until_parked();
+        }
+
+        fn show_transfers(&self, transfers: Vec<Transfer>, cx: &mut TestAppContext) {
+            self.tell.unbounded_send(everything(transfers)).unwrap();
+            cx.run_until_parked();
+        }
+
+        fn files_at(&self, place: Place, cx: &mut TestAppContext) -> Vec<String> {
+            self.plop.update(cx, |plop, _| {
+                let files = &plop.outbox.at(place).draft.files;
+                files.iter().map(|f| file_name(&f.path)).collect()
+            })
+        }
+
+        /// What the notifications about unsent drafts said.
+        fn told(&self, cx: &mut TestAppContext) -> Vec<String> {
+            let shown = self
+                .plop
+                .update(cx, |plop, _| std::mem::take(&mut plop.shown));
+            let not_sent = shown.into_iter().filter(|t| t.tag.starts_with("not-sent"));
+            not_sent.map(|t| t.body).collect()
+        }
+
+        fn saved(&self) -> Drafts {
+            Drafts::load(&self.folder.join("data"))
+        }
+    }
+
+    fn picture() -> ClipboardItem {
+        ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, b"png".to_vec()))
+    }
+
+    fn outgoing(n: u8, state: TransferState, file: &Path) -> Transfer {
+        let mut transfer = arrived(n, None, &["pasted.png"]);
+        transfer.direction = Direction::Outgoing;
+        transfer.files[0].path = Some(file.to_owned());
+        transfer.state = state;
+        let now = Timestamp::now().as_second();
+        transfer.finished_at = state.is_finished().then_some(now);
+        transfer
+    }
+
+    #[gpui::test]
+    fn a_draft_is_gone_from_the_disk_once_it_is_sent(cx: &mut TestAppContext) {
+        let trial = Trial::new("saved", cx);
+        trial.draft(Place::Page, cx, |draft| draft.text = "hi".into());
+        cx.executor().advance_clock(SAVE_AFTER);
+        cx.run_until_parked();
+        assert_eq!(trial.saved().page.text, "hi");
+        trial.send(Place::Page, cx);
+        assert_eq!(trial.engine.sent.borrow().len(), 1);
+        assert_eq!(trial.saved(), Drafts::default());
+    }
+
+    #[gpui::test]
+    fn saving_that_failed_is_tried_until_it_works(cx: &mut TestAppContext) {
+        let trial = Trial::new("save-again", cx);
+        trial.draft(Place::Page, cx, |draft| draft.text = "hi".into());
+        cx.executor().advance_clock(SAVE_AFTER);
+        cx.run_until_parked();
+        // Another program reads the file and lets nobody change it.
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(trial.folder.join("data").join("drafts.json"))
+            .unwrap();
+        trial.send(Place::Page, cx);
+        for _ in 0..3 {
+            assert_eq!(trial.saved().page.text, "hi");
+            cx.executor().advance_clock(SAVE_AGAIN);
+            cx.run_until_parked();
+        }
+        drop(open);
+        cx.executor().advance_clock(SAVE_AGAIN);
+        cx.run_until_parked();
+        assert_eq!(trial.saved(), Drafts::default());
+    }
+
+    #[gpui::test]
+    fn a_pasted_picture_stays_until_it_is_delivered(cx: &mut TestAppContext) {
+        let trial = Trial::new("pictures-kept", cx);
+        let picture = trial.paste(cx);
+        trial.send(Place::Page, cx);
+        assert!(trial.files_at(Place::Page, cx).is_empty());
+        // The engine took it, but its list doesn't have it yet.
+        trial.show_transfers(vec![], cx);
+        assert!(picture.exists());
+        let sending = |state| outgoing(50, state, &picture);
+        trial.show_transfers(vec![sending(TransferState::Sending)], cx);
+        assert!(picture.exists());
+        trial.show_transfers(vec![sending(TransferState::Failed)], cx);
+        assert!(picture.exists());
+        trial.plop.update(cx, |plop, _| {
+            assert!(plop.outbox.pictures.contains(&picture));
+        });
+        let again = outgoing(51, TransferState::Delivered, &picture);
+        trial.show_transfers(vec![sending(TransferState::Failed), again], cx);
+        assert!(!picture.exists());
+    }
+
+    #[gpui::test]
+    fn a_picture_that_is_just_being_pasted_is_not_removed(cx: &mut TestAppContext) {
+        let trial = Trial::new("pictures-added", cx);
+        let first = trial.paste(cx);
+        trial.show_transfers(vec![], cx);
+        let next = first.with_file_name("next.png");
+        trial.plop.update(cx, |plop, cx| {
+            plop.draft(Place::Page, cx, |draft| draft.files.clear());
+            assert!(plop.paste(Place::Page, &picture(), cx));
+            // It's on the disk, but the draft doesn't have it yet.
+            std::fs::write(&next, "png").unwrap();
+            plop.look_after_drafts(cx);
+            assert!(next.exists());
+        });
+        cx.run_until_parked();
+        // Nothing has it once that's done.
+        trial.show_transfers(vec![], cx);
+        assert!(!next.exists());
+        // Taken out at once, a picture goes too.
+        trial.draft(Place::Page, cx, |draft| draft.files.clear());
+        trial.show_transfers(vec![], cx);
+        let last = trial.paste(cx);
+        trial.draft(Place::Page, cx, |draft| draft.files.clear());
+        trial.show_transfers(vec![], cx);
+        assert!(!last.exists());
+    }
+
+    #[gpui::test]
+    fn files_are_checked_once_more_before_they_are_sent(cx: &mut TestAppContext) {
+        let trial = Trial::new("last-check", cx);
+        let file = trial.file("notes.txt");
+        trial.add(Place::Quick, &file, cx);
+        std::fs::remove_file(&file).unwrap();
+        // Quick Send was closed right after sending, so nobody sees what it says.
+        trial.send(Place::Quick, cx);
+        assert!(trial.engine.sent.borrow().is_empty());
+        let told = trial.told(cx);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].starts_with("notes.txt isn't there"), "{told:?}");
+        assert_eq!(trial.files_at(Place::Quick, cx), ["notes.txt"]);
+
+        trial.file("notes.txt");
+        trial.send(Place::Quick, cx);
+        assert_eq!(trial.engine.sent.borrow().len(), 1);
+        assert!(trial.told(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn a_refusal_is_told_by_a_notification_only_when_nobody_sees_it(cx: &mut TestAppContext) {
+        let trial = Trial::new("refused", cx);
+        trial.engine.refuses.set(true);
+        trial.draft(Place::Quick, cx, |draft| draft.text = "hi".into());
+        trial.draft(Place::Page, cx, |draft| draft.text = "hi".into());
+        trial.send(Place::Quick, cx);
+        let told = trial.told(cx);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].ends_with("It's still in Quick Send."), "{told:?}");
+        trial.send(Place::Page, cx);
+        assert_eq!(trial.told(cx).len(), 1);
+
+        trial.show_windows(cx);
+        trial.plop.update(cx, |plop, _| plop.page = Page::Send);
+        trial.send(Place::Quick, cx);
+        trial.send(Place::Page, cx);
+        assert!(trial.told(cx).is_empty());
+        // Another page doesn't show it.
+        trial
+            .plop
+            .update(cx, |plop, cx| plop.go_to(Page::Settings, cx));
+        trial.send(Place::Page, cx);
+        assert_eq!(trial.told(cx).len(), 1);
+    }
+
+    #[gpui::test]
+    fn files_added_while_sending_are_for_the_next_draft(cx: &mut TestAppContext) {
+        let trial = Trial::new("later", cx);
+        let (first, second) = (trial.file("first.txt"), trial.file("second.txt"));
+        for refuses in [true, false] {
+            trial.engine.refuses.set(refuses);
+            trial.engine.is_slow.set(true);
+            trial.draft(Place::Page, cx, |draft| draft.files.clear());
+            trial.add(Place::Page, &first, cx);
+            trial.plop.update(cx, |plop, _| plop.page = Page::Send);
+            trial.send(Place::Page, cx);
+            trial.add(Place::Page, &second, cx);
+            assert_eq!(trial.files_at(Place::Page, cx), ["first.txt"]);
+            trial.engine.let_through();
+            cx.run_until_parked();
+            let left: &[&str] = match refuses {
+                true => &["first.txt", "second.txt"],
+                false => &["second.txt"],
+            };
+            assert_eq!(trial.files_at(Place::Page, cx), left);
+        }
+        // What's left would be out of sight on another page.
+        trial
+            .plop
+            .update(cx, |plop, _| assert_eq!(plop.page, Page::Send));
     }
 }
