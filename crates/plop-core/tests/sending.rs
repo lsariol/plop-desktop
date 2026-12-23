@@ -2,15 +2,26 @@
 
 mod common;
 
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{Desk, Phone, noise, until};
-use plop_core::{Command, Notice, ProblemKind, Reply, TransferState, Trouble};
+use plop_core::{Command, Id, Notice, ProblemKind, Reply, Snapshot, TransferState, Trouble};
 use plop_fake::{FakeServer, Policy, Verdict};
-use plop_protocol::{Identity, Outcome};
+use plop_protocol::{Identity, Outcome, Statement, StatementKind};
 use serde_json::json;
 
 const MIB: usize = 1 << 20;
+
+fn say(to: Id, text: &str) -> Command {
+    Command::Send {
+        to,
+        text: Some(text.into()),
+        tags: vec![],
+        files: vec![],
+    }
+}
 
 async fn start() -> (FakeServer, Desk) {
     let server = FakeServer::start().await;
@@ -210,6 +221,48 @@ async fn a_delivery_without_the_destinations_signature_isnt_believed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_delivery_with_the_wrong_signature_isnt_believed() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let stranger = Identity::generate();
+    let mut sent = vec![];
+    for _ in 0..3 {
+        let id = desk.send(phone.id, Some("hello"), vec![]).await;
+        desk.until_state(&id, TransferState::Sent).await;
+        sent.push(id);
+    }
+    let (delivered, declined) = (Outcome::Delivered, Outcome::Declined);
+    let wrong = [
+        (
+            "someone else's",
+            phone.receipt_by(&stranger, &sent[0], delivered),
+        ),
+        (
+            "for a no",
+            phone.receipt_by(&phone.identity, &sent[1], declined),
+        ),
+        (
+            "for another one",
+            phone.receipt_by(&phone.identity, &sent[0], delivered),
+        ),
+    ];
+    for (id, (whose, receipt)) in sent.iter().zip(wrong) {
+        server.claim_delivery(id, receipt);
+        let doubted = desk
+            .until_transfer(id, whose, |t| t.trouble.is_some() || t.state.is_finished())
+            .await;
+        assert_eq!(doubted.trouble, Some(Trouble::UnverifiedReceipt), "{whose}");
+        assert_eq!(doubted.state, TransferState::Sent, "{whose}");
+    }
+    assert!(
+        !desk
+            .notices
+            .iter()
+            .any(|n| matches!(n, Notice::Delivered { .. }))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_changed_or_missing_file_isnt_sent_as_if_nothing_happened() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
@@ -241,6 +294,55 @@ async fn a_changed_or_missing_file_isnt_sent_as_if_nothing_happened() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_keeps_the_size_is_noticed() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    // Blocked before anything was read, only the time tells. Afterwards, the content does.
+    for (blocked, keeps_time) in [("POST transfers", false), ("PUT", true)] {
+        server.judge(move |request| match request.starts_with(blocked) {
+            true => Verdict::Refuse(503, "unavailable"),
+            false => Verdict::Pass,
+        });
+        let file = desk.file("a.txt", b"before");
+        let time = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let before = server.count(blocked);
+        let id = desk.send(phone.id, None, vec![file.clone()]).await;
+        until(|| server.count(blocked) > before).await;
+        std::fs::write(&file, b"behind").unwrap();
+        let time = match keeps_time {
+            true => time,
+            false => time + Duration::from_secs(10),
+        };
+        let changed = std::fs::File::options().write(true).open(&file).unwrap();
+        changed.set_modified(time).unwrap();
+        drop(changed);
+        server.stop_judging();
+        let failed = desk
+            .until_transfer(&id, "its end", |t| t.state != TransferState::Sending)
+            .await;
+        assert_eq!(failed.state, TransferState::Failed, "{blocked}");
+        assert_eq!(failed.reason.as_deref(), Some("file_changed"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chunk_the_server_claims_to_have_is_sent_unless_it_was_read_here() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    server.judge(|request| match request.starts_with("GET transfers/") {
+        true => Verdict::Refuse(503, "unavailable"),
+        false => Verdict::Pass,
+    });
+    let file = desk.file("a.bin", &noise(5 * MIB, 11));
+    let id = desk.send(phone.id, None, vec![file]).await;
+    until(|| server.count("GET transfers/") > 0).await;
+    server.put_chunk(&id, 0, vec![0; 100]);
+    server.stop_judging();
+    desk.until_state(&id, TransferState::Sent).await;
+    assert_eq!(server.count(&format!("PUT transfers/{id}/chunks/0")), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_destination_revoked_midway_gets_nothing_more() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
@@ -264,6 +366,58 @@ async fn a_destination_revoked_midway_gets_nothing_more() {
 
     let again = desk.engine().run(Command::SendAgain { transfer: id }).await;
     assert_eq!(again.unwrap_err().kind, ProblemKind::Refused);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_stops_when_its_destination_isnt_trusted_any_more() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    server.judge(|request| match request.starts_with("PUT") {
+        true => Verdict::Refuse(503, "unavailable"),
+        false => Verdict::Pass,
+    });
+    let file = desk.file("a.txt", b"private");
+    let id = desk.send(phone.id, None, vec![file]).await;
+    until(|| server.count("PUT") > 0).await;
+    // The server passes the revocation on, but would still take everything.
+    let revocation = Statement::sign(
+        &desk.identity(),
+        StatementKind::Revocation,
+        &phone.account,
+        phone.id,
+        2,
+    );
+    server.alter_devices(move |answer| {
+        let statements = answer["statements"].as_array_mut().unwrap();
+        statements.push(serde_json::to_value(&revocation).unwrap());
+    });
+    server.tell(&phone.desk, json!({"type": "devices"}));
+    let trusted = |s: &Snapshot| s.devices.iter().any(|d| d.id == phone.id && d.trusted);
+    desk.until("the revocation", |s| !trusted(s)).await;
+    server.stop_judging();
+    let failed = desk
+        .until_transfer(&id, "its end", |t| t.state != TransferState::Sending)
+        .await;
+    assert_eq!(failed.state, TransferState::Failed);
+    assert_eq!(failed.reason.as_deref(), Some("destination_revoked"));
+    assert_eq!(server.stored(&id), []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_sent_to_a_device_that_cant_receive() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    server.alter_devices(|answer| {
+        for device in answer["devices"].as_array_mut().unwrap() {
+            device["capabilities"]["receive"] = json!(false);
+        }
+    });
+    server.tell(&phone.desk, json!({"type": "devices"}));
+    let able = |s: &Snapshot| s.devices.iter().any(|d| d.id == phone.id && d.can_receive);
+    desk.until("the change", |s| !able(s)).await;
+    let refused = desk.engine().run(say(phone.id, "hello")).await.unwrap_err();
+    assert!(refused.message.contains("can't receive"), "{refused}");
+    assert_eq!(server.count("POST transfers"), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -513,4 +667,256 @@ async fn more_than_the_account_allows_is_refused_before_sending() {
     assert_eq!(refused.kind, ProblemKind::Refused);
     assert!(refused.message.contains("2 MB"), "{refused}");
     assert_eq!(server.count("POST transfers"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_can_never_wait_on_the_server_is_refused_before_sending() {
+    let server = FakeServer::start().await;
+    let little = |policy| Policy {
+        pending_bytes: 2 << 20,
+        ..policy
+    };
+    server.set_policy(little(Policy::queue()));
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    desk.until("the limit", |s| s.sending.most_bytes == Some(2 << 20))
+        .await;
+    let large = desk.file("large.bin", &noise(2 * MIB, 7));
+    let small = desk.file("small.bin", &noise(3 * MIB / 2, 8));
+    let send = |file: &PathBuf| Command::Send {
+        to: phone.id,
+        text: None,
+        tags: vec![],
+        files: vec![file.clone()],
+    };
+    let refused = desk.engine().run(send(&large)).await.unwrap_err();
+    assert_eq!(refused.kind, ProblemKind::Refused);
+    assert!(refused.message.contains("allows 2 MB"), "{refused}");
+    assert_eq!(server.count("POST transfers"), 0);
+
+    // Each of these fits, but they don't fit together.
+    let first = desk.send(phone.id, None, vec![small.clone()]).await;
+    desk.until_state(&first, TransferState::Sent).await;
+    let second = desk.send(phone.id, None, vec![small]).await;
+    let waiting = desk
+        .until_transfer(&second, "room", |t| t.trouble.is_some())
+        .await;
+    assert_eq!(waiting.trouble, Some(Trouble::QuotaFull));
+    phone.sign_for(&first, Outcome::Delivered);
+    desk.until_state(&second, TransferState::Sent).await;
+
+    // Nothing waits on a server that only passes things on.
+    server.set_policy(little(Policy::relay()));
+    server.tell(&phone.desk, json!({"type": "account"}));
+    desk.until("the other limit", |s| {
+        s.sending.most_bytes == Some(10 << 30)
+    })
+    .await;
+}
+
+/// Lets the server give up unfinished uploads quickly.
+fn impatient(open_idle: Duration) -> Policy {
+    Policy {
+        open_idle,
+        ..Policy::queue()
+    }
+}
+
+fn is_expired(server: &FakeServer, id: &Id) -> bool {
+    let transfer = server.transfer(id);
+    transfer.is_some_and(|t| t["state"] == "expired")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_ran_out_of_time_starts_again_by_itself() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    server.set_policy(impatient(Duration::from_secs(1)));
+    server.judge(|request| match request.ends_with("/chunks/1") {
+        true => Verdict::Refuse(503, "unavailable"),
+        false => Verdict::Pass,
+    });
+    let content = noise(5 * MIB, 12);
+    let file = desk.file("a.bin", &content);
+    let old = desk.send(phone.id, Some("look"), vec![file]).await;
+    until(|| server.stored(&old).len() == 1).await;
+    let added_at = desk.snapshot().transfers[0].added_at;
+    desk.stop();
+    until(|| is_expired(&server, &old)).await;
+    server.stop_judging();
+    desk.start();
+
+    let sent = |s: &Snapshot| s.transfers.iter().all(|t| t.state == TransferState::Sent);
+    let snapshot = desk.until("sending it again", sent).await;
+    let [new] = &snapshot.transfers[..] else {
+        panic!("it's in the list once: {:#?}", snapshot.transfers);
+    };
+    assert_ne!(new.id, old);
+    assert_eq!(new.added_at, added_at);
+    let (manifest, contents) = phone.unpack(&new.id);
+    assert_eq!(manifest.text.as_deref(), Some("look"));
+    assert_eq!(contents, [content]);
+    let trailer = &server.transfer(&old).unwrap()["sealed_trailer"];
+    assert!(trailer.is_null(), "nobody can finish receiving the old one");
+
+    let new = new.id;
+    phone.sign_for(&new, Outcome::Delivered);
+    desk.until_state(&new, TransferState::Delivered).await;
+    desk.until_notice("a notice", |n| *n == Notice::Delivered { transfer: new })
+        .await;
+    assert!(
+        !desk
+            .notices
+            .iter()
+            .any(|n| matches!(n, Notice::Failed { .. }))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_destination_could_have_received_never_starts_again() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    server.set_policy(Policy {
+        hold_seconds: Some(1),
+        ..Policy::queue()
+    });
+    let mut is_complete = false;
+    server.judge(move |request| {
+        if request.ends_with("/complete") && !is_complete {
+            is_complete = true;
+            return Verdict::LoseAnswer;
+        }
+        match is_complete {
+            true => Verdict::Refuse(503, "unavailable"),
+            false => Verdict::Pass,
+        }
+    });
+    let id = desk.send(phone.id, Some("once"), vec![]).await;
+    until(|| is_expired(&server, &id)).await;
+    assert_eq!(desk.snapshot().transfers[0].state, TransferState::Sending);
+    server.stop_judging();
+    let ended = desk.until_state(&id, TransferState::Expired).await;
+    assert_eq!(ended.reason, None);
+    assert_eq!(desk.snapshot().transfers.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_starts_again_only_once_its_file_can_be_read() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    server.set_policy(impatient(Duration::from_millis(300)));
+    let file = desk.file("a.txt", b"content");
+    let away = desk.folder.0.join("away.txt");
+    for is_missing in [true, false] {
+        server.judge(|request| match request.starts_with("PUT") {
+            true => Verdict::Refuse(503, "unavailable"),
+            false => Verdict::Pass,
+        });
+        let lock = std::fs::File::open(&file).unwrap();
+        if !is_missing {
+            // It can still be opened, but not read.
+            lock.lock().unwrap();
+        }
+        let old = desk.send(phone.id, None, vec![file.clone()]).await;
+        let (trouble, give_back): (_, Box<dyn FnOnce()>) = match is_missing {
+            true => {
+                drop(lock);
+                until(|| server.count("PUT") > 0).await;
+                std::fs::rename(&file, &away).unwrap();
+                let back = || std::fs::rename(&away, &file).unwrap();
+                (Trouble::FileMissing { path: file.clone() }, Box::new(back))
+            }
+            false => {
+                let locked = Trouble::FileLocked { path: file.clone() };
+                (locked, Box::new(move || lock.unlock().unwrap()))
+            }
+        };
+        until(|| is_expired(&server, &old)).await;
+        server.stop_judging();
+        desk.until("the trouble", |s| {
+            s.transfers[0].trouble.as_ref() == Some(&trouble)
+        })
+        .await;
+        // Several times as long as the server waits.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let waiting = desk.snapshot().transfers.remove(0);
+        assert_eq!((waiting.id, waiting.state), (old, TransferState::Sending));
+        assert_eq!(waiting.trouble, Some(trouble));
+
+        give_back();
+        let sent = |s: &Snapshot| s.transfers[0].state == TransferState::Sent;
+        let new = desk.until("sending it", sent).await.transfers.remove(0);
+        assert_ne!(new.id, old);
+        assert_eq!(phone.unpack(&new.id).1, [b"content"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_never_gets_through_is_given_up_in_the_end() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    server.set_policy(impatient(Duration::from_millis(100)));
+    server.judge(|request| match request.starts_with("PUT") {
+        true => Verdict::Refuse(503, "unavailable"),
+        false => Verdict::Pass,
+    });
+    let file = desk.file("a.txt", b"content");
+    desk.send(phone.id, None, vec![file]).await;
+    let over = |s: &Snapshot| s.transfers[0].state.is_finished();
+    let ended = desk.until("its end", over).await.transfers.remove(0);
+    assert_eq!(ended.state, TransferState::Expired);
+    assert_eq!(ended.reason.as_deref(), Some("never_uploaded"));
+    assert_eq!(desk.snapshot().transfers.len(), 1);
+}
+
+/// Takes away, or gives back, everyone's right to read a file.
+fn forbid(file: &Path, forbidden: bool) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let everyone = "*S-1-1-0";
+    let mut change = std::process::Command::new("icacls");
+    change.arg(file).creation_flags(CREATE_NO_WINDOW);
+    match forbidden {
+        true => change.args(["/deny", &format!("{everyone}:(RD)")]),
+        false => change.args(["/remove:d", everyone]),
+    };
+    assert!(change.output().unwrap().status.success());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_windows_keeps_from_plop_is_named_before_and_while_sending() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let file = desk.file("secret.txt", b"secret");
+    let send = Command::Send {
+        to: phone.id,
+        text: None,
+        tags: vec![],
+        files: vec![file.clone()],
+    };
+    forbid(&file, true);
+    let refused = desk.engine().run(send).await.unwrap_err();
+    assert!(refused.message.contains("doesn't let Plop"), "{refused}");
+    assert_eq!(desk.snapshot().transfers, []);
+
+    // One that another program has open is waited for instead.
+    forbid(&file, false);
+    let open = std::fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    let id = desk.send(phone.id, None, vec![file.clone()]).await;
+    let locked = Trouble::FileLocked { path: file.clone() };
+    desk.until_transfer(&id, "the lock", |t| t.trouble.as_ref() == Some(&locked))
+        .await;
+    forbid(&file, true);
+    drop(open);
+    let forbidden = Trouble::FileForbidden { path: file.clone() };
+    desk.until_transfer(&id, "the ban", |t| t.trouble.as_ref() == Some(&forbidden))
+        .await;
+    forbid(&file, false);
+    desk.until_state(&id, TransferState::Sent).await;
+    assert_eq!(phone.unpack(&id).1, [b"secret"]);
 }

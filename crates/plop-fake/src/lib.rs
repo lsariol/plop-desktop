@@ -310,6 +310,14 @@ impl FakeServer {
         finished.expect("the server takes it");
     }
 
+    /// Says a transfer was delivered, with a receipt nobody checked.
+    pub fn claim_delivery(&self, id: &Id, receipt: Signature) {
+        let mut state = self.fake.state();
+        let found = state.transfers.iter_mut().find(|t| t.new.id == *id);
+        found.expect("it was created").receipt = Some(receipt);
+        state.end_transfer(id, "delivered", None);
+    }
+
     pub fn end_transfer(&self, id: &Id, state: &'static str, reason: Option<&str>) {
         self.fake.state().end_transfer(id, state, reason);
     }

@@ -14,8 +14,8 @@ use plop_core::{
 use plop_fake::{FakeServer, INVITE, NewTransfer};
 use plop_protocol::{
     Bytes, Codec, ContentKey, FileDigest, FileEntry, Hash, Identity, Manifest, Outcome, Route,
-    SEAL_OVERHEAD, Sealer, Trailer, encode_piece, open_key, piece_hash, seal_key, sha256,
-    sign_receipt, sign_transfer, verify_transfer,
+    SEAL_OVERHEAD, Sealer, Signature, Trailer, encode_piece, open_key, piece_hash, seal_key,
+    sha256, sign_receipt, sign_transfer, verify_transfer,
 };
 
 pub const CHUNK: u64 = 256 << 10;
@@ -501,6 +501,12 @@ impl<'a> Phone<'a> {
 
     /// Signs for a transfer the desk sent.
     pub fn sign_for(&self, id: &Id, outcome: Outcome) {
+        let receipt = self.receipt_by(&self.identity, id, outcome);
+        self.server.receipt(&self.id, id, outcome, receipt);
+    }
+
+    /// The receipt for a transfer the desk sent, signed with any keys.
+    pub fn receipt_by(&self, signer: &Identity, id: &Id, outcome: Outcome) -> Signature {
         let record = self.server.transfer(id).unwrap();
         let manifest: Bytes = serde_json::from_value(record["sealed_manifest"].clone()).unwrap();
         let route = Route {
@@ -510,8 +516,7 @@ impl<'a> Phone<'a> {
             destination: self.id,
             key_no: record["key_no"].as_u64().unwrap(),
         };
-        let receipt = sign_receipt(&self.identity, &route, &sha256(&manifest.0), outcome);
-        self.server.receipt(&self.id, id, outcome, receipt);
+        sign_receipt(signer, &route, &sha256(&manifest.0), outcome)
     }
 }
 
