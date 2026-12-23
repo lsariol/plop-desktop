@@ -136,6 +136,8 @@ pub struct Plop {
     /// Windows of a demo stay behind what the person is doing.
     pub quiet: bool,
     pub is_demo: bool,
+    #[cfg(test)]
+    pub(crate) shown: Vec<Toast>,
     started: Instant,
     update_checks: Schedule,
     /// How often a code for a phone that ran out is still replaced without asking.
@@ -180,6 +182,8 @@ impl Plop {
             recording: None,
             quiet: false,
             is_demo: false,
+            #[cfg(test)]
+            shown: Vec::new(),
             started,
             update_checks: Schedule::new(started),
             invites_left: 0,
@@ -477,10 +481,7 @@ impl Plop {
             Instant::now(),
         );
         for kind in over {
-            let (group, tag) = notices::alarm_place(kind);
-            if !self.is_demo {
-                self.profile.sender.withdraw(group, tag);
-            }
+            self.withdraw(notices::alarm_place(kind));
         }
         let is_seen = self.opening || (self.window.is_some() && cx.active_window() == self.window);
         for alarm in new {
@@ -502,8 +503,13 @@ impl Plop {
             && cx.active_window() == self.window
     }
 
-    fn show(&self, mut toast: Toast) {
+    pub(crate) fn show(&mut self, mut toast: Toast) {
         if !self.preferences.notifications || self.is_demo {
+            return;
+        }
+        #[cfg(test)]
+        self.shown.push(toast.clone());
+        if !self.is_real() {
             return;
         }
         toast.silent = self.profile.is_dev;
@@ -512,11 +518,18 @@ impl Plop {
         }
     }
 
+    pub(crate) fn withdraw(&self, (group, tag): (&str, &str)) {
+        if self.is_real() {
+            self.profile.sender.withdraw(group, tag);
+        }
+    }
+
     fn click(&mut self, click: Click, cx: &mut Context<Self>) {
         // These only open the window, which also says it when the engine can't start.
         match click {
             Click::Received => return self.open(Some(Page::Received), cx),
             Click::Sent => return self.open(Some(Page::Sent), cx),
+            Click::Send => return self.open(Some(Page::Send), cx),
             Click::Devices => return self.open(Some(Page::Devices), cx),
             Click::Settings => return self.open(Some(Page::Settings), cx),
             _ if self.broken.is_some() => return self.open(None, cx),
@@ -528,7 +541,8 @@ impl Plop {
         };
         let find = |id: Id| snapshot.transfers.iter().find(|t| t.id == id).cloned();
         match click {
-            Click::Received | Click::Sent | Click::Devices | Click::Settings => {}
+            Click::Received | Click::Sent | Click::Send | Click::Devices | Click::Settings => {}
+            Click::QuickSend => self.open_quick_send(cx),
             Click::OpenReceiveFolder => self.open_receive_folder(cx),
             // An older one may have left the list by now. Then the list is the best there is.
             Click::Copy(id, part) => match find(id) {
@@ -788,6 +802,10 @@ impl Plop {
         if self.is_real() {
             std::thread::spawn(move || plop_os::process::tell_plainly("Plop", &words));
         }
+    }
+
+    pub(crate) fn has_window(&self) -> bool {
+        self.window.is_some() || self.opening
     }
 
     pub fn go_to(&mut self, page: Page, cx: &mut Context<Self>) {

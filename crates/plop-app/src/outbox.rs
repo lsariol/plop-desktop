@@ -10,6 +10,7 @@ use plop_core::{Account, Command, Connection, Device, Id, Reply, SignedOut, Snap
 
 use crate::app::{Page, Plop};
 use crate::drafts::{self, Attached, Draft, Drafts, Found, Pasted, Place};
+use crate::notices;
 use crate::present::{SHORT_NAME, file_name, problem_words, short_device_name};
 use crate::text::{shorten, size};
 
@@ -361,10 +362,22 @@ impl Plop {
     }
 
     fn cannot_send(&mut self, place: Place, why: String, cx: &mut Context<Self>) {
+        self.tell_if_unseen(place, &why);
         let composing = self.outbox.at_mut(place);
         composing.is_sending = false;
         composing.problem = Some(why);
         cx.notify();
+    }
+
+    /// Whoever closed the window right after sending would never learn that it didn't work.
+    fn tell_if_unseen(&mut self, place: Place, why: &str) {
+        let is_seen = match place {
+            Place::Page => self.has_window() && self.page == Page::Send,
+            Place::Quick => self.quick.is_some() || self.opening_quick,
+        };
+        if !is_seen {
+            self.show(notices::not_sent(place, why));
+        }
     }
 
     /// Hands a draft to the engine. It stays until the engine has recorded the transfer.
@@ -437,6 +450,9 @@ impl Plop {
         };
         // The obstacle itself is shown all the time.
         let is_shown = why == obstacle(&draft, snapshot);
+        if let Some(why) = &why {
+            self.tell_if_unseen(place, why);
+        }
         let composing = self.outbox.at_mut(place);
         composing.is_sending = false;
         composing.problem = why.filter(|_| !is_shown);

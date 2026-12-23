@@ -7,6 +7,7 @@ use plop_core::{Device, Direction, Id, Notice, Snapshot, Transfer};
 use plop_os::toast::Toast;
 
 use crate::alarms::Alarm;
+use crate::drafts::Place;
 use crate::present::{
     Part, are_photos, copy_words, device_name, failure_words, files_words, unsent_words,
 };
@@ -36,6 +37,9 @@ pub enum Click {
     Received,
     /// Shows what this PC sent.
     Sent,
+    /// Shows the page for sending.
+    Send,
+    QuickSend,
     /// Shows the devices, where a waiting one can be approved.
     Devices,
     Settings,
@@ -51,6 +55,8 @@ impl Click {
         match self {
             Self::Received => "received".into(),
             Self::Sent => "sent".into(),
+            Self::Send => "send".into(),
+            Self::QuickSend => "quick-send".into(),
             Self::Devices => "devices".into(),
             Self::Settings => "settings".into(),
             Self::Copy(id, Part::Text) => format!("copy {id}"),
@@ -66,6 +72,8 @@ impl Click {
         let (what, id) = sent.split_once(' ').unwrap_or((sent, ""));
         match (what, id.parse().ok()) {
             ("sent", _) => Self::Sent,
+            ("send", _) => Self::Send,
+            ("quick-send", _) => Self::QuickSend,
             ("devices", _) => Self::Devices,
             ("settings", _) => Self::Settings,
             ("copy", Some(id)) => Self::Copy(id, Part::Text),
@@ -190,6 +198,31 @@ pub fn alarm(alarm: &Alarm) -> Toast {
 /// Where an alarm's notification is, to withdraw it.
 pub fn alarm_place(kind: crate::alarms::Kind) -> (&'static str, &'static str) {
     (ALARMS, kind.tag())
+}
+
+/// Said when a draft couldn't be sent and nobody was looking any more.
+pub fn not_sent(place: Place, why: &str) -> Toast {
+    let (group, tag) = not_sent_place(place);
+    let (where_it_is, click) = match place {
+        Place::Page => ("on the Send page", Click::Send),
+        Place::Quick => ("in Quick Send", Click::QuickSend),
+    };
+    toast(
+        group,
+        tag.into(),
+        "Something wasn't sent".into(),
+        format!("{why} It's still {where_it_is}."),
+        click,
+        &[("Show", click)],
+    )
+}
+
+/// Where that notification is, to withdraw it.
+pub fn not_sent_place(place: Place) -> (&'static str, &'static str) {
+    match place {
+        Place::Page => (NEWS, "not-sent-page"),
+        Place::Quick => (NEWS, "not-sent-quick"),
+    }
 }
 
 /// Transfers that ended without arriving, all of one direction in one notification.
@@ -410,6 +443,8 @@ mod tests {
             Click::Devices,
             Click::Settings,
             Click::Sent,
+            Click::Send,
+            Click::QuickSend,
             Click::Copy(id(1), Part::Text),
             Click::Copy(id(1), Part::Photos),
             Click::OpenLink(id(2)),
