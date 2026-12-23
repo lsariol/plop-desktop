@@ -24,7 +24,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use plop_protocol::Id;
+use plop_protocol::limits::DEFAULT_CHUNK_SIZE;
+use plop_protocol::{Id, SEAL_OVERHEAD};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
@@ -428,6 +429,22 @@ pub struct Sending {
     pub has_defaults: bool,
     /// Where the devices without a default of their own send to.
     pub default_destination: Option<Id>,
+}
+
+impl Sending {
+    /// Whether the server takes files of these sizes in one transfer.
+    pub fn takes(&self, sizes: impl IntoIterator<Item = u64>) -> bool {
+        self.most_bytes
+            .is_none_or(|most| sealed_size(sizes) <= most)
+    }
+}
+
+/// The most the sealed chunks of files can come to. Each grows by its codec byte and what sealing
+/// adds.
+pub(crate) fn sealed_size(sizes: impl IntoIterator<Item = u64>) -> u64 {
+    let chunks = |size: u64| size.div_ceil(DEFAULT_CHUNK_SIZE);
+    let sealed = |size: u64| size.saturating_add(chunks(size) * (1 + SEAL_OVERHEAD as u64));
+    sizes.into_iter().map(sealed).fold(0, u64::saturating_add)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,6 +1,7 @@
 //! Sending a transfer: from the person's files to the destination's signed receipt.
 
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -8,8 +9,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use plop_protocol::limits::DEFAULT_CHUNK_SIZE;
 use plop_protocol::{
     Bytes, Codec, ContentKey, FileDigest, FileEntry, Hash, Id, Manifest, Outcome, Piece, Route,
-    SEAL_OVERHEAD, Sealer, Trailer, encode_piece, piece_hash, seal_key, sha256, sign_transfer,
-    verify_receipt,
+    Sealer, Trailer, encode_piece, piece_hash, seal_key, sha256, sign_transfer, verify_receipt,
 };
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
@@ -24,7 +24,7 @@ use crate::events::retry_after;
 use crate::partial::read_at;
 use crate::store::{KnownDevice, NewTransfer, Outgoing, StoredTransfer, now};
 use crate::transfers::{Hint, Moving, Progress, Stop};
-use crate::view::{Notice, TransferState, Trouble};
+use crate::view::{Notice, TransferState, Trouble, sealed_size};
 
 /// How long to wait at most before asking again about a transfer nobody signed for yet.
 const SELDOM: Duration = Duration::from_secs(3600);
@@ -66,9 +66,8 @@ pub(crate) fn prepare(
         chunk_size: DEFAULT_CHUNK_SIZE,
         files: entries,
     };
-    if let Some(most) = sending
-        .most_bytes
-        .filter(|most| most_sealed(&manifest) > *most)
+    if let Some(most) = sending.most_bytes
+        && !sending.takes(manifest.files.iter().map(|f| f.size))
     {
         return Err(Error::refused(format!(
             "That's too much for one send: your account allows {}. Send it in parts.",
@@ -128,12 +127,6 @@ fn check_reachable(core: &Core, session: &Session, destination: &KnownDevice) ->
     Ok(())
 }
 
-/// The most a transfer's sealed chunks can come to. Each piece grows by its codec byte and what
-/// sealing adds.
-fn most_sealed(manifest: &Manifest) -> u64 {
-    manifest.total_size() + manifest.chunks() * (1 + SEAL_OVERHEAD as u64)
-}
-
 fn megabytes(bytes: u64) -> String {
     match bytes >> 20 {
         megabytes if megabytes < 10 << 10 => format!("{megabytes} MB"),
@@ -142,7 +135,13 @@ fn megabytes(bytes: u64) -> String {
 }
 
 fn describe(path: &Path) -> Result<FileEntry> {
-    let found = std::fs::metadata(path).map_err(Error::disk(path))?;
+    let found = std::fs::metadata(path).map_err(|error| match error.kind() {
+        ErrorKind::NotFound | ErrorKind::NotADirectory => Error::refused(format!(
+            "{} isn't there any more. Choose it again.",
+            path.display()
+        )),
+        _ => Error::disk(path)(error),
+    })?;
     if !found.is_file() {
         return Err(Error::refused(format!(
             "{} isn't a file. To send a folder, choose the files in it.",
@@ -288,7 +287,7 @@ impl Sending<'_> {
             sealed_manifest: Bytes(sealed.sealed_manifest.clone()),
             signature: sealed.signature,
             chunks: manifest.chunks(),
-            bytes: most_sealed(manifest),
+            bytes: sealed_size(manifest.files.iter().map(|f| f.size)),
             direct: false,
         };
         let created = self.session.api.create_transfer(&new).await;

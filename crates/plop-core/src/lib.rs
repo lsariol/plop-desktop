@@ -22,6 +22,6 @@ mod transfers;
 mod view;
 
 pub use engine::{Engine, Events, Options, Timing};
-pub use plop_protocol::Id;
+pub use plop_protocol::{Id, limits};
 pub use secrets::{MemorySecrets, SecretStore, WindowsSecrets};
 pub use view::*;
