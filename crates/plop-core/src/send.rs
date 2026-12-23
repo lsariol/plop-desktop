@@ -39,6 +39,10 @@ pub(crate) fn prepare(
     files: Vec<PathBuf>,
 ) -> Result<Id> {
     let destination = destination(session, &to)?;
+    let sending = core.sending();
+    if sending.needs_online {
+        check_reachable(core, session, &destination)?;
+    }
     let mut paths = Vec::with_capacity(files.len());
     let mut entries = Vec::with_capacity(files.len());
     for file in files {
@@ -62,6 +66,15 @@ pub(crate) fn prepare(
         chunk_size: DEFAULT_CHUNK_SIZE,
         files: entries,
     };
+    if let Some(most) = sending
+        .most_bytes
+        .filter(|most| most_sealed(&manifest) > *most)
+    {
+        return Err(Error::refused(format!(
+            "That's too much for one send: your account allows {}. Send it in parts.",
+            megabytes(most)
+        )));
+    }
     let id = Id::random();
     let sealed = seal(session, &id, &destination, &manifest)?;
     core.store.add_transfer(&NewTransfer {
@@ -97,6 +110,35 @@ fn destination(session: &Session, id: &Id) -> Result<KnownDevice> {
         )));
     }
     Ok(device)
+}
+
+/// Nothing waits on a server that only passes things on.
+fn check_reachable(core: &Core, session: &Session, destination: &KnownDevice) -> Result<()> {
+    if !core.is_online() {
+        return Err(Error::refused(
+            "This PC isn't connected to the server. Send it once it is.",
+        ));
+    }
+    if !session.known().online.contains(&destination.id) {
+        return Err(Error::refused(format!(
+            "{name} is offline, and your server doesn't keep anything for it. Open Plop on {name}, then send it.",
+            name = destination.name
+        )));
+    }
+    Ok(())
+}
+
+/// The most a transfer's sealed chunks can come to. Each piece grows by its codec byte and what
+/// sealing adds.
+fn most_sealed(manifest: &Manifest) -> u64 {
+    manifest.total_size() + manifest.chunks() * (1 + SEAL_OVERHEAD as u64)
+}
+
+fn megabytes(bytes: u64) -> String {
+    match bytes >> 20 {
+        megabytes if megabytes < 10 << 10 => format!("{megabytes} MB"),
+        megabytes => format!("{} GB", megabytes >> 10),
+    }
 }
 
 fn describe(path: &Path) -> Result<FileEntry> {
@@ -213,13 +255,15 @@ impl Sending<'_> {
             sealer,
             manifest,
         });
+        let mut record = record;
         if record.state == ServerState::Open {
             self.upload(&source, hint).await?;
-            let record = self.complete(&source).await?;
+            record = self.complete(&source).await?;
             if record.state.is_final() {
                 return self.conclude(&record);
             }
         }
+        self.keeps_until(&record)?;
         let (sending, sent) = (TransferState::Sending, TransferState::Sent);
         self.core.store.advance(&self.id, sending, sent)?;
         self.core.show(&self.id)?;
@@ -236,8 +280,6 @@ impl Sending<'_> {
 
     /// Creating it again repeats the same bytes, so an answer that got lost does no harm.
     async fn create(&self, sealed: &Outgoing, manifest: &Manifest) -> Result<TransferRecord, Stop> {
-        // Each piece grows by its codec byte and what sealing adds.
-        let added = 1 + SEAL_OVERHEAD as u64;
         let new = ServerTransfer {
             id: self.id,
             destination_id: self.destination,
@@ -246,7 +288,7 @@ impl Sending<'_> {
             sealed_manifest: Bytes(sealed.sealed_manifest.clone()),
             signature: sealed.signature,
             chunks: manifest.chunks(),
-            bytes: manifest.total_size() + manifest.chunks() * added,
+            bytes: most_sealed(manifest),
             direct: false,
         };
         let created = self.session.api.create_transfer(&new).await;
@@ -366,7 +408,11 @@ impl Sending<'_> {
             self.check_destination()?;
             match self.session.api.transfer(&self.id).await {
                 Ok(record) if record.state.is_final() => return self.conclude(&record),
-                Ok(_) => {}
+                Ok(record) => {
+                    if self.keeps_until(&record)? {
+                        self.core.show(&self.id)?;
+                    }
+                }
                 Err(error) if error.is(Code::NotFound) => {
                     return self.end(TransferState::Expired, None);
                 }
@@ -385,6 +431,12 @@ impl Sending<'_> {
                 }
             }
         }
+    }
+
+    /// Records until when the server waits for the destination. True if that's news.
+    fn keeps_until(&self, record: &TransferRecord) -> Result<bool> {
+        let until = record.expires_at.map(|at| at.as_second());
+        self.core.store.set_expiry(&self.id, until)
     }
 
     /// The transfer is over here; makes sure the server knows, and hears if it was delivered

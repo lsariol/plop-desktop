@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use common::{Desk, Phone, noise, until};
 use plop_core::{Command, Notice, ProblemKind, Reply, TransferState, Trouble};
-use plop_fake::{FakeServer, Verdict};
+use plop_fake::{FakeServer, Policy, Verdict};
 use plop_protocol::{Identity, Outcome};
 use serde_json::json;
 
@@ -398,4 +398,119 @@ async fn a_delivery_nobody_heard_of_is_found_out() {
     let asked = server.log().len();
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(server.log().len(), asked);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_big_send_goes_on_after_both_ends_were_interrupted() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    common::join_by_link(&mut one, &mut two).await;
+    let content = noise(105 * MIB, 6);
+    let file = one.file("big.bin", &content);
+    let to = two.account().1;
+    // Slow enough to be caught in the middle.
+    server.judge(|request| match request.contains("/chunks/") {
+        true => Verdict::Delay(Duration::from_millis(40)),
+        false => Verdict::Pass,
+    });
+    let id = one.send(to, None, vec![file]).await;
+    let halfway = |s: &plop_core::Transfer| s.done_bytes > s.total_bytes / 3;
+    one.until_transfer(&id, "a third", halfway).await;
+    one.stop();
+    two.stop();
+    server.cut_events();
+    let first = server.count("PUT");
+    assert!(first < 27, "it was over already");
+    one.start();
+    two.start();
+    let received = two.until_state(&id, TransferState::Delivered).await;
+    let folder = received.folder.unwrap();
+    assert!(std::fs::read(folder.join("big.bin")).unwrap() == content);
+    let sent = one.until_state(&id, TransferState::Delivered).await;
+    assert_eq!(sent.done_bytes, sent.total_bytes);
+    let sent_twice = server.count("PUT") - 27;
+    assert!(sent_twice <= 8, "{sent_twice} chunks were sent twice");
+
+    // The smallest one goes through as well.
+    let file = one.file("tiny.txt", b"x");
+    let id = one.send(to, None, vec![file]).await;
+    let received = two.until_state(&id, TransferState::Delivered).await;
+    let folder = received.folder.unwrap();
+    assert_eq!(std::fs::read(folder.join("tiny.txt")).unwrap(), b"x");
+    one.until_state(&id, TransferState::Delivered).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_waits_says_until_when() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let id = desk.send(phone.id, Some("hello"), vec![]).await;
+    let day = 24 * 3600;
+    let waiting = desk
+        .until_transfer(&id, "a time", |t| t.expires_at.is_some())
+        .await;
+    assert_eq!(waiting.state, TransferState::Sent);
+    let left = waiting.expires_at.unwrap() - waiting.added_at;
+    assert!((day - 1..day + 60).contains(&left), "{left}");
+
+    server.set_policy(Policy::vault());
+    let id = desk.send(phone.id, Some("hello"), vec![]).await;
+    let waiting = desk.until_state(&id, TransferState::Sent).await;
+    assert_eq!(waiting.expires_at, None, "until it's delivered");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_keeps_nothing_needs_the_destination_online() {
+    let server = FakeServer::start().await;
+    server.set_policy(Policy::relay());
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    common::join_by_link(&mut one, &mut two).await;
+    let to = two.account().1;
+    one.until("the policy", |s| s.sending.needs_online).await;
+    let online = move |online| {
+        move |s: &plop_core::Snapshot| s.devices.iter().any(|d| d.id == to && d.online == online)
+    };
+    one.until("the other PC", online(true)).await;
+    let id = one.send(to, Some("hello"), vec![]).await;
+    one.until_state(&id, TransferState::Delivered).await;
+
+    two.stop();
+    one.until("its going", online(false)).await;
+    let send = Command::Send {
+        to,
+        text: Some("hello".into()),
+        tags: vec![],
+        files: vec![],
+    };
+    let refused = one.engine().run(send).await.unwrap_err();
+    assert!(refused.message.contains("offline"), "{refused}");
+    assert_eq!(one.snapshot().transfers.len(), 1, "nothing was recorded");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_than_the_account_allows_is_refused_before_sending() {
+    let server = FakeServer::start().await;
+    server.set_policy(Policy {
+        max_transfer_bytes: 2 << 20,
+        ..Policy::queue()
+    });
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    desk.until("the limit", |s| s.sending.most_bytes == Some(2 << 20))
+        .await;
+    // It fits by itself, but not with what sealing adds.
+    let file = desk.file("exact.bin", &noise(2 * MIB, 7));
+    let send = Command::Send {
+        to: phone.id,
+        text: None,
+        tags: vec![],
+        files: vec![file],
+    };
+    let refused = desk.engine().run(send).await.unwrap_err();
+    assert_eq!(refused.kind, ProblemKind::Refused);
+    assert!(refused.message.contains("2 MB"), "{refused}");
+    assert_eq!(server.count("POST transfers"), 0);
 }

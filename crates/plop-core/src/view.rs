@@ -28,7 +28,7 @@ use plop_protocol::Id;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
-/// Finished transfers kept in a snapshot. The database keeps them all.
+/// Finished transfers of each direction kept in a snapshot. The database keeps them all.
 pub const RECENT_TRANSFERS: usize = 50;
 
 /// Something the person asks for.
@@ -117,6 +117,15 @@ pub enum Command {
     },
     /// Replaces this device's encryption key.
     ReplaceKey,
+    /// Chooses where a device's new sends go, on all of them. None means the account's default.
+    SetDeviceDefault {
+        device: Id,
+        to: Option<Id>,
+    },
+    /// Chooses where new sends go from every device without a default of its own.
+    SetAccountDefault {
+        to: Option<Id>,
+    },
 
     /// Sends a message, files or both to one device. The files are read where they are, so they
     /// must stay there unchanged until the transfer is `Sent`.
@@ -226,6 +235,7 @@ pub struct Snapshot {
     pub comparison: Option<Comparison>,
     /// Unfinished transfers and the most recent others, newest first.
     pub transfers: Vec<Transfer>,
+    pub sending: Sending,
     pub settings: Settings,
     /// Why the database fails, until it can be written again. Nothing arrives meanwhile.
     pub database_problem: Option<String>,
@@ -244,6 +254,7 @@ pub enum Event {
     Devices(Vec<Device>),
     Invite(Option<Invite>),
     Comparison(Option<Comparison>),
+    Sending(Sending),
     Settings(Settings),
     DatabaseProblem(Option<String>),
     /// A new or changed transfer: replaces the one with its ID, or goes on top.
@@ -385,12 +396,38 @@ pub struct Device {
     /// Waits for one of the account's devices to approve it.
     pub waiting: bool,
     pub online: bool,
+    /// It can be woken while it's offline, like a phone with notifications.
+    pub push: bool,
     pub can_receive: bool,
+    /// The largest file it can take, in bytes.
+    pub max_file_bytes: Option<u64>,
     /// The server gave keys for it that contradict earlier ones, so nothing is sent to it.
     pub keys_refused: bool,
     pub approved_by: Vec<Id>,
+    /// Where its new sends go. None means the account's default.
+    pub default_destination: Option<Id>,
     /// Seconds since 1970.
     pub last_seen_at: Option<i64>,
+}
+
+impl Device {
+    /// Whether this PC may send it anything.
+    pub fn is_destination(&self) -> bool {
+        self.trusted && self.can_receive && !self.this_device && !self.keys_refused
+    }
+}
+
+/// What the server says about sending from this account, as last heard.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sending {
+    /// Nothing is kept for a device that's offline, so sending to one is refused.
+    pub needs_online: bool,
+    /// The largest transfer the server takes, in bytes.
+    pub most_bytes: Option<u64>,
+    /// Whether the server knows default destinations. Older ones don't.
+    pub has_defaults: bool,
+    /// Where the devices without a default of their own send to.
+    pub default_destination: Option<Id>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -441,6 +478,8 @@ pub struct Transfer {
     /// Seconds since 1970, like `finished_at`.
     pub added_at: i64,
     pub finished_at: Option<i64>,
+    /// Until when the server keeps a `Sent` one. None when it's kept until it's delivered.
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -535,6 +574,7 @@ impl Snapshot {
             Event::Devices(devices) => self.devices = devices.clone(),
             Event::Invite(invite) => self.invite = invite.clone(),
             Event::Comparison(comparison) => self.comparison = comparison.clone(),
+            Event::Sending(sending) => self.sending = sending.clone(),
             Event::Settings(settings) => self.settings = settings.clone(),
             Event::DatabaseProblem(problem) => self.database_problem = problem.clone(),
             Event::Transfer(transfer) => self.apply_transfer(transfer),
@@ -557,9 +597,29 @@ impl Snapshot {
         }
         let mut finished = 0;
         self.transfers.retain(|t| {
-            finished += usize::from(t.state.is_finished());
-            !t.state.is_finished() || finished <= RECENT_TRANSFERS
+            if !t.state.is_finished() || t.direction != transfer.direction {
+                return true;
+            }
+            finished += 1;
+            finished <= RECENT_TRANSFERS
         });
+    }
+
+    /// Where a new send goes unless the person chooses: this device's default, then the
+    /// account's, then the only other device. None when the person has to choose. One that's
+    /// offline stays the destination.
+    pub fn default_destination(&self) -> Option<Id> {
+        let usable = |id: &Id| {
+            let found = self.devices.iter().find(|d| d.id == *id);
+            found.is_some_and(Device::is_destination)
+        };
+        let this = self.devices.iter().find(|d| d.this_device);
+        let own = this.and_then(|d| d.default_destination);
+        let mut others = self.devices.iter().filter(|d| d.is_destination());
+        let only = others.next().map(|d| d.id);
+        own.filter(usable)
+            .or(self.sending.default_destination.filter(usable))
+            .or(only.filter(|_| others.next().is_none()))
     }
 }
 
@@ -584,6 +644,7 @@ mod tests {
             folder: None,
             added_at: 1,
             finished_at: None,
+            expires_at: None,
         }
     }
 
@@ -595,6 +656,7 @@ mod tests {
             invite: None,
             comparison: None,
             transfers: vec![],
+            sending: Sending::default(),
             settings: Settings {
                 receive_folder: "C:\\Plop".into(),
             },
@@ -619,6 +681,82 @@ mod tests {
             done_bytes: 7,
         });
         assert_eq!(snapshot.transfers.last().unwrap().done_bytes, 7);
+
+        let sent = Transfer {
+            direction: Direction::Outgoing,
+            ..transfer(TransferState::Delivered)
+        };
+        snapshot.apply(&Event::Transfer(Box::new(sent)));
+        let count = snapshot.transfers.len();
+        assert_eq!(count, RECENT_TRANSFERS + 2, "each direction has its own");
+    }
+
+    fn device(this_device: bool) -> Device {
+        Device {
+            id: Id::random(),
+            name: "Phone".into(),
+            kind: "web".into(),
+            platform: "ios".into(),
+            this_device,
+            trusted: true,
+            waiting: false,
+            online: true,
+            push: false,
+            can_receive: true,
+            max_file_bytes: None,
+            keys_refused: false,
+            approved_by: vec![],
+            default_destination: None,
+            last_seen_at: None,
+        }
+    }
+
+    #[test]
+    fn a_new_send_goes_to_the_first_default_that_can_take_it() {
+        let mut snapshot = snapshot();
+        snapshot.devices = vec![device(true)];
+        assert_eq!(snapshot.default_destination(), None, "nobody else");
+
+        let (own, accounts) = (device(false), device(false));
+        let (own_id, accounts_id) = (own.id, accounts.id);
+        snapshot.devices.push(own);
+        assert_eq!(snapshot.default_destination(), Some(own_id), "the only one");
+        snapshot.devices.push(accounts);
+        assert_eq!(snapshot.default_destination(), None, "the person chooses");
+
+        snapshot.sending.default_destination = Some(accounts_id);
+        assert_eq!(snapshot.default_destination(), Some(accounts_id));
+        snapshot.devices[0].default_destination = Some(own_id);
+        assert_eq!(
+            snapshot.default_destination(),
+            Some(own_id),
+            "its own first"
+        );
+
+        snapshot.devices[1].online = false;
+        assert_eq!(snapshot.default_destination(), Some(own_id), "also offline");
+
+        let spoil: [fn(&mut Device); 3] = [
+            |d| d.trusted = false,
+            |d| d.can_receive = false,
+            |d| d.keys_refused = true,
+        ];
+        for spoil in spoil {
+            let mut spoiled = snapshot.clone();
+            spoil(&mut spoiled.devices[1]);
+            assert_eq!(spoiled.default_destination(), Some(accounts_id));
+            spoil(&mut spoiled.devices[2]);
+            assert_eq!(spoiled.default_destination(), None);
+        }
+
+        let me = snapshot.devices[0].id;
+        snapshot.devices[0].default_destination = None;
+        snapshot.sending.default_destination = Some(me);
+        assert_eq!(snapshot.default_destination(), None, "never itself");
+        snapshot.devices.remove(1);
+        assert_eq!(snapshot.default_destination(), Some(accounts_id));
+        snapshot.sending.default_destination = Some(Id::random());
+        assert_eq!(snapshot.default_destination(), Some(accounts_id), "gone");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::Context;
 use plop_core::{
     Account, Command, Comparison, Connection, Device, Direction, Event, Id, Invite, LostDevice,
-    Notice, Private, Problem, ProblemKind, Reply, Settings, SignedIn, SignedOut, Snapshot,
+    Notice, Private, Problem, ProblemKind, Reply, Sending, Settings, SignedIn, SignedOut, Snapshot,
     Transfer, TransferFile, TransferState, Trouble,
 };
 use plop_os::startup::Startup;
@@ -339,14 +339,17 @@ fn device(number: u8, name: &str, kind: &str, platform: &str) -> Device {
         this_device: number == THIS,
         trusted: true,
         waiting: false,
-        online: number != LAPTOP,
+        online: number != LAPTOP && number != TABLET,
+        push: number == TABLET,
         can_receive: true,
+        max_file_bytes: None,
         keys_refused: false,
         approved_by: match number {
             THIS => vec![],
             PHONE => vec![id(THIS)],
             _ => vec![id(PHONE)],
         },
+        default_destination: None,
         last_seen_at: Some(now() - 26 * 3600),
     }
 }
@@ -378,6 +381,7 @@ fn signed_out(why: Option<SignedOut>) -> Snapshot {
         invite: None,
         comparison: None,
         transfers: vec![],
+        sending: Sending::default(),
         settings: Settings {
             receive_folder: r"C:\Users\Sam\Documents\Plop".into(),
         },
@@ -450,6 +454,7 @@ fn transfer(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
         folder: Some(r"C:\Users\Sam\Documents\Plop".into()),
         added_at: now() - ago,
         finished_at: Some(now() - ago),
+        expires_at: None,
     }
 }
 

@@ -145,6 +145,10 @@ pub(crate) struct DeviceRecord {
     pub online: bool,
     #[serde(default)]
     pub last_seen_at: Option<jiff::Timestamp>,
+    #[serde(default)]
+    pub default_destination: Option<Id>,
+    #[serde(default)]
+    pub push: bool,
 }
 
 /// Capabilities are only hints: ones this version can't read count as none.
@@ -211,6 +215,26 @@ pub(crate) struct AccountRecord {
     /// None when the operator's reset code did it.
     #[serde(default)]
     pub password_changed_by: Option<Id>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub policy: Policy,
+    /// None when the server left it out, because it's older than default destinations.
+    #[serde(default, deserialize_with = "even_null")]
+    pub default_destination: Option<Option<Id>>,
+}
+
+/// What the server keeps for the account.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct Policy {
+    pub policy: String,
+    pub max_transfer_bytes: Option<u64>,
+}
+
+/// Tells null from a field that's left out.
+fn even_null<'de, D: Deserializer<'de>, T: DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -283,6 +307,8 @@ pub(crate) struct TransferRecord {
     pub signature: Option<Signature>,
     #[serde(default)]
     pub sealed_trailer: Option<Bytes>,
+    #[serde(default)]
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 #[derive(Serialize)]
@@ -434,9 +460,23 @@ impl Api {
     }
 
     pub async fn rename_device(&self, device: &Id, name: &str) -> Result<()> {
+        self.change_device(device, &json!({ "name": name })).await
+    }
+
+    pub async fn set_device_default(&self, device: &Id, to: Option<Id>) -> Result<()> {
+        self.change_device(device, &json!({ "default_destination": to }))
+            .await
+    }
+
+    async fn change_device(&self, device: &Id, change: &Value) -> Result<()> {
         let path = format!("devices/{device}");
-        let body = Some(&json!({ "name": name }));
-        self.exchange(Method::PATCH, &path, body).await?;
+        self.exchange(Method::PATCH, &path, Some(change)).await?;
+        Ok(())
+    }
+
+    pub async fn set_account_default(&self, to: Option<Id>) -> Result<()> {
+        let body = Some(&json!({ "default_destination": to }));
+        self.exchange(Method::PATCH, "account", body).await?;
         Ok(())
     }
 

@@ -15,7 +15,8 @@ use crate::partial::hex;
 use crate::secrets::{SecretStore, Vault};
 use crate::store::{Store, now};
 use crate::view::{
-    Account, Command, Connection, Event, Notice, Problem, Reply, Settings, Snapshot, Trouble,
+    Account, Command, Connection, Event, Notice, Problem, Reply, Sending, Settings, Snapshot,
+    Trouble,
 };
 use crate::{account, devices, pairing, transfers};
 
@@ -222,6 +223,10 @@ async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
         } => devices::revoke(core, device, &keep, &remove).await?,
         C::Rename { device, name } => devices::rename(core, device, &name).await?,
         C::ReplaceKey => devices::replace_key(core).await?,
+        C::SetDeviceDefault { device, to } => {
+            devices::set_device_default(core, device, to).await?;
+        }
+        C::SetAccountDefault { to } => devices::set_account_default(core, to).await?,
         C::Send {
             to,
             text,
@@ -282,6 +287,7 @@ impl Core {
             invite: None,
             comparison: None,
             transfers: store.recent_transfers()?,
+            sending: store.setting(account::SENDING)?.unwrap_or_default(),
             settings: Settings {
                 receive_folder: receive_folder.unwrap_or_else(|| options.receive_folder.clone()),
             },
@@ -314,6 +320,7 @@ impl Core {
             Event::Connection(connection) => view.snapshot.connection != *connection,
             Event::Invite(invite) => view.snapshot.invite != *invite,
             Event::Comparison(comparison) => view.snapshot.comparison != *comparison,
+            Event::Sending(sending) => view.snapshot.sending != *sending,
             Event::DatabaseProblem(problem) => view.snapshot.database_problem != *problem,
             _ => true,
         };
@@ -362,6 +369,11 @@ impl Core {
 
     pub fn is_online(&self) -> bool {
         self.view().snapshot.connection == Connection::Online
+    }
+
+    /// What the server last said about sending from this account.
+    pub fn sending(&self) -> Sending {
+        self.view().snapshot.sending.clone()
     }
 
     pub fn receive_folder(&self) -> PathBuf {

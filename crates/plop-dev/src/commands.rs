@@ -566,9 +566,12 @@ mod tests {
             trusted: true,
             waiting: false,
             online: false,
+            push: false,
             can_receive: true,
+            max_file_bytes: None,
             keys_refused: false,
             approved_by: vec![],
+            default_destination: None,
             last_seen_at: None,
         };
         let devices = [device("Phone"), device("Laptop"), device("Laptop")];

@@ -14,7 +14,10 @@ use crate::error::{Error, Result};
 use crate::view::{Direction, RECENT_TRANSFERS, Transfer, TransferFile, TransferState, Trouble};
 
 /// Applied in order, once each. One that was released never changes.
-const MIGRATIONS: [&str; 1] = [include_str!("001_initial.sql")];
+const MIGRATIONS: [&str; 2] = [
+    include_str!("001_initial.sql"),
+    include_str!("002_sending.sql"),
+];
 
 pub(crate) struct Store(Mutex<Connection>);
 
@@ -32,6 +35,8 @@ pub(crate) struct KnownDevice {
     pub listed: bool,
     pub trusted: bool,
     pub last_seen_at: Option<i64>,
+    pub default_destination: Option<Id>,
+    pub push: bool,
 }
 
 /// What the engine needs of a transfer beyond what's shown.
@@ -162,11 +167,13 @@ impl Store {
             let keys = known.filter(|_| refused).unwrap_or(record.keys.clone());
             change.execute(
                 "INSERT INTO devices (id, name, kind, platform, state, keys, keys_refused,
-                    capabilities, first_seen_at, last_seen_at)
-                 VALUES (:id, :name, :kind, :platform, :state, :keys, :refused, :capabilities, :now, :seen)
+                    capabilities, first_seen_at, last_seen_at, default_destination, push)
+                 VALUES (:id, :name, :kind, :platform, :state, :keys, :refused, :capabilities, :now,
+                    :seen, :default, :push)
                  ON CONFLICT DO UPDATE SET name = :name, kind = :kind, platform = :platform,
                     state = :state, keys = :keys, keys_refused = :refused,
-                    capabilities = :capabilities, listed = 1, last_seen_at = :seen",
+                    capabilities = :capabilities, listed = 1, last_seen_at = :seen,
+                    default_destination = :default, push = :push",
                 named_params! {
                     ":id": blob(&record.id),
                     ":name": record.name,
@@ -178,6 +185,8 @@ impl Store {
                     ":capabilities": to_json(&record.capabilities),
                     ":now": now(),
                     ":seen": record.last_seen_at.map(|at| at.as_second()),
+                    ":default": record.default_destination.as_ref().map(blob),
+                    ":push": record.push,
                 },
             )?;
         }
@@ -189,7 +198,7 @@ impl Store {
         let db = self.db();
         let mut query = db.prepare_cached(
             "SELECT id, name, kind, platform, state, keys, keys_refused, capabilities, listed,
-                trusted, last_seen_at
+                trusted, last_seen_at, default_destination, push
              FROM devices ORDER BY first_seen_at, id",
         )?;
         let read = |row: &Row<'_>| {
@@ -205,6 +214,8 @@ impl Store {
                 listed: row.get(8)?,
                 trusted: row.get(9)?,
                 last_seen_at: row.get(10)?,
+                default_destination: optional(row, 11)?,
+                push: row.get(12)?,
             })
         };
         let devices = query.query_map([], read)?.collect::<Result<_, _>>()?;
@@ -392,7 +403,10 @@ impl Store {
         let db = self.db();
         let mut query = db.prepare(&format!(
             "{SELECT_TRANSFER} WHERE finished_at IS NULL OR id IN
-                (SELECT id FROM transfers WHERE finished_at IS NOT NULL ORDER BY added_at DESC, rowid DESC LIMIT ?1)
+                (SELECT id FROM transfers WHERE finished_at IS NOT NULL AND direction = 'incoming'
+                 ORDER BY added_at DESC, rowid DESC LIMIT ?1) OR id IN
+                (SELECT id FROM transfers WHERE finished_at IS NOT NULL AND direction = 'outgoing'
+                 ORDER BY added_at DESC, rowid DESC LIMIT ?1)
              ORDER BY added_at DESC, rowid DESC"
         ))?;
         let found: Vec<_> = query
@@ -555,6 +569,15 @@ impl Store {
         Ok(())
     }
 
+    /// Records until when the server keeps a transfer. False if that was known.
+    pub fn set_expiry(&self, id: &Id, expires_at: Option<i64>) -> Result<bool> {
+        let changed = self.db().execute(
+            "UPDATE transfers SET expires_at = ?2 WHERE id = ?1 AND expires_at IS NOT ?2",
+            params![blob(id), expires_at],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn set_root(&self, id: &Id, root: &Path) -> Result<()> {
         self.db().execute(
             "UPDATE transfers SET root = ?2 WHERE id = ?1",
@@ -664,7 +687,7 @@ impl Store {
 
 const SELECT_TRANSFER: &str = "SELECT id, direction, account, peer, peer_name, state, reason,
     trouble, settled, text, tags, total_bytes, done_bytes, added_at, finished_at, root, folder,
-    key_no, manifest_hash FROM transfers";
+    key_no, manifest_hash, expires_at FROM transfers";
 
 fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
     let path = |at| {
@@ -691,6 +714,7 @@ fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
             folder: path(16)?.filter(|_| state == TransferState::Delivered),
             added_at: row.get(13)?,
             finished_at: row.get(14)?,
+            expires_at: row.get(19)?,
         },
         account: fixed(row, 2)?,
         settled: row.get(8)?,
@@ -734,6 +758,13 @@ fn blob<const N: usize>(value: &Fixed<N>) -> &[u8] {
 fn fixed<const N: usize>(row: &Row<'_>, at: usize) -> rusqlite::Result<Fixed<N>> {
     let bytes = row.get_ref(at)?.as_blob()?;
     Fixed::from_slice(bytes).map_err(|e| unreadable(at, Type::Blob, e))
+}
+
+fn optional<const N: usize>(row: &Row<'_>, at: usize) -> rusqlite::Result<Option<Fixed<N>>> {
+    match row.get_ref(at)?.data_type() {
+        Type::Null => Ok(None),
+        _ => fixed(row, at).map(Some),
+    }
 }
 
 fn to_json(value: &impl Serialize) -> String {
@@ -783,11 +814,29 @@ mod tests {
             Store::open(&file),
             Err(Error::NewerDatabase {
                 found: 99,
-                known: 1
+                known: 2
             })
         ));
         assert_eq!(std::fs::read(&file).unwrap(), before);
         std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn a_database_from_the_first_version_keeps_what_it_has() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(MIGRATIONS[0]).unwrap();
+        db.pragma_update(None, "user_version", 1).unwrap();
+        db.execute(
+            "INSERT INTO transfers (id, direction, account, peer, peer_name, state, tags,
+                total_bytes, created_at, added_at, finished_at, chunk_size, key_no, manifest_hash)
+             VALUES (?1, 'incoming', ?1, ?1, 'Phone', 'delivered', '[]', 0, 1, 1, 1, 0, 1, ?2)",
+            params![[1u8; 16], [2u8; 32]],
+        )
+        .unwrap();
+        let store = Store::prepare(db).unwrap();
+        let kept = store.recent_transfers().unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!((kept[0].added_at, kept[0].expires_at), (1, None));
     }
 
     #[test]
@@ -825,6 +874,8 @@ mod tests {
                     capabilities: Capabilities::default(),
                     online: false,
                     last_seen_at: None,
+                    default_destination: None,
+                    push: false,
                 }])
                 .unwrap();
             let device = store.devices().unwrap().remove(0);

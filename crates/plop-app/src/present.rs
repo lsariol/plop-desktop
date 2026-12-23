@@ -488,7 +488,7 @@ pub fn files_words(names: &[&str]) -> String {
 
 #[cfg(test)]
 pub mod tests {
-    use plop_core::{Settings, SignedIn};
+    use plop_core::{Sending, Settings, SignedIn};
 
     use super::*;
 
@@ -520,6 +520,7 @@ pub mod tests {
             folder: Some(r"C:\Plop\1".into()),
             added_at: 1,
             finished_at: Some(2),
+            expires_at: None,
         }
     }
 
@@ -533,9 +534,12 @@ pub mod tests {
             trusted: true,
             waiting: false,
             online: true,
+            push: false,
             can_receive: true,
+            max_file_bytes: None,
             keys_refused: false,
             approved_by: vec![],
+            default_destination: None,
             last_seen_at: Some(1),
         }
     }
@@ -554,6 +558,7 @@ pub mod tests {
             invite: None,
             comparison: None,
             transfers: vec![],
+            sending: Sending::default(),
             settings: Settings {
                 receive_folder: r"C:\Plop".into(),
             },

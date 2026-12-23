@@ -138,7 +138,7 @@ async fn work_once(core: &Arc<Core>, session: &Arc<Session>) -> Result<()> {
         }
     }
     if std::mem::take(&mut lock(pending).account) {
-        let checked = account::check_password(core, session)
+        let checked = account::refresh(core, session)
             .await
             .inspect_err(|_| lock(pending).account = true);
         result = result.and(checked);

@@ -13,7 +13,8 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::api::{
-    Api, Capabilities, Code, DeviceState, NewDevice, NewSession, SignIn, Step, check_server,
+    AccountRecord, Api, Capabilities, Code, DeviceState, NewDevice, NewSession, SignIn, Step,
+    check_server,
 };
 use crate::engine::{Core, lock};
 use crate::error::{Error, Result};
@@ -21,13 +22,17 @@ use crate::events::{self, Work};
 use crate::secrets::Keys;
 use crate::store::{KnownDevice, now};
 use crate::transfers::Transfers;
-use crate::view::{Account, Connection, Event, LostDevice, Notice, Private, SignedIn, SignedOut};
+use crate::view::{
+    Account, Connection, Event, LostDevice, Notice, Private, Sending, SignedIn, SignedOut,
+};
 use crate::{devices, pairing, partial};
 
 const ACCOUNT: &str = "account";
 const SIGNED_OUT: &str = "signed_out";
 /// When the password last changed, as far as the person knows.
 const PASSWORD_SEEN: &str = "password_seen";
+/// What the server last said about sending.
+pub(crate) const SENDING: &str = "sending";
 /// Set while a reset code is being used. If the answer is lost, the next sign-in still knows that
 /// the account started over.
 const RESETTING: &str = "resetting";
@@ -70,6 +75,8 @@ pub(crate) struct Session {
     pub upload_slots: Arc<Semaphore>,
     /// Held while asking for the device list, so an older answer never follows a newer one.
     pub refreshing: tokio::sync::Mutex<()>,
+    /// The same for what the server says about the account.
+    refreshing_account: tokio::sync::Mutex<()>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -266,6 +273,7 @@ fn start_session(
         chunk_budget: Arc::new(Semaphore::new(CHUNK_BUDGET)),
         upload_slots: Arc::new(Semaphore::new(UPLOADS)),
         refreshing: tokio::sync::Mutex::default(),
+        refreshing_account: tokio::sync::Mutex::default(),
         tasks: Mutex::default(),
     });
     devices::recompute(core, &session)?;
@@ -336,9 +344,23 @@ pub(crate) async fn change_password(core: &Core, password: &Private) -> Result<(
     session.api.change_password(&password.0).await
 }
 
-/// Tells the person when another device changed the password, also after being offline.
-pub(crate) async fn check_password(core: &Core, session: &Session) -> Result<()> {
+/// Asks the server about the account: its password, what may be sent and where that goes.
+pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
+    let _refreshing = session.refreshing_account.lock().await;
     let found = session.api.account().await?;
+    let sending = Sending {
+        needs_online: found.policy.policy == "relay",
+        most_bytes: found.policy.max_transfer_bytes,
+        has_defaults: found.default_destination.is_some(),
+        default_destination: found.default_destination.flatten(),
+    };
+    core.store.set(SENDING, &sending)?;
+    core.emit(Event::Sending(sending));
+    check_password(core, session, &found)
+}
+
+/// Tells the person when another device changed the password, also after being offline.
+fn check_password(core: &Core, session: &Session, found: &AccountRecord) -> Result<()> {
     let seen: Option<Option<jiff::Timestamp>> = core.store.setting(PASSWORD_SEEN)?;
     let now = found.password_changed_at;
     if seen == Some(now) {
@@ -647,6 +669,8 @@ fn forget_keys(core: &Arc<Core>) -> Result<()> {
     core.store.forget_account()?;
     partial::sweep(core);
     core.store.unset(PASSWORD_SEEN)?;
+    core.store.unset(SENDING)?;
+    core.emit(Event::Sending(Sending::default()));
     core.store.unset(ACCOUNT)
 }
 

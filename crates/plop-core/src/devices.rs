@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use plop_protocol::{Id, Statement, StatementKind, trust};
 
-use crate::account::{Known, Session, end_later};
+use crate::account::{self, Known, Session, end_later};
 use crate::api::DeviceState;
 use crate::engine::Core;
 use crate::error::{Error, Result};
@@ -173,9 +173,12 @@ pub(crate) fn show(core: &Core, session: &Session, known: &Known) {
             trusted: known.trust.trusted.contains(&d.id),
             waiting: is_waiting(d),
             online: known.online.contains(&d.id),
+            push: d.push,
             can_receive: d.capabilities.receive,
+            max_file_bytes: d.capabilities.max_file_bytes,
             keys_refused: d.keys_refused,
             approved_by: approvers(&known.statements, &known.trust.trusted, &d.id),
+            default_destination: d.default_destination,
             last_seen_at: d.last_seen_at,
         })
         .collect();
@@ -246,6 +249,41 @@ pub(crate) async fn rename(core: &Arc<Core>, device: Id, name: &str) -> Result<(
     }
     session.api.rename_device(&device, name).await?;
     refresh(core, &session).await
+}
+
+/// Chooses where a device's new sends go. None means the account's default.
+pub(crate) async fn set_device_default(core: &Arc<Core>, device: Id, to: Option<Id>) -> Result<()> {
+    let session = check_default(core, to)?;
+    if to == Some(device) {
+        return Err(Error::refused("A device can't send to itself."));
+    }
+    session.api.set_device_default(&device, to).await?;
+    refresh(core, &session).await
+}
+
+/// Chooses where every device without a default of its own sends to.
+pub(crate) async fn set_account_default(core: &Arc<Core>, to: Option<Id>) -> Result<()> {
+    let session = check_default(core, to)?;
+    session.api.set_account_default(to).await?;
+    account::refresh(core, &session).await
+}
+
+fn check_default(core: &Core, to: Option<Id>) -> Result<Arc<Session>> {
+    let session = core.session()?;
+    if !session.is_trusted() {
+        return Err(Error::refused("This device isn't part of the account yet."));
+    }
+    if !core.sending().has_defaults {
+        return Err(Error::refused(
+            "This server doesn't have default devices yet. It needs an update.",
+        ));
+    }
+    if to.is_some_and(|to| !session.trusts(&to)) {
+        return Err(Error::refused(
+            "That device isn't one of your trusted devices.",
+        ));
+    }
+    Ok(session)
 }
 
 pub(crate) fn plan_revoke(core: &Core, device: Id) -> Result<Vec<LostDevice>> {
