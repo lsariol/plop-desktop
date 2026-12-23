@@ -17,6 +17,7 @@ use plop_os::window::ContrastTheme;
 
 use super::{Assets, QuickSend, Shell};
 use crate::app::Plop;
+use crate::app::tests::Taking;
 use crate::drafts::{Draft, Place};
 use crate::engine::{Answer, Engine};
 use crate::palette::{DARK, LIGHT, Palette};
@@ -207,6 +208,73 @@ fn removing_a_phone_asks_about_its_inbox(cx: &mut TestAppContext) {
     draw("remove-pc", SMALLEST, cx, |_, cx| {
         assert_eq!(cx.debug_bounds("inboxes"), None);
     });
+}
+
+/// Presses and lets go of each key, as buttons wait for the second.
+fn press(keys: &str, cx: &mut VisualTestContext) {
+    for key in keys.split(' ') {
+        cx.simulate_keystrokes(key);
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn enter_presses_the_button_that_has_the_focus(cx: &mut TestAppContext) {
+    let sent = |keys: &str, scene, cx: &mut TestAppContext| {
+        let engine = Taking::default();
+        let mut open = false;
+        draw(scene, SMALLEST, cx, |plop, cx| {
+            let (_, events) = unbounded();
+            plop.update(cx, |plop, cx| {
+                plop.use_engine(Rc::new(engine.clone()), events, cx);
+            });
+            press(keys, cx);
+            open = plop.read_with(cx, |plop, _| plop.asking.is_some());
+        });
+        (engine.sent.borrow().len(), open)
+    };
+    assert_eq!(sent("enter", "remove-pc", cx), (0, true));
+    assert_eq!(sent("tab enter", "remove-pc", cx), (0, false));
+    assert_eq!(sent("tab tab enter", "remove-pc", cx), (1, false));
+    // In a text field, it's the answer itself.
+    assert_eq!(sent("enter", "rename", cx), (1, false));
+    assert_eq!(sent("escape", "remove-pc", cx), (0, false));
+}
+
+#[gpui::test]
+fn an_inbox_is_kept_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    // Two choices, "Cancel", "Remove".
+    let keeps = |keys: &str, scene, cx: &mut TestAppContext| {
+        let engine = Taking::default();
+        draw(scene, SMALLEST, cx, |plop, cx| {
+            let (_, events) = unbounded();
+            plop.update(cx, |plop, cx| {
+                plop.use_engine(Rc::new(engine.clone()), events, cx);
+            });
+            engine.refuses.set(true);
+            press(keys, cx);
+            // Without a connection, the question stays and so does the answer.
+            engine.refuses.set(false);
+            press("enter", cx);
+            assert!(plop.read_with(cx, |plop, _| plop.asking.is_none()));
+        });
+        let sent = engine.sent.borrow();
+        let kept = sent.iter().map(|command| match command {
+            Command::Revoke { keep_received, .. } => *keep_received,
+            other => panic!("{other:?}"),
+        });
+        kept.collect::<Vec<_>>()
+    };
+    let without = keeps("tab tab tab tab enter", "remove-phone", cx);
+    assert_eq!(without, [false, false]);
+    let with = keeps("tab tab space tab tab enter", "remove-phone", cx);
+    assert_eq!(with, [true, true]);
+    // There's nothing to choose.
+    assert_eq!(keeps("tab tab enter", "remove-pc", cx), [false, false]);
+    let old = keeps("tab tab enter", "remove-old-server", cx);
+    assert_eq!(old, [false, false]);
 }
 
 fn draft(plop: &Entity<Plop>, place: Place, cx: &mut VisualTestContext) -> Draft {

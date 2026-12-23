@@ -4,7 +4,8 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window, div, px,
+    IntoElement, KeyBinding, NoAction, ParentElement as _, Render, Styled as _, Subscription,
+    Window, div, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::radio::RadioGroup;
@@ -20,6 +21,11 @@ use crate::present::{self, Tone};
 use crate::removal::{Choice, Inboxes, Removal};
 use crate::text::plain;
 use crate::theme::{Colors as _, color};
+
+/// Enter presses the button that has the focus, instead of closing the question.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new("enter", NoAction {}, Some("Ask"))]);
+}
 
 pub struct Ask {
     plop: Entity<Plop>,
@@ -54,7 +60,8 @@ impl Ask {
                 .border_color(color(p.border))
                 .rounded(px(16.))
                 // Room for the ring around the control that has the focus.
-                .child(div().p(px(4.)).child(ask.clone()))
+                .child(div().p(px(4.)).key_context("Ask").child(ask.clone()))
+                .on_ok(|_, _, _| false)
                 .on_close(move |_, _, cx| plop.update(cx, |plop, cx| plop.ask(None, cx)))
         });
     }
