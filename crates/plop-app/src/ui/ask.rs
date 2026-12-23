@@ -123,7 +123,6 @@ impl Ask {
                         this.close(cx);
                     }
                     Err(problem) => {
-                        tracing::warn!(err = %problem, "a command failed");
                         this.error = Some(present::problem_words(&problem));
                         failed(this, problem, cx);
                     }

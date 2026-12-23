@@ -234,7 +234,7 @@ impl Plop {
                 let words = Some(present::problem_words(&problem));
                 // It's tried again every minute, which would fill the log.
                 if self.broken != words {
-                    tracing::error!(err = %problem, "the engine couldn't start");
+                    tracing::error!(why = ?problem.kind, "the engine couldn't start");
                 }
                 self.broken = words;
             }
@@ -278,7 +278,6 @@ impl Plop {
         let answer = self.run(command);
         cx.spawn(async move |this, cx| {
             if let Err(problem) = answer.await {
-                tracing::warn!(err = %problem, "a command failed");
                 let _ = this.update(cx, |this, cx| {
                     this.message = Some((Tone::Bad, present::problem_words(&problem)));
                     cx.notify();

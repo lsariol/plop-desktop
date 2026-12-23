@@ -405,7 +405,7 @@ impl Plop {
             let _ = this.update(cx, |this, cx| match answer {
                 Ok(reply) => this.accepted(place, &reply, cx),
                 Err(problem) => {
-                    tracing::warn!(err = %problem, "a draft couldn't be sent");
+                    tracing::warn!(why = ?problem.kind, "a draft couldn't be sent");
                     this.cannot_send(place, problem_words(&problem), cx);
                     this.look_at_files(place, cx);
                 }
