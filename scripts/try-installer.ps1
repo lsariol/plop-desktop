@@ -32,6 +32,7 @@ function Find-Traces {
     )
     $places | Where-Object { Test-Path -LiteralPath $_ }
     if (Get-ItemProperty $run -Name Plop -ErrorAction SilentlyContinue) { "$run, value Plop" }
+    cmdkey /list | Select-String 'target=(Plop/\S+)' | ForEach-Object { "credential $($_.Matches[0].Groups[1].Value)" }
     Get-Process plop -ErrorAction SilentlyContinue | ForEach-Object { "process $($_.Id), $($_.Path)" }
 }
 
@@ -66,7 +67,7 @@ Invoke-Silently $Setup @('--silent')
 $installed = (Get-ItemProperty $uninstall -ErrorAction SilentlyContinue).DisplayVersion
 if ($installed -ne $Version) { Stop-Trying "Installed Apps shows version '$installed', not $Version." }
 $startup = (Get-ItemProperty $run -Name Plop -ErrorAction SilentlyContinue).Plop
-if ($startup -notlike "*$folder\Plop.exe*") { Stop-Trying "Plop doesn't start with Windows. Its entry: '$startup'." }
+if ($startup -ne "`"$folder\Plop.exe`" --background") { Stop-Trying "Plop doesn't start quietly with Windows. Its entry: '$startup'." }
 Write-Host "$ok Installed"
 
 Start-Process (Join-Path $folder 'Plop.exe') -ArgumentList '--background'
@@ -81,6 +82,10 @@ $processes = @(Get-Process plop -ErrorAction SilentlyContinue)
 if ($processes.Count -ne 1) { Stop-Trying "$($processes.Count) Plops are running, not one." }
 if (Select-String -Path $log -Pattern 'ERROR' -Quiet) { Stop-Trying "Plop logged an error." }
 Write-Host "$ok Started, and still running"
+
+# Stands in for a sign-in, which only Plop itself can remove.
+cmdkey /generic:Plop/token /user:Plop /pass:made-up | Out-Null
+if (-not (@(Find-Traces) -match 'credential')) { Stop-Trying "The made-up sign-in wasn't stored." }
 
 # This also stops Plop, as it does for a person who uninstalls it while it runs.
 Invoke-Silently (Join-Path $folder 'Uninstall.exe') @('--silent', '--delete-data')

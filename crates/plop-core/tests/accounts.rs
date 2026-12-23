@@ -599,6 +599,50 @@ async fn leaving_removes_the_keys_and_keeps_the_files() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn deleting_plop_leaves_the_account_and_forgets_the_keys() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let (account, me) = desk.account();
+    desk.engine = None;
+    plop_core::remove_for_good(desk.options.clone(), Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert_eq!(
+        server.device_state(&account, &me),
+        Some(DeviceState::Revoked)
+    );
+    assert!(desk.options.secrets.load("keys").unwrap().is_none());
+    assert!(desk.options.secrets.load("token").unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deleting_plop_forgets_the_keys_even_when_the_server_isnt_told() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let (account, me) = desk.account();
+    desk.engine = None;
+    plop_core::remove_for_good(desk.options.clone(), Duration::ZERO)
+        .await
+        .unwrap();
+    assert_ne!(
+        server.device_state(&account, &me),
+        Some(DeviceState::Revoked)
+    );
+    assert!(desk.options.secrets.load("keys").unwrap().is_none());
+    assert!(desk.options.secrets.load("token").unwrap().is_none());
+
+    // The same when there's no database to open.
+    desk.options.secrets.save("keys", b"left over").unwrap();
+    desk.options.data_folder = desk.folder.0.join("nowhere").join("data");
+    plop_core::remove_for_good(desk.options.clone(), Duration::from_secs(20))
+        .await
+        .unwrap();
+    assert!(desk.options.secrets.load("keys").unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_reset_account_starts_over() {
     let server = FakeServer::start().await;
     let mut desk = Desk::new();
