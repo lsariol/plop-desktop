@@ -257,9 +257,9 @@ impl Ask {
         let height = window.viewport_size().height;
         let mut inboxes = Self::inboxes(removal, snapshot.sending.has_defaults, cx);
         // In a small window, it scrolls together with the list.
-        let is_apart = removal.lost.is_empty() || height >= px(620.);
+        let is_apart = removal.lost.is_empty() || height >= px(600.);
         let below = if is_apart { inboxes.take() } else { None };
-        let taken = if below.is_some() { px(480.) } else { px(300.) };
+        let taken = if below.is_some() { px(435.) } else { px(300.) };
         let room = (height - taken).clamp(px(120.), px(400.));
         v_flex()
             .gap(px(16.))
@@ -271,9 +271,12 @@ impl Ask {
                     v_flex()
                         .children(removal.lost.iter().map(|(lost, choice)| {
                             let id = lost.id;
+                            let name = plain(&lost.name);
+                            let selector = format!("lost {name}");
                             let row = row(cx)
+                                .debug_selector(|| selector)
                                 .child(
-                                    v_flex().child(strong(plain(&lost.name)).truncate()).child(
+                                    v_flex().child(strong(name).truncate()).child(
                                         soft(
                                             format!(
                                                 "Code {}. {}",

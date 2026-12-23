@@ -210,6 +210,24 @@ fn removing_a_phone_asks_about_its_inbox(cx: &mut TestAppContext) {
     });
 }
 
+#[gpui::test]
+fn a_list_of_devices_shows_that_it_goes_on(cx: &mut TestAppContext) {
+    // What's left of the usual window inside its frame.
+    let inside = gpui::size(px(884.), px(621.));
+    draw("remove", inside, cx, |plop, cx| {
+        let second = cx.debug_bounds("lost Tablet").expect("two devices follow");
+        let inboxes = cx.debug_bounds("inboxes").unwrap();
+        assert!(second.top() + px(60.) < inboxes.top(), "{second:?}");
+        // "Remove" asks for the missing choice, and that has to fit too.
+        press("tab tab tab tab tab tab tab tab enter", cx);
+        assert!(plop.read_with(cx, |plop, _| plop.asking.is_some()));
+        let buttons = cx.debug_bounds("buttons").unwrap();
+        let dialog = cx.debug_bounds("dialog-0").unwrap();
+        assert!(buttons.bottom() <= dialog.bottom(), "{buttons:?}");
+        assert!(dialog.bottom() <= inside.height, "{dialog:?}");
+    });
+}
+
 /// Presses and lets go of each key, as buttons wait for the second.
 fn press(keys: &str, cx: &mut VisualTestContext) {
     for key in keys.split(' ') {
