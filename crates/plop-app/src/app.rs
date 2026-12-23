@@ -685,6 +685,10 @@ impl Plop {
 
     pub fn go_to(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
+            // A code nobody looks at any more shouldn't let anybody in.
+            if self.snapshot.as_ref().is_some_and(|s| s.invite.is_some()) {
+                self.run_and_tell(Command::CancelInvite, cx);
+            }
             self.page = page;
             self.message = None;
         }

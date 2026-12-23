@@ -3,6 +3,7 @@
 mod ask;
 mod compare;
 mod devices;
+mod invite;
 mod received;
 mod scroll;
 mod settings;
