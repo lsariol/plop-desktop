@@ -28,6 +28,14 @@ pub struct QuickSend {
 
 impl QuickSend {
     pub fn new(plop: Entity<Plop>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        window.on_window_should_close(cx, {
+            let plop = plop.clone();
+            move |_, cx| {
+                plop.update(cx, Plop::close_quick_send);
+                // When Windows closes it, GPUI keeps the window and its graphics card for good.
+                false
+            }
+        });
         look_like_plop(window, cx);
         let composer = cx.new(|cx| Composer::new(plop.clone(), Place::Quick, window, cx));
         composer.read(cx).message_focus(cx).focus(window, cx);
