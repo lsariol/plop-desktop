@@ -6,7 +6,7 @@ use plop_os::hotkey::{Hotkey, Refused};
 
 use crate::app::{Ask, Plop, bring_to_front, open_window, window_number};
 use crate::drafts::Place;
-use crate::preferences::shortcut_of;
+use crate::preferences::{SHORTCUTS, shortcut_of};
 use crate::present::Stage;
 use crate::ui::QuickSend;
 
@@ -24,8 +24,26 @@ pub const SMALLEST: Size<Pixels> = Size {
 pub enum Shortcut {
     #[default]
     Off,
-    Works,
+    /// This one opens Quick Send.
+    Works(String),
+    /// The one the person chose can't be had.
     Refused(Refused),
+    /// The person chose none, and none of Plop's own can be had.
+    NoneFree,
+}
+
+/// The first of Plop's own shortcuts that can be had. The one in use comes first, so it doesn't
+/// change without need.
+fn first_free(now: &Shortcut, mut take: impl FnMut(&str) -> Result<(), Refused>) -> Shortcut {
+    let in_use = match now {
+        Shortcut::Works(now) => SHORTCUTS.iter().find(|s| *s == now),
+        _ => None,
+    };
+    let mut all = in_use.into_iter().chain(&SHORTCUTS);
+    match all.find(|s| take(s).is_ok()) {
+        Some(free) => Shortcut::Works((*free).into()),
+        None => Shortcut::NoneFree,
+    }
 }
 
 /// The person is about to press a new shortcut.
@@ -110,35 +128,38 @@ impl Plop {
 
     /// Takes the shortcut the person wants, or gives it back.
     pub fn follow_shortcut(&mut self, cx: &mut Context<Self>) {
-        if self.is_demo {
+        if !self.is_real() {
             return;
         }
         let taken = if !self.preferences.use_shortcut || self.recording.is_some() {
             self.hotkey = None;
             Shortcut::Off
         } else {
-            match self.take_shortcut() {
-                Ok(()) => Shortcut::Works,
-                Err(why) => Shortcut::Refused(why),
-            }
+            self.take_shortcut().unwrap_or_else(Shortcut::Refused)
         };
         if self.shortcut != taken {
-            if let Shortcut::Refused(why) = &taken {
-                tracing::warn!(err = ?why, "Quick Send's shortcut doesn't work");
+            if matches!(taken, Shortcut::Refused(_) | Shortcut::NoneFree) {
+                tracing::warn!(why = ?taken, "Quick Send's shortcut doesn't work");
             }
             self.shortcut = taken;
             cx.notify();
         }
     }
 
-    fn take_shortcut(&mut self) -> Result<(), Refused> {
+    fn take_shortcut(&mut self) -> Result<Shortcut, Refused> {
         let hotkey = match &mut self.hotkey {
             Some(hotkey) => hotkey,
             None => self
                 .hotkey
                 .insert(Hotkey::new(|| crate::ask(Ask::Shortcut))?),
         };
-        hotkey.take(&self.preferences.shortcut)
+        match &self.preferences.shortcut {
+            Some(chosen) => {
+                hotkey.take(chosen)?;
+                Ok(Shortcut::Works(chosen.clone()))
+            }
+            None => Ok(first_free(&self.shortcut, |s| hotkey.take(s))),
+        }
     }
 
     pub fn use_shortcut(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -173,8 +194,13 @@ impl Plop {
             return;
         };
         match shortcut_of(pressed) {
+            Ok(shortcut) if plop_os::hotkey::types_a_character(&shortcut) => {
+                recording.problem =
+                    Some("Your keyboard types a character with that. Choose another one.");
+                cx.notify();
+            }
             Ok(shortcut) => {
-                self.change(cx, |p| p.shortcut = shortcut);
+                self.change(cx, |p| p.shortcut = Some(shortcut));
                 self.stop_recording(cx);
             }
             Err(problem) => {
@@ -210,5 +236,29 @@ fn window_options(plop: &Plop, cx: &App) -> WindowOptions {
         focus: !plop.quiet,
         app_id: Some(plop.profile.sender.id.clone()),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_free_shortcut_is_used_and_kept() {
+        let with = |now: &Shortcut, busy: &[&str]| {
+            first_free(now, |wanted| match busy.contains(&wanted) {
+                true => Err(Refused::Types),
+                false => Ok(()),
+            })
+        };
+        let works = |shortcut: &str| Shortcut::Works(shortcut.into());
+        let [first, second, third] = SHORTCUTS;
+        assert_eq!(with(&Shortcut::Off, &[]), works(first));
+        assert_eq!(with(&Shortcut::Off, &[first]), works(second));
+        assert_eq!(with(&works(second), &[]), works(second));
+        assert_eq!(with(&works(second), &[first, second]), works(third));
+        assert_eq!(with(&works(third), &SHORTCUTS), Shortcut::NoneFree);
+        // The one the person chose before is no reason to go on with it.
+        assert_eq!(with(&works("Ctrl+Alt+K"), &[]), works(first));
     }
 }

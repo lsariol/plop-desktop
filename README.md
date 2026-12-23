@@ -15,8 +15,9 @@ window, tray icon and notifications.
   Files are chosen, dropped on the window or pasted. The Sent page shows what's under way, what was
   delivered and what couldn't be, and why.
 - **Quick Send:** Ctrl+Alt+P opens a small window for sending from anywhere, and so does the tray
-  menu. The shortcut can be changed or turned off in Settings. What you typed stays there until it's
-  sent.
+  menu. Where your keyboard types a character with that, or another program has it, Plop takes
+  another shortcut. Settings shows which one, and it can be changed or turned off there. What you
+  typed stays in the window until it's sent.
 - **Default destinations:** a PC can send to a device of your choice unless you pick another one, and
   so can the whole account, if the server supports it.
 - **Interruptions:** a transfer cut off by a lost connection or a restart goes on where it

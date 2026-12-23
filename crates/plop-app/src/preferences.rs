@@ -29,14 +29,15 @@ pub struct Preferences {
     pub window: Option<Placement>,
     /// Whether a shortcut opens Quick Send from anywhere.
     pub use_shortcut: bool,
-    /// As it's shown: `Ctrl+Alt+P`.
-    pub shortcut: String,
+    /// The one the person chose, as it's shown: `Ctrl+Alt+K`. None for one of Plop's own.
+    pub shortcut: Option<String>,
     /// Quick Send stays in front of other windows.
     pub quick_on_top: bool,
 }
 
-/// Opens Quick Send until the person chooses another.
-pub const SHORTCUT: &str = "Ctrl+Alt+P";
+/// The first of these that's free opens Quick Send until the person chooses another. Ctrl+Alt+P
+/// types a character on some keyboards, and the last one does on none.
+pub const SHORTCUTS: [&str; 3] = ["Ctrl+Alt+P", "Ctrl+Alt+Shift+P", "Ctrl+Alt+F9"];
 
 impl Default for Preferences {
     fn default() -> Self {
@@ -48,7 +49,7 @@ impl Default for Preferences {
             server: None,
             window: None,
             use_shortcut: true,
-            shortcut: SHORTCUT.into(),
+            shortcut: None,
             quick_on_top: true,
         }
     }
@@ -82,9 +83,7 @@ impl Preferences {
             Err(_) => Self::default(),
         };
         read.window = read.window.filter(Placement::is_usable);
-        if !plop_os::hotkey::is_shortcut(&read.shortcut) {
-            read.shortcut = SHORTCUT.into();
-        }
+        read.shortcut = read.shortcut.filter(|s| plop_os::hotkey::is_shortcut(s));
         read
     }
 
@@ -156,7 +155,7 @@ mod tests {
         let old = Preferences::load(&folder);
         assert!(old.set_up && old.notifications && old.use_shortcut);
         std::fs::write(folder.join(FILE), r#"{"shortcut": "Ctrl+"}"#).unwrap();
-        assert_eq!(Preferences::load(&folder).shortcut, SHORTCUT);
+        assert_eq!(Preferences::load(&folder).shortcut, None);
         let tiny = r#"{"window": {"x":0,"y":0,"width":3,"height":3,"maximized":false}}"#;
         std::fs::write(folder.join(FILE), tiny).unwrap();
         assert_eq!(Preferences::load(&folder).window, None);
@@ -177,6 +176,7 @@ mod tests {
         for keys in ["ctrl-alt-p", "alt-shift-f1", "ctrl-shift-0"] {
             assert!(plop_os::hotkey::is_shortcut(&of(keys).unwrap()));
         }
+        assert!(SHORTCUTS.iter().all(|s| plop_os::hotkey::is_shortcut(s)));
     }
 
     #[test]

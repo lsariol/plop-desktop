@@ -199,6 +199,12 @@ impl Plop {
         plop
     }
 
+    /// Whether it may use what it shares with other programs, such as notifications. A demo and
+    /// tests mustn't.
+    pub(crate) fn is_real(&self) -> bool {
+        !self.is_demo && !cfg!(test)
+    }
+
     // The engine
 
     pub fn start_engine(&mut self, cx: &mut Context<Self>) {
@@ -299,7 +305,7 @@ impl Plop {
                 snapshot.apply(&event);
                 for device in notices::no_longer_waiting(&before, &snapshot.devices) {
                     let tag = notices::tag(&device);
-                    if !self.is_demo {
+                    if !self.is_demo && !cfg!(test) {
                         self.profile.sender.withdraw(notices::WAITING, &tag);
                     }
                 }
@@ -307,7 +313,7 @@ impl Plop {
             None => {
                 if let Event::Everything(snapshot) = &event {
                     self.snapshot = Some((**snapshot).clone());
-                    if !self.is_demo && !snapshot.devices.iter().any(|device| device.waiting) {
+                    if self.is_real() && !snapshot.devices.iter().any(|device| device.waiting) {
                         // Left from before Plop was closed.
                         self.profile.sender.withdraw_group(notices::WAITING);
                     }
@@ -750,7 +756,7 @@ impl Plop {
             "Plop's window couldn't open ({why:#}). Plop keeps receiving. Restart Windows if this happens again."
         );
         // The message waits for the person, and Plop goes on meanwhile.
-        if !self.is_demo {
+        if self.is_real() {
             std::thread::spawn(move || plop_os::process::tell_plainly("Plop", &words));
         }
     }

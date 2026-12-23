@@ -23,6 +23,7 @@ use crate::app::{Asking, Page, Plop};
 use crate::drafts::{Attached, Draft, Drafts, Found};
 use crate::engine::{Answer, Engine};
 use crate::outbox::Outbox;
+use crate::preferences::SHORTCUTS;
 use crate::quick::Shortcut;
 use crate::removal::{Choice, Removal};
 use crate::updates::{Ready, Update};
@@ -80,7 +81,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     let mut update = Update::UpToDate;
     let mut startup = Startup::On;
     let mut broken = None;
-    let mut shortcut = Shortcut::Works;
+    let mut shortcut = Shortcut::Works(SHORTCUTS[0].into());
     let mut s = ready();
     let mut draft = Draft::default();
     match scene {

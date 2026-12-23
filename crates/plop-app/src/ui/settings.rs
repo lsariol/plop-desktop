@@ -19,7 +19,7 @@ use super::widgets::{
 };
 use crate::app::{Asking, Plop};
 use crate::outbox;
-use crate::preferences::OnClose;
+use crate::preferences::{OnClose, SHORTCUTS};
 use crate::present::{self, Tone};
 use crate::quick::{Recording, Shortcut};
 use crate::text::plain;
@@ -158,7 +158,11 @@ fn destinations(plop: &Entity<Plop>, cx: &App) -> Option<gpui::Div> {
 fn quick_send(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
     let this = plop.read(cx);
     let on = this.preferences.use_shortcut;
-    let shortcut = &this.preferences.shortcut;
+    let chosen = this.preferences.shortcut.as_deref();
+    let shortcut = match &this.shortcut {
+        Shortcut::Works(shortcut) => shortcut,
+        _ => chosen.unwrap_or(SHORTCUTS[0]),
+    };
     let control = Switch::new("shortcut")
         .focus_ring(false)
         .checked(on)
@@ -168,7 +172,8 @@ fn quick_send(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
             let plop = plop.clone();
             move |on, _, cx| plop.update(cx, |plop, cx| plop.use_shortcut(*on, cx))
         });
-    let works = on && !matches!(this.shortcut, Shortcut::Refused(_));
+    let fails = matches!(this.shortcut, Shortcut::Refused(_) | Shortcut::NoneFree);
+    let works = on && !fails;
     let meaning = if works {
         format!("{shortcut} opens a small window for sending, whatever you're doing.")
     } else {
@@ -178,10 +183,17 @@ fn quick_send(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
         Shortcut::Refused(Refused::Taken) => Some(format!(
             "Another program uses {shortcut}, so it can't open Quick Send. Choose another one."
         )),
+        Shortcut::Refused(Refused::Types) => Some(format!(
+            "Your keyboard types a character with {shortcut}, so it can't open Quick Send. Choose another one."
+        )),
         Shortcut::Refused(Refused::Other(_)) => Some(format!(
             "Windows didn't let Plop use {shortcut}. Choose another one."
         )),
-        Shortcut::Off | Shortcut::Works => None,
+        Shortcut::NoneFree => Some(
+            "Plop's own shortcuts are taken on this PC, so none opens Quick Send. Choose another one."
+                .into(),
+        ),
+        Shortcut::Off | Shortcut::Works(_) => None,
     };
     let change = match &this.recording {
         Some(recording) => record(plop, recording, cx).into_any_element(),
