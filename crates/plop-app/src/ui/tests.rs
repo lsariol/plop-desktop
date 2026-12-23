@@ -102,8 +102,12 @@ const QUICK: [&str; 9] = [
     "quick-long",
 ];
 
-const QUESTIONS: [&str; 7] = [
+const QUESTIONS: [&str; 11] = [
     "remove",
+    "remove-phone",
+    "remove-both",
+    "remove-pc",
+    "remove-old-server",
     "long-names",
     "rename",
     "password",
@@ -189,6 +193,20 @@ fn a_question_never_hides_its_buttons(cx: &mut TestAppContext) {
             assert!(dialog.bottom() <= SMALLEST.height, "{scene}: {dialog:?}");
         });
     }
+}
+
+#[gpui::test]
+fn removing_a_phone_asks_about_its_inbox(cx: &mut TestAppContext) {
+    for (scene, size) in [("remove-phone", SMALLEST), ("remove-both", USUAL)] {
+        draw(scene, size, cx, |_, cx| {
+            let inboxes = cx.debug_bounds("inboxes").expect("there's a choice");
+            let buttons = cx.debug_bounds("buttons").unwrap();
+            assert!(inboxes.bottom() <= buttons.top(), "{scene}: {inboxes:?}");
+        });
+    }
+    draw("remove-pc", SMALLEST, cx, |_, cx| {
+        assert_eq!(cx.debug_bounds("inboxes"), None);
+    });
 }
 
 fn draft(plop: &Entity<Plop>, place: Place, cx: &mut VisualTestContext) -> Draft {

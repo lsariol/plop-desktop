@@ -147,6 +147,25 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             removal.choose(&id(LAPTOP), Choice::Keep);
             asking = Some(Asking::Remove(removal));
         }
+        "remove-phone" | "remove-old-server" => {
+            page = Page::Devices;
+            asking = Some(Asking::Remove(Removal::new(id(TABLET), "web", vec![])));
+            if scene == "remove-old-server" {
+                s.sending = Sending::default();
+            }
+        }
+        "remove-both" => {
+            page = Page::Devices;
+            let mut removal = Removal::new(id(PHONE), "web", lost(&s, &id(PHONE)));
+            removal.choose(&id(LAPTOP), Choice::Keep);
+            removal.choose(&id(TABLET), Choice::Remove);
+            removal.keep_received = true;
+            asking = Some(Asking::Remove(removal));
+        }
+        "remove-pc" => {
+            page = Page::Devices;
+            asking = Some(Asking::Remove(Removal::new(id(LAPTOP), "desktop", vec![])));
+        }
         "rename" => {
             page = Page::Devices;
             asking = Some(Asking::Rename(id(PHONE)));

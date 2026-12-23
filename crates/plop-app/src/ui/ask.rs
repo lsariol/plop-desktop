@@ -17,7 +17,7 @@ use super::widgets::{
 };
 use crate::app::{Asking, Plop};
 use crate::present::{self, Tone};
-use crate::removal::{Choice, Removal};
+use crate::removal::{Choice, Inboxes, Removal};
 use crate::text::plain;
 use crate::theme::{Colors as _, color};
 
@@ -247,40 +247,48 @@ impl Ask {
             "It approved the devices below, so your devices would stop trusting them too. Keep only those you know."
         };
         // Everything else in the dialog has to stay visible, the buttons above all.
-        let room = (window.viewport_size().height - px(300.)).clamp(px(120.), px(280.));
+        let height = window.viewport_size().height;
+        let mut inboxes = Self::inboxes(removal, snapshot.sending.has_defaults, cx);
+        // In a small window, it scrolls together with the list.
+        let is_apart = removal.lost.is_empty() || height >= px(620.);
+        let below = if is_apart { inboxes.take() } else { None };
+        let taken = if below.is_some() { px(480.) } else { px(300.) };
+        let room = (height - taken).clamp(px(120.), px(400.));
         v_flex()
             .gap(px(16.))
             .child(big(format!("Remove {name}?"), 21.).truncate())
             .child(div().line_height(px(22.)).child(words))
-            .child(
+            .children((!removal.lost.is_empty()).then(|| {
                 scroll(
                     "lost",
-                    v_flex().children(removal.lost.iter().map(|(lost, choice)| {
-                        let id = lost.id;
-                        let row = row(cx)
-                            .child(
-                                v_flex().child(strong(plain(&lost.name)).truncate()).child(
-                                    soft(
-                                        format!(
-                                            "Code {}. {}",
-                                            id.short(),
-                                            present::approved_by(&snapshot, &lost.approved_by)
-                                                .unwrap_or_default()
-                                        ),
-                                        cx,
+                    v_flex()
+                        .children(removal.lost.iter().map(|(lost, choice)| {
+                            let id = lost.id;
+                            let row = row(cx)
+                                .child(
+                                    v_flex().child(strong(plain(&lost.name)).truncate()).child(
+                                        soft(
+                                            format!(
+                                                "Code {}. {}",
+                                                id.short(),
+                                                present::approved_by(&snapshot, &lost.approved_by)
+                                                    .unwrap_or_default()
+                                            ),
+                                            cx,
+                                        )
+                                        .line_clamp(2),
+                                    ),
+                                )
+                                .child(
+                                    RadioGroup::horizontal(gpui::SharedString::from(format!(
+                                        "choice {id}"
+                                    )))
+                                    .child(choice_button("keep", "Keep"))
+                                    .child(choice_button("remove", "Remove too"))
+                                    .selected_index(
+                                        choice.map(|c| usize::from(c == Choice::Remove)),
                                     )
-                                    .line_clamp(2),
-                                ),
-                            )
-                            .child(
-                                RadioGroup::horizontal(gpui::SharedString::from(format!(
-                                    "choice {id}"
-                                )))
-                                .child(choice_button("keep", "Keep"))
-                                .child(choice_button("remove", "Remove too"))
-                                .selected_index(choice.map(|c| usize::from(c == Choice::Remove)))
-                                .on_change(cx.listener(
-                                    move |this, chosen: &usize, _, cx| {
+                                    .on_change(cx.listener(move |this, chosen: &usize, _, cx| {
                                         let choice = match chosen {
                                             0 => Choice::Keep,
                                             _ => Choice::Remove,
@@ -293,16 +301,71 @@ impl Ask {
                                             }
                                             cx.notify();
                                         });
-                                    },
-                                )),
-                            );
-                        reach(gpui::SharedString::from(format!("lost {id}")), row)
-                    })),
+                                    })),
+                                );
+                            reach(gpui::SharedString::from(format!("lost {id}")), row)
+                        }))
+                        .children(inboxes),
                 )
-                .max_height(room),
-            )
+                .max_height(room)
+            }))
+            .children(below)
             .child(self.buttons("Cancel", "Remove", Self::remove, cx))
             .into_any_element()
+    }
+}
+
+impl Ask {
+    /// Asks what becomes of the things a phone or browser received. Older servers don't pass the
+    /// answer on, and then everything is erased.
+    fn inboxes(removal: &Removal, has_choice: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let [always, erase, erased, keep, kept] = match removal.inboxes() {
+            Inboxes::None => return None,
+            Inboxes::Its => [
+                "Its Inbox is erased when Plop next opens there.",
+                "Erase its Inbox",
+                "What it received is erased when Plop next opens there, not before.",
+                "Keep it there",
+                "Whoever has the device can still open what it received.",
+            ],
+            Inboxes::Theirs => [
+                "The Inbox of every phone and browser you remove here is erased when Plop next opens there.",
+                "Erase their Inboxes",
+                "Each is erased when Plop next opens there, not before.",
+                "Keep them there",
+                "Whoever has the devices can still open what they received.",
+            ],
+        };
+        let section = v_flex()
+            .debug_selector(|| "inboxes".into())
+            .gap(px(8.))
+            .line_height(px(22.));
+        if !has_choice {
+            return Some(section.child(always).into_any_element());
+        }
+        let is_for_all = removal.inboxes() == Inboxes::Theirs;
+        let section = section.children(
+            is_for_all.then_some("This goes for every phone and browser you remove here:"),
+        );
+        let answer = |id, words: &'static str, why: &'static str| {
+            choice_button(id, words)
+                .accessibility_label(format!("{words}. {why}"))
+                .child(soft(why, cx))
+        };
+        let group = RadioGroup::vertical("inboxes")
+            .child(answer("erase", erase, erased))
+            .child(answer("keep", keep, kept))
+            .selected_index(Some(usize::from(removal.keep_received)))
+            .on_change(cx.listener(|this, chosen: &usize, _, cx| {
+                let keep_received = *chosen == 1;
+                this.plop.update(cx, |plop, cx| {
+                    if let Some(Asking::Remove(removal)) = &mut plop.asking {
+                        removal.keep_received = keep_received;
+                    }
+                    cx.notify();
+                });
+            }));
+        Some(reach("inboxes", section.child(group)).into_any_element())
     }
 }
 
