@@ -142,6 +142,18 @@ impl Drop for Engine {
     }
 }
 
+/// For a PC whose Plop is being deleted with its data: takes it out of the account, and deletes its
+/// keys and sign-in even when the server can't be told within `patience`.
+pub async fn remove_for_good(options: Options, patience: Duration) -> Result<(), Problem> {
+    let vault = Vault(options.secrets.clone());
+    if let Ok(engine) = Engine::start(options) {
+        // If it isn't told, the account's other devices still show this one, and can remove it.
+        let _ = tokio::time::timeout(patience, engine.run(Command::Leave)).await;
+    }
+    vault.forget_sign_in()?;
+    Ok(vault.forget_keys()?)
+}
+
 /// A stream of events. It ends when the engine is dropped.
 pub struct Events {
     first: Option<Event>,

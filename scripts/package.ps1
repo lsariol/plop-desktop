@@ -21,7 +21,7 @@ if (-not $Version) {
 if (-not $Out) { $Out = Join-Path (Get-Location) ".dev\releases" }
 
 $tools = [ordered]@{
-    'inlay'       = 'cargo install --locked --git https://github.com/lsariol/inlay --rev <commit> inlay inlay-setup, with the commit in .github/workflows/release.yml'
+    'inlay'       = 'cargo install --locked --git https://github.com/lsariol/inlay --tag v0.1.0 inlay inlay-setup'
     'vpk'         = 'dotnet tool install -g vpk --version 1.3.39-g8d2844f'
     'cargo-about' = 'cargo install --locked cargo-about --version 0.9.3 --features cli'
 }
