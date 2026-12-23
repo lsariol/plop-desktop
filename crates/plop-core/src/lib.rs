@@ -21,7 +21,7 @@ mod store;
 mod transfers;
 mod view;
 
-pub use engine::{Engine, Events, Options, Timing};
+pub use engine::{Engine, Events, Options, Timing, remove_for_good};
 pub use plop_protocol::{Id, limits};
 pub use secrets::{MemorySecrets, SecretStore, WindowsSecrets};
 pub use view::*;

@@ -124,7 +124,13 @@ fn install_hooks(profile: &Profile) {
                 let _ = plop_os::startup::show_installed_version("Plop", &version.to_string());
             }
         })
-        .on_before_uninstall_fast_callback(|_| profile.unregister())
+        .on_before_uninstall_fast_callback(|_| {
+            profile.unregister();
+            // Set by Inlay's uninstaller when the person has it delete all files and data.
+            if std::env::var_os("INLAY_DELETE_DATA").is_some_and(|value| value == "1") {
+                engine::remove_for_good(profile);
+            }
+        })
         .run();
 }
 
@@ -232,7 +238,6 @@ fn run(profile: Rc<Profile>, args: &[String], is_demo: bool) {
                     return;
                 }
                 let _ = scene;
-                keep_startup_quiet(&plop.profile);
                 if !background {
                     plop.open(None, cx);
                 }
@@ -288,14 +293,4 @@ fn register_notifications(profile: &Profile) -> std::io::Result<()> {
     let exe = std::env::current_exe()?;
     let command = format!("\"{}\" {TOAST}", exe.display());
     profile.sender.register(profile.name, &icon, &command)
-}
-
-/// The installer's startup entry doesn't say to stay in the tray, so Plop completes it.
-fn keep_startup_quiet(profile: &Profile) {
-    let is_loud = |command: String| !command.ends_with(BACKGROUND);
-    if profile.startup.command().is_some_and(is_loud)
-        && let Err(e) = profile.startup.turn_on(BACKGROUND)
-    {
-        tracing::warn!(err = %e, "Plop opens its window when Windows starts");
-    }
 }

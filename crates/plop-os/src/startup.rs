@@ -70,7 +70,7 @@ impl Entry {
     }
 
     /// The command of the entry, if there is one.
-    pub fn command(&self) -> Option<String> {
+    fn command(&self) -> Option<String> {
         CURRENT_USER
             .open(&self.run)
             .and_then(|key| key.get_string(&self.name))

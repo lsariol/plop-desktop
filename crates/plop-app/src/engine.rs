@@ -37,24 +37,14 @@ pub fn start(profile: &Profile) -> Result<(Rc<dyn Engine>, Events), Problem> {
         kind: ProblemKind::Local,
         message,
     };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .thread_name("engine")
-        .enable_all()
-        .build()
-        .map_err(|e| local(format!("Windows: Plop's threads couldn't start ({e}).")))?;
+    let runtime =
+        threads().map_err(|e| local(format!("Windows: Plop's threads couldn't start ({e}).")))?;
     std::fs::create_dir_all(&profile.data)
         .map_err(|e| local(format!("Disk: {}: {e}", profile.data.display())))?;
 
-    let options = Options::new(
-        profile.data.clone(),
-        profile.received.clone(),
-        Arc::new(WindowsSecrets::new(profile.credentials)),
-        env!("CARGO_PKG_VERSION"),
-    );
     let engine = {
         let _inside = runtime.enter();
-        Arc::new(plop_core::Engine::start(options)?)
+        Arc::new(plop_core::Engine::start(options(profile))?)
     };
     let (sender, events) = unbounded();
     let mut following = engine.events();
@@ -70,6 +60,34 @@ pub fn start(profile: &Profile) -> Result<(Rc<dyn Engine>, Events), Problem> {
         runtime: Some(runtime),
     };
     Ok((Rc::new(live), events))
+}
+
+fn threads() -> std::io::Result<Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("engine")
+        .enable_all()
+        .build()
+}
+
+fn options(profile: &Profile) -> Options {
+    Options::new(
+        profile.data.clone(),
+        profile.received.clone(),
+        Arc::new(WindowsSecrets::new(profile.credentials)),
+        env!("CARGO_PKG_VERSION"),
+    )
+}
+
+/// Takes this PC out of the account and deletes its keys and sign-in.
+pub fn remove_for_good(profile: &Profile) {
+    // The uninstaller gives up on Plop after a minute.
+    const PATIENCE: Duration = Duration::from_secs(20);
+    // The uninstaller goes on whatever happens here, and the log is about to be deleted.
+    if let Ok(runtime) = threads() {
+        let _ = runtime.block_on(plop_core::remove_for_good(options(profile), PATIENCE));
+        runtime.shutdown_timeout(LAST_WORDS);
+    }
 }
 
 impl Engine for Live {

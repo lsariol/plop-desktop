@@ -12,9 +12,11 @@ start_menu = "on"
 desktop_shortcut = "off"
 # Files only arrive while Plop runs.
 startup = "on"
+startup_args = ["--background"]
 custom_location = true
 
 # From crates/plop-app/src/palette.rs: the icon and the accent.
 [appearance]
 main_color = "#16171B"
 accent_color = "#0077B8"
+font = "crates/plop-app/assets/font/Figtree.ttf"
