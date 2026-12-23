@@ -255,9 +255,9 @@ impl Ask {
         };
         // Everything else in the dialog has to stay visible, the buttons above all.
         let height = window.viewport_size().height;
-        let mut inboxes = Self::inboxes(removal, snapshot.sending.has_defaults, cx);
-        // In a small window, it scrolls together with the list.
-        let is_apart = removal.lost.is_empty() || height >= px(600.);
+        let mut inboxes = Self::inboxes(removal, &name, snapshot.sending.has_defaults, cx);
+        // In a small window or below a message, it scrolls together with the list.
+        let is_apart = removal.lost.is_empty() || self.error.is_none() && height >= px(600.);
         let below = if is_apart { inboxes.take() } else { None };
         let taken = if below.is_some() { px(435.) } else { px(300.) };
         let room = (height - taken).clamp(px(120.), px(400.));
@@ -328,18 +328,24 @@ impl Ask {
 impl Ask {
     /// Asks what becomes of the things a phone or browser received. Older servers don't pass the
     /// answer on, and then everything is erased.
-    fn inboxes(removal: &Removal, has_choice: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn inboxes(
+        removal: &Removal,
+        name: &str,
+        has_choice: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let is_below_others = !removal.lost.is_empty();
         let [always, erase, erased, keep, kept] = match removal.inboxes() {
             Inboxes::None => return None,
             Inboxes::Its => [
-                "Its Inbox is erased when Plop next opens there.",
+                "The Inbox is erased when Plop next opens there.",
                 "Erase its Inbox",
                 "What it received is erased when Plop next opens there, not before.",
                 "Keep it there",
                 "Whoever has the device can still open what it received.",
             ],
             Inboxes::Theirs => [
-                "The Inbox of every phone and browser you remove here is erased when Plop next opens there.",
+                "Each Inbox is erased when Plop next opens there.",
                 "Erase their Inboxes",
                 "Each is erased when Plop next opens there, not before.",
                 "Keep them there",
@@ -349,14 +355,22 @@ impl Ask {
         let section = v_flex()
             .debug_selector(|| "inboxes".into())
             .gap(px(8.))
-            .line_height(px(22.));
+            .line_height(px(22.))
+            .when(is_below_others, |section| {
+                // Without its name, "it" could be the device right above.
+                let whose = match removal.inboxes() {
+                    Inboxes::Theirs => "On every phone and browser you remove here:".to_owned(),
+                    _ => format!("On {name}:"),
+                };
+                section
+                    .pt(px(16.))
+                    .border_t_1()
+                    .border_color(color(cx.colors().border))
+                    .child(div().truncate().child(whose))
+            });
         if !has_choice {
             return Some(section.child(always).into_any_element());
         }
-        let is_for_all = removal.inboxes() == Inboxes::Theirs;
-        let section = section.children(
-            is_for_all.then_some("This goes for every phone and browser you remove here:"),
-        );
         let answer = |id, words: &'static str, why: &'static str| {
             choice_button(id, words)
                 .accessibility_label(format!("{words}. {why}"))

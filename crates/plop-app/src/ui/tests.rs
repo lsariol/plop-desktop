@@ -221,8 +221,10 @@ fn a_list_of_devices_shows_that_it_goes_on(cx: &mut TestAppContext) {
         // "Remove" asks for the missing choice, and that has to fit too.
         press("tab tab tab tab tab tab tab tab enter", cx);
         assert!(plop.read_with(cx, |plop, _| plop.asking.is_some()));
+        let second = cx.debug_bounds("lost Tablet").unwrap();
         let buttons = cx.debug_bounds("buttons").unwrap();
         let dialog = cx.debug_bounds("dialog-0").unwrap();
+        assert!(second.bottom() < buttons.top(), "{second:?}");
         assert!(buttons.bottom() <= dialog.bottom(), "{buttons:?}");
         assert!(dialog.bottom() <= inside.height, "{dialog:?}");
     });
