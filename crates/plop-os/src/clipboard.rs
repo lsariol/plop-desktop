@@ -1,4 +1,5 @@
-//! Puts pictures and files on the clipboard, in the forms other programs paste.
+//! Puts pictures and files on the clipboard, in the forms other programs paste, and makes files of
+//! pictures that were pasted.
 
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
@@ -12,7 +13,9 @@ use windows::Graphics::Imaging::{
     ColorManagementMode, ExifOrientationMode,
 };
 use windows::Storage::FileAccessMode;
-use windows::Storage::Streams::{DataReader, FileRandomAccessStream, InMemoryRandomAccessStream};
+use windows::Storage::Streams::{
+    DataReader, DataWriter, FileRandomAccessStream, IRandomAccessStream, InMemoryRandomAccessStream,
+};
 use windows::Win32::Foundation::{GlobalFree, HANDLE};
 use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
 use windows::Win32::System::DataExchange::{
@@ -55,6 +58,21 @@ pub fn copy_pictures(paths: &[PathBuf]) -> io::Result<()> {
     put(&[(u32::from(CF_HDROP.0), file_list(&paths))])
 }
 
+/// Turns a picture from the clipboard, in any form Windows reads, into a PNG file's content.
+pub fn to_png(picture: &[u8]) -> io::Result<Vec<u8>> {
+    let stream = InMemoryRandomAccessStream::new()?;
+    let writer = DataWriter::CreateDataWriter(&stream)?;
+    writer.WriteBytes(picture)?;
+    writer.StoreAsync()?.join()?;
+    writer.DetachStream()?;
+    stream.Seek(0)?;
+    let mut picture = Picture::decode(&stream.into())?;
+    match picture.png.take() {
+        Some(png) => Ok(png),
+        None => picture.encode(),
+    }
+}
+
 struct Picture {
     width: u32,
     height: u32,
@@ -69,7 +87,11 @@ impl Picture {
     fn read(path: &Path) -> io::Result<Self> {
         let name = HSTRING::from(path.as_os_str());
         let file = FileRandomAccessStream::OpenAsync(&name, FileAccessMode::Read)?.join()?;
-        let decoder = BitmapDecoder::CreateAsync(&file)?.join()?;
+        Self::decode(&file)
+    }
+
+    fn decode(from: &IRandomAccessStream) -> io::Result<Self> {
+        let decoder = BitmapDecoder::CreateAsync(from)?.join()?;
         let (width, height) = (
             decoder.OrientedPixelWidth()?,
             decoder.OrientedPixelHeight()?,
@@ -219,5 +241,33 @@ impl Drop for Open {
     fn drop(&mut self) {
         // SAFETY: this thread opened it.
         let _ = unsafe { CloseClipboard() };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pasted_bitmap_becomes_a_png() {
+        let pixels = [[10, 20, 30, 255], [40, 50, 60, 255]].concat();
+        let picture = Picture {
+            width: 2,
+            height: 1,
+            pixels: pixels.clone(),
+            png: None,
+        };
+        // A bitmap file is a header of 14 bytes and what the clipboard holds.
+        let bitmap = picture.bitmap();
+        let mut file = b"BM".to_vec();
+        file.extend((bitmap.len() as u32 + 14).to_le_bytes());
+        file.extend([0; 4]);
+        file.extend(54u32.to_le_bytes());
+        file.extend(bitmap);
+
+        let png = to_png(&file).unwrap();
+        assert_eq!(png[..4], *b"\x89PNG");
+        assert_eq!(to_png(&png).unwrap()[..4], *b"\x89PNG");
+        assert!(to_png(b"not a picture").is_err());
     }
 }

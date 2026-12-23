@@ -2,18 +2,19 @@
 
 use std::mem::size_of;
 
-use windows::Win32::Foundation::{COLORREF, HWND};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_WINDOW, COLOR_WINDOWTEXT,
-    GetSysColor, SYS_COLOR_INDEX,
+    GetSysColor, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, SYS_COLOR_INDEX,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    IsIconic, SPI_GETHIGHCONTRAST, SW_RESTORE, SW_SHOWNOACTIVATE,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
+    GetCursorPos, HWND_NOTOPMOST, HWND_TOPMOST, IsIconic, SPI_GETHIGHCONTRAST, SW_RESTORE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
 };
 
 fn handle(window: isize) -> HWND {
@@ -39,12 +40,28 @@ pub fn show_quietly(window: isize) {
     let _ = unsafe { ShowWindow(handle(window), SW_SHOWNOACTIVATE) };
 }
 
+/// Keeps a window above those of other programs, or no longer.
+pub fn keep_on_top(window: isize, on_top: bool) {
+    let place = if on_top { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+    // SAFETY: the call checks the handle itself.
+    let _ = unsafe { SetWindowPos(handle(window), Some(place), 0, 0, 0, 0, flags) };
+}
+
+/// The number of the screen the mouse is on, or of the nearest one.
+pub fn screen_with_mouse() -> Option<u64> {
+    let mut mouse = POINT::default();
+    // SAFETY: the pointer is valid for the call.
+    unsafe { GetCursorPos(&raw mut mouse) }.ok()?;
+    // SAFETY: the call takes any point.
+    let screen = unsafe { MonitorFromPoint(mouse, MONITOR_DEFAULTTONEAREST) };
+    (!screen.is_invalid()).then(|| screen.0.addr() as u64)
+}
+
 /// Gives a window a size in pixels, its frame included, without showing it or bringing it forward.
 #[cfg(feature = "test-support")]
 pub fn resize_quietly(window: isize, width: i32, height: i32) {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::SWP_NOZORDER;
     let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER;
     // SAFETY: the call checks the handle itself.
     let _ = unsafe { SetWindowPos(handle(window), None, 0, 0, width, height, flags) };
