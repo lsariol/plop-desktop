@@ -319,12 +319,9 @@ impl State {
                 .statements
                 .iter()
                 .any(|s| s.kind == StatementKind::Revocation && s.subject == subject);
-            if revokes
-                && is_first
-                && statement.by != subject
-                && let Some(device) = known.devices.get_mut(&subject)
-            {
-                device.keep_received = keep_received;
+            if revokes && let Some(device) = known.devices.get_mut(&subject) {
+                // Whoever wants it erased wins, also later.
+                device.keep_received = keep_received && (is_first || device.keep_received);
             }
             if !known.statements.contains(&statement) {
                 known.statements.push(statement);

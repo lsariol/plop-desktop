@@ -595,32 +595,36 @@ async fn the_choice_about_received_things_goes_to_every_device_removed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_first_choice_about_received_things_stands() {
-    let server = FakeServer::start().await;
-    let (mut one, mut two) = (Desk::new(), Desk::new());
-    one.register(&server).await;
-    join_by_link(&mut one, &mut two).await;
-    one.until("support", |s| s.sending.can_keep_received).await;
-    let token = token(&two);
-    let revoke = |keep_received| Command::Revoke {
-        device: two.account().1,
-        keep: vec![],
-        remove: vec![],
-        keep_received,
-    };
-    let (keep, erase) = (revoke(true), revoke(false));
-    // It was removed, but the answer was lost.
-    server.judge(|request| match request {
-        "POST devices/statements" => Verdict::LoseAnswer,
-        _ => Verdict::Pass,
-    });
-    assert!(one.engine().run(keep.clone()).await.is_err());
-    assert!(is_told_to_keep(&server, &token).await);
-    server.stop_judging();
-    one.run(keep).await;
-    assert!(is_told_to_keep(&server, &token).await);
-    one.run(erase).await;
-    assert!(is_told_to_keep(&server, &token).await);
+async fn whoever_wants_received_things_erased_wins() {
+    let (keep, erase) = (true, false);
+    // The answer to the first choice is always lost.
+    for (choices, is_kept) in [
+        ([keep, keep], true),
+        ([keep, erase], false),
+        ([erase, keep], false),
+    ] {
+        let server = FakeServer::start().await;
+        let (mut one, mut two) = (Desk::new(), Desk::new());
+        one.register(&server).await;
+        join_by_link(&mut one, &mut two).await;
+        one.until("support", |s| s.sending.can_keep_received).await;
+        let token = token(&two);
+        let [first, second] = choices.map(|keep_received| Command::Revoke {
+            device: two.account().1,
+            keep: vec![],
+            remove: vec![],
+            keep_received,
+        });
+        server.judge(|request| match request {
+            "POST devices/statements" => Verdict::LoseAnswer,
+            _ => Verdict::Pass,
+        });
+        assert!(one.engine().run(first).await.is_err());
+        assert_eq!(is_told_to_keep(&server, &token).await, choices[0]);
+        server.stop_judging();
+        one.run(second).await;
+        assert_eq!(is_told_to_keep(&server, &token).await, is_kept);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
