@@ -3,8 +3,8 @@
 Sends messages, photos and files between your phone and your PC, sealed end to end: the server in
 between moves them without being able to read them.
 
-**This app isn't released yet:** there is no installer to download. It sends and receives, with its
-window, tray icon and notifications.
+It works with a [Plop server](https://github.com/lsariol/plop), which also serves the web app for the
+phone.
 
 ## What it does
 
@@ -33,12 +33,25 @@ window, tray icon and notifications.
 
 ## Requirements
 
-- Windows 10 or 11.
+Windows 10 or 11, and an account on a Plop server.
+
+To build it:
+
 - [Rust](https://rustup.rs) with the MSVC toolchain, which needs Visual Studio's C++ build tools.
   The right version installs itself on the first build.
 - For the full checks: cargo-deny (`cargo install --locked cargo-deny`).
 
 ## Getting started
+
+Download `Plop-win-Setup.exe` from the [latest release](https://github.com/lsariol/plop-desktop/releases/latest)
+and open it. Windows warns about it because the installer isn't signed: choose **More info**, then
+**Run anyway**. It installs for your user only, without administrator rights.
+
+Plop then asks for your account, or for an invite code to create one, and shows a QR code that adds
+your phone. To uninstall it, use **Installed apps** in Windows' settings. That keeps your settings
+unless you choose to delete them, and always leaves the files you received.
+
+### Trying it without a server
 
 To look at Plop's window without an account or a server, start the demo in PowerShell from the
 repository folder. A name after `--demo` shows one state, such as `devices`, `send` or

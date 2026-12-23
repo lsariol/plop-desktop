@@ -21,7 +21,7 @@ jobs:
     timeout-minutes: 120
     env:
       TAG: ${{ github.event.release.tag_name }}
-      INLAY_COMMIT: 6e057667f7b228e85bbca4c7608040fdd75e742b # v0.1.0
+      INLAY_COMMIT: ad85e6220f89b51919c4d794ea82b6e9a1e20dff # v0.1.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
