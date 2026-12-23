@@ -54,6 +54,11 @@ impl AssetSource for Assets {
     }
 }
 
+/// The keys Plop adds to those of the toolkit.
+pub fn bind_keys(cx: &mut gpui::App) {
+    ask::bind_keys(cx);
+}
+
 pub struct Shell {
     plop: Entity<Plop>,
     welcome: Entity<Welcome>,
