@@ -110,6 +110,9 @@ pub enum Command {
         device: Id,
         keep: Vec<Id>,
         remove: Vec<Id>,
+        /// Whether the phones and browsers among them keep what they received. Otherwise they
+        /// erase it when Plop next opens there. PCs always keep their files.
+        keep_received: bool,
     },
     /// Gives any of the account's devices another name, on all of them.
     Rename {
@@ -198,6 +201,8 @@ pub enum Reply {
 pub struct LostDevice {
     pub id: Id,
     pub name: String,
+    /// `desktop`, `web` or `extension`, as in [`Device::kind`].
+    pub kind: String,
     pub approved_by: Vec<Id>,
 }
 

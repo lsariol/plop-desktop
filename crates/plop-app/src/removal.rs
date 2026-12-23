@@ -12,13 +12,49 @@ pub enum Choice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Removal {
     pub device: Id,
+    /// Kept here, since the list of devices may lose it before the answer comes.
+    has_inbox: bool,
     pub lost: Vec<(LostDevice, Option<Choice>)>,
+    /// Whether the phones and browsers keep what they received.
+    pub keep_received: bool,
+}
+
+/// Whose Inboxes a removal is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inboxes {
+    /// Only PCs are removed, and they always keep their files.
+    None,
+    /// That of the device the person chose.
+    Its,
+    /// Those of every phone and browser that's removed.
+    Theirs,
+}
+
+fn has_inbox(kind: &str) -> bool {
+    kind != "desktop"
 }
 
 impl Removal {
-    pub fn new(device: Id, lost: Vec<LostDevice>) -> Self {
+    pub fn new(device: Id, kind: &str, lost: Vec<LostDevice>) -> Self {
         let lost = lost.into_iter().map(|device| (device, None)).collect();
-        Self { device, lost }
+        Self {
+            device,
+            has_inbox: has_inbox(kind),
+            lost,
+            keep_received: false,
+        }
+    }
+
+    pub fn inboxes(&self) -> Inboxes {
+        let takes_one_along = self
+            .lost
+            .iter()
+            .any(|(device, choice)| *choice == Some(Choice::Remove) && has_inbox(&device.kind));
+        match (self.has_inbox, takes_one_along) {
+            (_, true) => Inboxes::Theirs,
+            (true, false) => Inboxes::Its,
+            (false, false) => Inboxes::None,
+        }
     }
 
     pub fn choose(&mut self, device: &Id, choice: Choice) {
@@ -43,6 +79,7 @@ impl Removal {
             device: self.device,
             keep,
             remove,
+            keep_received: self.keep_received && self.inboxes() != Inboxes::None,
         })
     }
 
@@ -64,17 +101,18 @@ mod tests {
     use super::*;
     use crate::present::tests::id;
 
-    fn lost(number: u8) -> LostDevice {
+    fn lost(number: u8, kind: &str) -> LostDevice {
         LostDevice {
             id: id(number),
             name: format!("Device {number}"),
+            kind: kind.into(),
             approved_by: vec![id(1)],
         }
     }
 
     #[test]
     fn nothing_is_removed_until_every_device_has_a_choice() {
-        let mut removal = Removal::new(id(1), vec![lost(2), lost(3)]);
+        let mut removal = Removal::new(id(1), "web", vec![lost(2, "web"), lost(3, "desktop")]);
         assert_eq!(removal.command(), None);
         removal.choose(&id(2), Choice::Keep);
         assert_eq!(removal.command(), None);
@@ -84,10 +122,11 @@ mod tests {
             device: id(1),
             keep: vec![id(2)],
             remove: vec![id(3)],
+            keep_received: false,
         };
         assert_eq!(removal.command(), Some(command));
 
-        removal.renew(vec![lost(2), lost(4)]);
+        removal.renew(vec![lost(2, "web"), lost(4, "web")]);
         assert_eq!(removal.lost[0].1, Some(Choice::Keep));
         assert_eq!(removal.lost[1].1, None);
         assert_eq!(removal.command(), None);
@@ -95,6 +134,37 @@ mod tests {
 
     #[test]
     fn a_device_that_approved_nobody_goes_at_once() {
-        assert!(Removal::new(id(1), vec![]).command().is_some());
+        assert!(Removal::new(id(1), "web", vec![]).command().is_some());
+    }
+
+    #[test]
+    fn the_choice_about_inboxes_is_only_for_phones_and_browsers() {
+        let keeps = |removal: &Removal| match removal.command() {
+            Some(Command::Revoke { keep_received, .. }) => keep_received,
+            other => panic!("{other:?}"),
+        };
+        let mut phone = Removal::new(id(1), "web", vec![]);
+        assert_eq!(phone.inboxes(), Inboxes::Its);
+        assert!(!keeps(&phone), "erasing is the default");
+        phone.keep_received = true;
+        assert!(keeps(&phone));
+
+        let mut pc = Removal::new(id(1), "desktop", vec![lost(2, "desktop"), lost(3, "web")]);
+        pc.keep_received = true;
+        pc.choose(&id(2), Choice::Remove);
+        assert_eq!(pc.inboxes(), Inboxes::None);
+        pc.choose(&id(3), Choice::Keep);
+        assert_eq!(pc.inboxes(), Inboxes::None);
+        assert!(!keeps(&pc));
+        pc.choose(&id(3), Choice::Remove);
+        assert_eq!(pc.inboxes(), Inboxes::Theirs);
+        assert!(keeps(&pc));
+
+        // The answer was lost, so the engine's next one has nobody left to choose for.
+        phone.lost = vec![(lost(2, "web"), Some(Choice::Remove))];
+        assert_eq!(phone.inboxes(), Inboxes::Theirs);
+        phone.renew(vec![]);
+        assert_eq!(phone.inboxes(), Inboxes::Its);
+        assert!(keeps(&phone));
     }
 }

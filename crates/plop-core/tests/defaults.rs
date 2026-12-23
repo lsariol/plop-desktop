@@ -74,6 +74,7 @@ async fn a_removed_device_is_nobodys_default() {
         device: phone.id,
         keep: vec![],
         remove: vec![],
+        keep_received: false,
     })
     .await;
     desk.until("no defaults", |s| {

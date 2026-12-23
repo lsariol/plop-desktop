@@ -240,7 +240,8 @@ async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
             device,
             keep,
             remove,
-        } => devices::revoke(core, device, &keep, &remove).await?,
+            keep_received,
+        } => devices::revoke(core, device, &keep, &remove, keep_received).await?,
         C::Rename { device, name } => devices::rename(core, device, &name).await?,
         C::ReplaceKey => devices::replace_key(core).await?,
         C::SetDeviceDefault { device, to } => {

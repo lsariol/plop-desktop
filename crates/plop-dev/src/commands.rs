@@ -34,7 +34,8 @@ Devices
   approve [device]                      Compare a number with a waiting device
   reject <device>                       Turn a waiting device away
   rename <device> <name>                Give a device another name
-  revoke <device>                       Remove a device, and those it brought
+  revoke <device> [--keep-received]     Remove a device, and those it brought. Phones and
+                                        browsers erase what they received, or keep it
 
 Transfers
   send <device> [--text <text>] [file…] Send, and wait until it's delivered
@@ -142,7 +143,10 @@ pub async fn run(engine: &Engine, command: &str, args: &Args, name: &str) -> Res
             plop.run(Command::Rename { device, name }).await?;
             done("Renamed.")
         }
-        "revoke" => plop.revoke(&word("revoke <device>")?).await,
+        "revoke" => {
+            let device = word("revoke <device> [--keep-received]")?;
+            plop.revoke(&device, args.keep_received).await
+        }
         "send" => {
             let to = word("send <device> [--text <text>] [file…]")?;
             let files = args.words[2..].iter().map(PathBuf::from).collect();
@@ -350,7 +354,7 @@ impl Plop<'_> {
         done(&format!("\"{ended}\" is part of the account."))
     }
 
-    async fn revoke(&mut self, which: &str) -> Result<(), String> {
+    async fn revoke(&mut self, which: &str, keep_received: bool) -> Result<(), String> {
         let now = self.connect().await?;
         let device = find(&now.devices, which)?.id;
         let plan = self.run(Command::PlanRevoke { device }).await?;
@@ -378,6 +382,7 @@ impl Plop<'_> {
             device,
             keep,
             remove,
+            keep_received,
         };
         self.run(revoke).await?;
         done("Removed.")

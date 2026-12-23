@@ -357,6 +357,7 @@ async fn a_destination_revoked_midway_gets_nothing_more() {
         device: phone.id,
         keep: vec![],
         remove: vec![],
+        keep_received: false,
     })
     .await;
     let failed = desk.until_state(&id, TransferState::Failed).await;

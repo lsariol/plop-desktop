@@ -143,7 +143,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
         }
         "remove" => {
             page = Page::Devices;
-            let mut removal = Removal::new(id(PHONE), lost(&s, &id(PHONE)));
+            let mut removal = Removal::new(id(PHONE), "web", lost(&s, &id(PHONE)));
             removal.choose(&id(LAPTOP), Choice::Keep);
             asking = Some(Asking::Remove(removal));
         }
@@ -159,6 +159,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             }
             asking = Some(Asking::Remove(Removal::new(
                 id(PHONE),
+                "web",
                 lost(&s, &id(PHONE)),
             )));
         }
@@ -634,6 +635,7 @@ fn lost(snapshot: &Snapshot, device: &Id) -> Vec<LostDevice> {
         .map(|d| LostDevice {
             id: d.id,
             name: d.name.clone(),
+            kind: d.kind.clone(),
             approved_by: d.approved_by.clone(),
         })
         .collect()

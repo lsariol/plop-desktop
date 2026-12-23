@@ -212,11 +212,16 @@ pub(crate) fn lost_devices(session: &Session, lost: &HashSet<Id>) -> Vec<LostDev
         let device = known.devices.iter().find(|d| d.id == *id);
         device.map_or_else(|| id.short(), |d| d.name.clone())
     };
+    let kind = |id: &Id| {
+        let device = known.devices.iter().find(|d| d.id == *id);
+        device.map(|d| d.kind.clone()).unwrap_or_default()
+    };
     let mut lost: Vec<LostDevice> = lost
         .iter()
         .map(|id| LostDevice {
             id: *id,
             name: name(id),
+            kind: kind(id),
             approved_by: approvers(&known.statements, &known.trust.trusted, id),
         })
         .collect();
@@ -307,7 +312,13 @@ fn check_can_revoke(session: &Session, device: &Id) -> Result<()> {
 }
 
 /// Removes a device. The person must have chosen for every other device that goes with it.
-pub(crate) async fn revoke(core: &Arc<Core>, device: Id, keep: &[Id], remove: &[Id]) -> Result<()> {
+pub(crate) async fn revoke(
+    core: &Arc<Core>,
+    device: Id,
+    keep: &[Id],
+    remove: &[Id],
+    keep_received: bool,
+) -> Result<()> {
     let session = core.session()?;
     check_can_revoke(&session, &device)?;
     let known = session.known().statements.clone();
@@ -324,7 +335,10 @@ pub(crate) async fn revoke(core: &Arc<Core>, device: Id, keep: &[Id], remove: &[
     let mut statements = sign(StatementKind::Approval, keep);
     statements.extend(sign(StatementKind::Revocation, remove));
     statements.extend(sign(StatementKind::Revocation, &[device]));
-    session.api.post_statements(&statements).await?;
+    session
+        .api
+        .post_statements(&statements, keep_received)
+        .await?;
     add_statements(core, &session, &statements)
 }
 

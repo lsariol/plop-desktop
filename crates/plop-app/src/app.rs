@@ -737,7 +737,11 @@ impl Plop {
                             old.renew(lost);
                             old
                         }
-                        _ => Removal::new(device, lost),
+                        _ => {
+                            let devices = this.snapshot.iter().flat_map(|s| &s.devices);
+                            let kind = devices.filter(|d| d.id == device).map(|d| d.kind.as_str());
+                            Removal::new(device, kind.last().unwrap_or_default(), lost)
+                        }
                     };
                     this.ask(Some(Asking::Remove(removal)), cx);
                 }

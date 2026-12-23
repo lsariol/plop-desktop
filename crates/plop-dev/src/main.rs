@@ -19,6 +19,7 @@ struct Args {
     server: Option<String>,
     invite: Option<String>,
     text: Option<String>,
+    keep_received: bool,
     yes: bool,
     verbose: bool,
     /// The command and what follows it.
@@ -36,6 +37,7 @@ impl Args {
                 "--server" | "-s" => parsed.server = Some(value()?),
                 "--invite" => parsed.invite = Some(value()?),
                 "--text" | "-t" => parsed.text = Some(value()?),
+                "--keep-received" => parsed.keep_received = true,
                 "--yes" | "-y" => parsed.yes = true,
                 "--verbose" | "-v" => parsed.verbose = true,
                 "--help" | "-h" => parsed.words = vec!["help".into()],

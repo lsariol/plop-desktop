@@ -610,7 +610,7 @@ pub(crate) async fn leave(core: &Arc<Core>) -> Result<()> {
     let session = core.session()?;
     if session.is_trusted() {
         let revocation = session.state(StatementKind::Revocation, session.me);
-        session.api.post_statements(&[revocation]).await?;
+        session.api.post_statements(&[revocation], false).await?;
     }
     session.api.delete_self().await?;
     core.end_session();

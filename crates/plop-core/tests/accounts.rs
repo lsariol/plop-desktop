@@ -11,7 +11,7 @@ use plop_core::{
 };
 use plop_fake::{DeviceState, FakeServer, INVITE, Verdict};
 use plop_protocol::{Identity, KeyStatement, Statement, StatementKind};
-use serde_json::json;
+use serde_json::{Value, json};
 
 fn is_signed_out(why: Option<SignedOut>) -> impl Fn(&Snapshot) -> bool {
     move |s| s.account == Account::SignedOut { why }
@@ -522,6 +522,7 @@ async fn removing_a_device_asks_about_those_it_brought() {
         device: second,
         keep,
         remove,
+        keep_received: false,
     };
     let undecided = one.engine().run(revoke(vec![], vec![])).await;
     assert_eq!(undecided.unwrap_err().kind, ProblemKind::Refused);
@@ -535,6 +536,147 @@ async fn removing_a_device_asks_about_those_it_brought() {
     assert!(two.options.secrets.load("keys").unwrap().is_none());
 }
 
+/// Whether a removed device is told to keep what it received. It asks with the token it had.
+async fn is_told_to_keep(server: &FakeServer, token: &[u8]) -> bool {
+    let answer = reqwest::Client::new()
+        .get(format!("{}/api/v1/devices", server.url))
+        .header("plop-client", "web/0.0.0")
+        .bearer_auth(std::str::from_utf8(token).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 403);
+    let answer: Value = serde_json::from_slice(&answer.bytes().await.unwrap()).unwrap();
+    assert_eq!(answer["error"]["code"], "device_revoked");
+    let field = &answer["error"]["keep_received"];
+    assert!(field.is_null() || *field == true, "{field}");
+    !field.is_null()
+}
+
+fn token(desk: &Desk) -> Vec<u8> {
+    desk.options
+        .secrets
+        .load("token")
+        .unwrap()
+        .unwrap()
+        .to_vec()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_choice_about_received_things_goes_to_every_device_removed() {
+    for keep_received in [true, false] {
+        let server = FakeServer::start().await;
+        let (mut one, mut two, mut three) = (Desk::new(), Desk::new(), Desk::new());
+        one.register(&server).await;
+        join_by_link(&mut one, &mut two).await;
+        join_by_link(&mut two, &mut three).await;
+        let (second, third) = (two.account().1, three.account().1);
+        one.until("trusting the third", trusts(third)).await;
+        let tokens = [token(&two), token(&three)];
+        let revoke = Command::Revoke {
+            device: second,
+            keep: vec![],
+            remove: vec![third],
+            keep_received,
+        };
+        // The request doesn't get through at first, and the person presses the button again.
+        let mut is_first = true;
+        server.judge(move |request| {
+            let is_cut = request == "POST devices/statements" && std::mem::take(&mut is_first);
+            if is_cut { Verdict::Cut } else { Verdict::Pass }
+        });
+        assert!(one.engine().run(revoke.clone()).await.is_err());
+        one.run(revoke).await;
+        for token in &tokens {
+            assert_eq!(is_told_to_keep(&server, token).await, keep_received);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_choice_about_received_things_stands() {
+    let server = FakeServer::start().await;
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    join_by_link(&mut one, &mut two).await;
+    let token = token(&two);
+    let revoke = |keep_received| Command::Revoke {
+        device: two.account().1,
+        keep: vec![],
+        remove: vec![],
+        keep_received,
+    };
+    let (keep, erase) = (revoke(true), revoke(false));
+    // It was removed, but the answer was lost.
+    server.judge(|request| match request {
+        "POST devices/statements" => Verdict::LoseAnswer,
+        _ => Verdict::Pass,
+    });
+    assert!(one.engine().run(keep.clone()).await.is_err());
+    assert!(is_told_to_keep(&server, &token).await);
+    server.stop_judging();
+    one.run(keep).await;
+    assert!(is_told_to_keep(&server, &token).await);
+    one.run(erase).await;
+    assert!(is_told_to_keep(&server, &token).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_server_does_not_pass_the_choice_on() {
+    let server = FakeServer::start().await;
+    server.be_older();
+    let (mut one, mut two) = (Desk::new(), Desk::new());
+    one.register(&server).await;
+    join_by_link(&mut one, &mut two).await;
+    let token = token(&two);
+    one.run(Command::Revoke {
+        device: two.account().1,
+        keep: vec![],
+        remove: vec![],
+        keep_received: true,
+    })
+    .await;
+    assert!(!is_told_to_keep(&server, &token).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removed_pc_leaves_its_files_alone() {
+    for (keep_received, is_running) in [(false, true), (true, true), (false, false), (true, false)]
+    {
+        let server = FakeServer::start().await;
+        let (mut one, mut two) = (Desk::new(), Desk::new());
+        one.register(&server).await;
+        join_by_link(&mut one, &mut two).await;
+        let two_id = two.account().1;
+        let photo = one.file("photo.jpg", b"a photo");
+        let id = one.send(two_id, Some("keep me"), vec![photo]).await;
+        let done = two.until_state(&id, TransferState::Delivered).await;
+        let folder = done.folder.unwrap();
+        if !is_running {
+            two.stop();
+        }
+        one.run(Command::Revoke {
+            device: two_id,
+            keep: vec![],
+            remove: vec![],
+            keep_received,
+        })
+        .await;
+        if !is_running {
+            two.start();
+        }
+        two.until("being removed", is_signed_out(Some(SignedOut::Removed)))
+            .await;
+        assert!(two.options.secrets.load("keys").unwrap().is_none());
+        assert_eq!(std::fs::read(folder.join("photo.jpg")).unwrap(), b"a photo");
+        assert!(folder.join("message.txt").exists());
+        // The list still leads to them, also after a restart.
+        two.stop();
+        two.start();
+        assert_eq!(two.snapshot().transfers[0].folder, Some(folder));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_revocation_and_a_forged_approval_change_nothing() {
     let server = FakeServer::start().await;
@@ -546,6 +688,7 @@ async fn a_hidden_revocation_and_a_forged_approval_change_nothing() {
         device: removed.id,
         keep: vec![],
         remove: vec![],
+        keep_received: false,
     })
     .await;
     // The server forgets the revocation, and brings a device nobody approved.

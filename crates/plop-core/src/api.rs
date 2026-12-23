@@ -246,6 +246,14 @@ impl Policy {
     }
 }
 
+fn statements_body(statements: &[Statement], keep_received: bool) -> Value {
+    let mut body = json!({ "statements": statements });
+    if keep_received {
+        body["keep_received"] = true.into();
+    }
+    body
+}
+
 /// Tells null from a field that's left out.
 fn even_null<'de, D: Deserializer<'de>, T: DeserializeOwned>(
     deserializer: D,
@@ -478,8 +486,13 @@ impl Api {
         Ok(())
     }
 
-    pub async fn post_statements(&self, statements: &[Statement]) -> Result<()> {
-        let body = json!({ "statements": statements });
+    /// `keep_received` asks the phones and browsers this removes to keep what they received.
+    pub async fn post_statements(
+        &self,
+        statements: &[Statement],
+        keep_received: bool,
+    ) -> Result<()> {
+        let body = statements_body(statements, keep_received);
         self.exchange(Method::POST, "devices/statements", Some(&body))
             .await?;
         Ok(())
@@ -884,6 +897,15 @@ fn parse_content_digest(header: &str) -> Option<Hash> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeping_received_things_is_only_sent_when_it_is_wanted() {
+        assert_eq!(statements_body(&[], false), json!({"statements": []}));
+        assert_eq!(
+            statements_body(&[], true),
+            json!({"statements": [], "keep_received": true})
+        );
+    }
 
     #[test]
     fn only_safe_addresses_are_used() {
