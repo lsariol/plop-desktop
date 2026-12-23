@@ -3,17 +3,22 @@
 Sends messages, photos and files between your phone and your PC, sealed end to end: the server in
 between moves them without being able to read them.
 
-**This app isn't released yet.** It receives, with its window, tray icon and notifications. Sending
-from this PC works in the engine and the command-line tool, but has no window yet, and there is no
-installer to download.
+**This app isn't released yet:** there is no installer to download. It sends and receives, with its
+window, tray icon and notifications.
 
 ## What it does
 
 - **Receiving:** everything sent to this PC lands in a folder of its own, by default something like
   `Documents\Plop\2026\12\22\074259-b00108`, with the message beside the files as `message.txt`.
   The folder appears only once everything in it has arrived and been checked.
-- **Sending:** a message, files or both go to any other device of the account, and the sender
-  sees when they were delivered.
+- **Sending:** a message, files or both go to any other device of the account, with tags if you like.
+  Files are chosen, dropped on the window or pasted. The Sent page shows what's under way, what was
+  delivered and what couldn't be, and why.
+- **Quick Send:** Ctrl+Alt+P opens a small window for sending from anywhere, and so does the tray
+  menu. The shortcut can be changed or turned off in Settings. What you typed stays there until it's
+  sent.
+- **Default destinations:** a PC can send to a device of your choice unless you pick another one, and
+  so can the whole account, if the server supports it.
 - **Interruptions:** a transfer cut off by a lost connection or a restart goes on where it
   stopped. Nothing is saved twice.
 - **Devices:** a new device joins by scanning a code, or by comparing a six-digit number on both
@@ -35,15 +40,15 @@ installer to download.
 ## Getting started
 
 To look at Plop's window without an account or a server, start the demo in PowerShell from the
-repository folder. A name after `--demo` shows one state, such as `devices`, `settings` or
-`trouble`; `crates/plop-app/src/demo.rs` lists them all:
+repository folder. A name after `--demo` shows one state, such as `devices`, `send` or
+`quick`; `crates/plop-app/src/demo.rs` lists them all:
 
 ```powershell
 cargo run -p plop-app -- --demo received
 ```
 
-The rest of this section plays two devices on one PC, with a stand-in for the server. In PowerShell from the repository
-folder, start the server and leave it running:
+The rest of this section plays two devices on one PC, with a stand-in for the server. In PowerShell
+from the repository folder, start the server and leave it running:
 
 ```powershell
 cargo run --release -p plop-fake --bin plop-fake
@@ -141,7 +146,7 @@ which they remove.
 | `plop-protocol` | The protocol: keys, sealing, signatures and whom to trust. No network or files. |
 | `plop-core` | The engine: account, devices, transfers and the local database, behind commands, events and a snapshot for an interface |
 | `plop-app` | Plop itself: the window, the tray icon, notifications and updates |
-| `plop-os` | What needs Windows itself: Credential Manager, notifications, the clipboard, the tray icon, starting with Windows |
+| `plop-os` | What needs Windows itself: Credential Manager, notifications, the clipboard, the tray icon, the shortcut, windows on top, starting with Windows |
 | `plop-fake` | A stand-in for the server, for the tests and for trying things out |
 | `plop-dev` | The command-line tool, for development only |
 
