@@ -3,17 +3,14 @@
 Sends messages, photos and files between your phone and your PC, sealed end to end: the server in
 between moves them without being able to read them.
 
-**This app isn't released yet.** It receives, with its window, tray icon and notifications. Sending
-from this PC works in the engine and the command-line tool, but has no window yet, and there is no
-installer to download.
+It works with a [Plop server](https://github.com/lsariol/plop), which also serves the web app for the
+phone. This version receives; sending from the PC comes with the next one.
 
 ## What it does
 
 - **Receiving:** everything sent to this PC lands in a folder of its own, by default something like
   `Documents\Plop\2026\12\22\074259-b00108`, with the message beside the files as `message.txt`.
   The folder appears only once everything in it has arrived and been checked.
-- **Sending:** a message, files or both go to any other device of the account, and the sender
-  sees when they were delivered.
 - **Interruptions:** a transfer cut off by a lost connection or a restart goes on where it
   stopped. Nothing is saved twice.
 - **Devices:** a new device joins by scanning a code, or by comparing a six-digit number on both
@@ -27,12 +24,25 @@ installer to download.
 
 ## Requirements
 
-- Windows 10 or 11.
+Windows 10 or 11, and an account on a Plop server.
+
+To build it:
+
 - [Rust](https://rustup.rs) with the MSVC toolchain, which needs Visual Studio's C++ build tools.
   The right version installs itself on the first build.
 - For the full checks: cargo-deny (`cargo install --locked cargo-deny`).
 
 ## Getting started
+
+Download `Plop-win-Setup.exe` from the [latest release](https://github.com/lsariol/plop-desktop/releases/latest)
+and open it. Windows warns about it because the installer isn't signed: choose **More info**, then
+**Run anyway**. It installs for your user only, without administrator rights.
+
+Plop then asks for your account, or for an invite code to create one, and shows a QR code that adds
+your phone. To uninstall it, use **Installed apps** in Windows' settings. That keeps your settings
+unless you choose to delete them, and always leaves the files you received.
+
+### Trying it without a server
 
 To look at Plop's window without an account or a server, start the demo in PowerShell from the
 repository folder. A name after `--demo` shows one state, such as `devices`, `settings` or
