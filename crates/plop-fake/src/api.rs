@@ -19,7 +19,7 @@ use plop_protocol::{
     Bytes, Fixed, Hash, Id, KeyStatement, Outcome, Signature, Statement, device_id, encode_b64,
     sha256, verify_registration,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
@@ -38,10 +38,10 @@ pub(crate) fn router(fake: Arc<Fake>) -> Router {
         .route("/auth/challenge", post(challenge))
         .route("/auth/logout", post(log_out))
         .route("/auth/password", put(change_password))
-        .route("/account", get(account))
+        .route("/account", get(account).patch(change_account))
         .route("/devices", get(devices).post(register_device))
         .route("/devices/self", delete(delete_self))
-        .route("/devices/{id}", patch(rename))
+        .route("/devices/{id}", patch(change_device))
         .route("/devices/self/keys", put(put_keys))
         .route("/devices/statements", post(post_statements))
         .route("/pairings", post(create_pairing))
@@ -253,6 +253,7 @@ async fn register(Shared(fake): Shared<Arc<Fake>>, Json(new): Json<Credentials>)
         password_changed: None,
         devices: Default::default(),
         statements: vec![],
+        default_destination: None,
     };
     fake.state().accounts.insert(id, account);
     start_session(&fake, id)
@@ -347,14 +348,39 @@ async fn change_password(
 
 async fn account(Shared(fake): Shared<Arc<Fake>>, who: Trusted) -> Answer {
     let mut state = fake.state();
+    let (policy, is_older) = (state.policy.describe(), state.is_older);
     let account = state.account(&who.account);
-    Ok(Json(json!({
+    let mut answer = json!({
         "id": who.account,
-        "name": account.username,
-        "policy": "queue",
+        "username": account.username,
+        "policy": policy,
         "password_changed_at": account.password_changed.map(|(at, _)| at),
         "password_changed_by": account.password_changed.and_then(|(_, by)| by),
-    })))
+    });
+    if !is_older {
+        answer["default_destination"] = json!(account.default_destination);
+    }
+    Ok(Json(answer))
+}
+
+#[derive(Deserialize)]
+struct AccountChange {
+    default_destination: Option<Id>,
+}
+
+async fn change_account(
+    Shared(fake): Shared<Arc<Fake>>,
+    who: Trusted,
+    Json(change): Json<AccountChange>,
+) -> Result<StatusCode, Refusal> {
+    let mut state = fake.state();
+    if state.is_older {
+        return refuse(405, "invalid_request");
+    }
+    state.check_default(&who.account, change.default_destination)?;
+    state.account(&who.account).default_destination = change.default_destination;
+    state.tell_trusted(&who.account, &json!({"type": "account"}));
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // Devices
@@ -403,7 +429,10 @@ async fn register_device(
         _ => DeviceState::Pending,
     };
     // One that returns keeps the name it was given here.
-    let name = known.devices.get(&id).map(|d| d.name.clone());
+    let before = known.devices.get(&id);
+    let name = before.map(|d| d.name.clone());
+    let default_destination = before.and_then(|d| d.default_destination);
+    let push = before.is_some_and(|d| d.push);
     let device = Device {
         state: device_state,
         kind: new.kind,
@@ -412,6 +441,8 @@ async fn register_device(
         keys: new.keys,
         capabilities: new.capabilities,
         last_seen_at: None,
+        default_destination,
+        push,
     };
     known.devices.insert(id, device);
     let token = encode_b64(&plop_protocol::random::<32>());
@@ -467,21 +498,40 @@ async fn delete_self(Shared(fake): Shared<Arc<Fake>>, who: Registered) -> Status
 }
 
 #[derive(Deserialize)]
-struct NewName {
-    name: String,
+struct DeviceChange {
+    name: Option<String>,
+    /// None when it's left out, which isn't the same as null.
+    #[serde(default, deserialize_with = "even_null")]
+    default_destination: Option<Option<Id>>,
 }
 
-async fn rename(
+fn even_null<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<Id>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
+async fn change_device(
     Shared(fake): Shared<Arc<Fake>>,
     who: Trusted,
     Path(device): Path<String>,
-    Json(new): Json<NewName>,
+    Json(change): Json<DeviceChange>,
 ) -> Answer {
     let device = read_id(&device)?;
     let mut state = fake.state();
-    match state.account(&who.account).devices.get_mut(&device) {
-        Some(known) => known.name = new.name,
-        None => return refuse(404, "not_found"),
+    let to = change.default_destination.filter(|_| !state.is_older);
+    if let Some(to) = to {
+        if to == Some(device) {
+            return refuse(400, "invalid_request");
+        }
+        state.check_default(&who.account, to)?;
+    }
+    let Some(known) = state.account(&who.account).devices.get_mut(&device) else {
+        return refuse(404, "not_found");
+    };
+    if let Some(name) = change.name {
+        known.name = name;
+    }
+    if let Some(to) = to {
+        known.default_destination = to;
     }
     state.tell_trusted(&who.account, &json!({"type": "devices"}));
     Ok(Json(state.describe_device(&who.account, &device)))
@@ -783,7 +833,7 @@ async fn received(
 ) -> Result<StatusCode, Refusal> {
     let id = read_id(&id)?;
     let mut state = fake.state();
-    let relay = state.relay;
+    let relay = state.policy.is_relay();
     let found = state.transfer(&who.device, &id)?;
     if found.is_final() {
         return refuse(409, "wrong_state");

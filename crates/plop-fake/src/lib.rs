@@ -16,7 +16,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use state::{Device, State, Tell};
-pub use state::{DeviceState, NewTransfer};
+pub use state::{DeviceState, NewTransfer, Policy};
 
 /// The invite code that makes a new account.
 pub const INVITE: &str = "invite";
@@ -97,9 +97,21 @@ impl FakeServer {
         let _ = (&mut self.task).await;
     }
 
-    /// Relay deletes chunks once they're reported, and needs the destination online.
-    pub fn relay(&self) {
-        self.fake.state().relay = true;
+    pub fn set_policy(&self, policy: Policy) {
+        self.fake.state().policy = policy;
+    }
+
+    /// Answers as a server did before there were default destinations and waking.
+    pub fn be_older(&self) {
+        self.fake.state().is_older = true;
+    }
+
+    /// Lets a device be woken while it's offline.
+    pub fn wake(&self, account: &Id, device: &Id) {
+        let mut state = self.fake.state();
+        let known = state.account(account).devices.get_mut(device);
+        known.expect("it's a device").push = true;
+        state.tell_trusted(account, &json!({"type": "devices"}));
     }
 
     /// Decides about each request, written like `GET transfers/<id>/chunks/3`.
@@ -200,6 +212,8 @@ impl FakeServer {
             keys,
             capabilities: json!({"protocol": 1, "codecs": codecs, "receive": true}),
             last_seen_at: None,
+            default_destination: None,
+            push: false,
         };
         self.fake
             .state()

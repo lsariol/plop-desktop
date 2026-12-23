@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use axum::body::Bytes as Body;
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use plop_protocol::{
     Bytes, Hash, Id, KeyStatement, Outcome, Route, Signature, Statement, StatementKind, sha256,
     verify_receipt, verify_transfer,
@@ -29,6 +29,9 @@ pub(crate) struct Device {
     pub keys: KeyStatement,
     pub capabilities: Value,
     pub last_seen_at: Option<Timestamp>,
+    pub default_destination: Option<Id>,
+    /// Whether it can be woken while it's offline.
+    pub push: bool,
 }
 
 pub(crate) struct Account {
@@ -38,6 +41,7 @@ pub(crate) struct Account {
     pub password_changed: Option<(Timestamp, Option<Id>)>,
     pub devices: BTreeMap<Id, Device>,
     pub statements: Vec<Statement>,
+    pub default_destination: Option<Id>,
 }
 
 #[derive(Clone)]
@@ -69,6 +73,7 @@ pub(crate) struct Transfer {
     pub stored: BTreeMap<u64, Body>,
     pub received: BTreeSet<u64>,
     pub created_at: Timestamp,
+    pub expires_at: Option<Timestamp>,
 }
 
 #[derive(Clone, PartialEq, Deserialize)]
@@ -93,6 +98,62 @@ pub(crate) enum Tell {
     Cut,
 }
 
+/// What every account may keep here, and for how long.
+#[derive(Clone, Debug)]
+pub struct Policy {
+    pub name: &'static str,
+    /// None until delivered.
+    pub hold_seconds: Option<i64>,
+    pub max_transfer_bytes: u64,
+}
+
+impl Policy {
+    pub fn queue() -> Self {
+        Self {
+            name: "queue",
+            hold_seconds: Some(24 * 3600),
+            max_transfer_bytes: 10 << 30,
+        }
+    }
+
+    pub fn vault() -> Self {
+        Self {
+            name: "vault",
+            hold_seconds: None,
+            ..Self::queue()
+        }
+    }
+
+    /// Deletes chunks once they're reported, and needs the destination online.
+    pub fn relay() -> Self {
+        Self {
+            name: "relay",
+            hold_seconds: Some(600),
+            ..Self::queue()
+        }
+    }
+
+    pub(crate) fn is_relay(&self) -> bool {
+        self.name == "relay"
+    }
+
+    pub(crate) fn describe(&self) -> Value {
+        json!({
+            "policy": self.name,
+            "hold_seconds": self.hold_seconds,
+            "pending_bytes": 1_048_576_000,
+            "pending_transfers": 50,
+            "max_transfer_bytes": self.max_transfer_bytes,
+        })
+    }
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        Self::queue()
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct State {
     pub accounts: HashMap<Id, Account>,
@@ -103,7 +164,9 @@ pub(crate) struct State {
     /// Oldest first.
     pub transfers: Vec<Transfer>,
     pub sockets: HashMap<Id, (u64, UnboundedSender<Tell>)>,
-    pub relay: bool,
+    pub policy: Policy,
+    /// Answers as a server did before there were default destinations and waking.
+    pub is_older: bool,
 }
 
 impl Transfer {
@@ -141,6 +204,7 @@ impl Transfer {
             "direct": self.new.direct,
             "route": null,
             "created_at": self.created_at,
+            "expires_at": self.expires_at,
             "sealed_key": sealed.then_some(&self.new.sealed_key),
             "sealed_manifest": sealed.then_some(&self.new.sealed_manifest),
             "signature": sealed.then_some(&self.new.signature),
@@ -170,7 +234,7 @@ impl State {
 
     pub fn describe_device(&self, account: &Id, id: &Id) -> Value {
         let device = &self.accounts[account].devices[id];
-        json!({
+        let mut described = json!({
             "id": id,
             "kind": device.kind,
             "platform": device.platform,
@@ -187,7 +251,35 @@ impl State {
             "capabilities": device.capabilities,
             "online": self.sockets.contains_key(id),
             "last_seen_at": device.last_seen_at,
-        })
+        });
+        if !self.is_older {
+            described["default_destination"] = json!(device.default_destination);
+            described["push"] = json!(device.push);
+        }
+        described
+    }
+
+    /// Checks what a device or the account wants as its default.
+    pub fn check_default(&mut self, account: &Id, to: Option<Id>) -> Result<(), Refusal> {
+        let Some(to) = to else { return Ok(()) };
+        match self.account(account).devices.get(&to) {
+            Some(device) if device.state == DeviceState::Trusted => Ok(()),
+            Some(_) => refuse(400, "invalid_request"),
+            None => refuse(404, "not_found"),
+        }
+    }
+
+    /// A removed device is nobody's default any more. True if the account's changed.
+    fn clear_defaults(&mut self, account: &Id, gone: &Id) -> bool {
+        let known = self.account(account);
+        for device in known.devices.values_mut() {
+            device.default_destination = device.default_destination.filter(|to| to != gone);
+        }
+        let was_default = known.default_destination == Some(*gone);
+        if was_default {
+            known.default_destination = None;
+        }
+        was_default
     }
 
     /// Stores statements, and does what they say.
@@ -263,6 +355,9 @@ impl State {
             return;
         };
         found.state = DeviceState::Revoked;
+        if self.clear_defaults(account, device) {
+            self.tell_trusted(account, &json!({"type": "account"}));
+        }
         if let Some((_, socket)) = self.sockets.remove(device) {
             let _ = socket.send(Tell::Close(4001));
         }
@@ -293,7 +388,7 @@ impl State {
             return Ok(known.describe(&sender));
         }
         let online = self.sockets.contains_key(&new.destination_id);
-        let relay = self.relay;
+        let policy = self.policy.clone();
         let devices = &self.account(&account).devices;
         let Some(destination) = devices.get(&new.destination_id) else {
             return refuse(404, "not_found");
@@ -306,8 +401,11 @@ impl State {
         if destination.keys.key_no != new.key_no {
             return refuse(409, "stale_key");
         }
-        if relay && !online {
+        if policy.is_relay() && !online {
             return refuse(409, "destination_offline");
+        }
+        if new.bytes > policy.max_transfer_bytes {
+            return refuse(413, "too_large");
         }
         let route = Route {
             account,
@@ -334,6 +432,7 @@ impl State {
             stored: BTreeMap::new(),
             received: BTreeSet::new(),
             created_at: Timestamp::now(),
+            expires_at: Some(Timestamp::now() + SignedDuration::from_hours(1)),
         });
         self.changed(&id);
         Ok(self.transfers.last().expect("just added").describe(&sender))
@@ -349,6 +448,7 @@ impl State {
     }
 
     pub fn complete(&mut self, sender: &Id, id: &Id, trailer: Bytes) -> Result<Value, Refusal> {
+        let hold = self.policy.hold_seconds.map(SignedDuration::from_secs);
         let transfer = self.transfer(sender, id)?;
         if transfer.state == "open" {
             if !transfer.missing().is_empty() {
@@ -356,6 +456,7 @@ impl State {
             }
             transfer.trailer = Some(trailer);
             transfer.state = "ready";
+            transfer.expires_at = hold.map(|hold| Timestamp::now() + hold);
         } else if transfer.trailer.is_none() {
             return refuse(409, "wrong_state");
         }
