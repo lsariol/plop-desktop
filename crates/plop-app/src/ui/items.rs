@@ -138,9 +138,7 @@ impl Items {
                     (Offer::TryAgain, _) => plop.run_and_tell(Command::Retry { transfer: id }, cx),
                     (Offer::Decline, _) => plop.run_and_tell(Command::Decline { transfer: id }, cx),
                     (Offer::Cancel, _) => plop.run_and_tell(Command::Cancel { transfer: id }, cx),
-                    (Offer::SendAgain, _) => {
-                        plop.run_and_tell(Command::SendAgain { transfer: id }, cx);
-                    }
+                    (Offer::SendAgain, _) => plop.send_again(id, cx),
                     (Offer::Copy(_) | Offer::OpenFolder, None) => {}
                 }
             });

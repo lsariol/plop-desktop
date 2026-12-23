@@ -44,6 +44,8 @@ use crate::{health, text, theme, tray};
 const GATHER: Duration = Duration::from_millis(400);
 const LOOK_AROUND: Duration = Duration::from_secs(60);
 const COPIED_SHOWN: Duration = Duration::from_secs(2);
+/// A second click this soon is part of the first.
+const DOUBLE_CLICK: Duration = Duration::from_secs(1);
 
 /// Something from outside GPUI: the tray, a notification, or another start of Plop.
 pub enum Ask {
@@ -283,10 +285,30 @@ impl Plop {
         cx.spawn(async move |this, cx| {
             if let Err(problem) = answer.await {
                 let _ = this.update(cx, |this, cx| {
-                    this.message = Some((Tone::Bad, present::problem_words(&problem)));
-                    cx.notify();
+                    this.tell(Tone::Bad, present::problem_words(&problem), cx);
                 });
             }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Sends a transfer again, once for a double-click.
+    pub fn send_again(&mut self, transfer: Id, cx: &mut Context<Self>) {
+        if !self.sending_again.insert(transfer) {
+            return;
+        }
+        self.message = None;
+        let answer = self.run(Command::SendAgain { transfer });
+        let pause = cx.background_executor().timer(DOUBLE_CLICK);
+        cx.spawn(async move |this, cx| {
+            if let Err(problem) = answer.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.tell(Tone::Bad, present::problem_words(&problem), cx);
+                });
+            }
+            pause.await;
+            let _ = this.update(cx, |this, _| this.sending_again.remove(&transfer));
         })
         .detach();
         cx.notify();
