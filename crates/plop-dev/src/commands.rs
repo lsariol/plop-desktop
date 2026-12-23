@@ -410,12 +410,17 @@ impl Plop<'_> {
             tags: vec![],
             files,
         };
-        let Reply::Sending(id) = self.run(send).await? else {
+        let Reply::Sending(mut id) = self.run(send).await? else {
             return Err("The engine didn't take it.".into());
         };
         let mut shown = None;
         let ended = self
-            .follow(|_, now| {
+            .follow(|event, now| {
+                if let Event::Replaced { old, new } = event
+                    && *old == id
+                {
+                    id = new.id;
+                }
                 let transfer = now.transfers.iter().find(|t| t.id == id)?;
                 say_progress(transfer, &mut shown);
                 transfer.state.is_finished().then(|| transfer.clone())

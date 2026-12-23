@@ -131,7 +131,7 @@ impl Transfers {
         lock(&self.0).contains_key(id)
     }
 
-    fn start(core: &Arc<Core>, session: &Arc<Session>, id: Id, direction: Direction) {
+    pub fn start(core: &Arc<Core>, session: &Arc<Session>, id: Id, direction: Direction) {
         let mut running = lock(&session.transfers.0);
         if running.contains_key(&id) {
             return;

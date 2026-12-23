@@ -307,58 +307,46 @@ impl Store {
     pub fn add_transfer(&self, new: &NewTransfer<'_>) -> Result<()> {
         let mut db = self.db();
         let change = db.transaction()?;
-        let (direction, state) = match new.outgoing {
-            Some(_) => (Direction::Outgoing, TransferState::Sending),
-            None => (Direction::Incoming, TransferState::Receiving),
-        };
-        let sealed = new.outgoing.map(|(sealed, _)| sealed);
-        change.execute(
-            "INSERT INTO transfers (id, direction, account, peer, peer_name, state, text, tags,
-                total_bytes, created_at, added_at, chunk_size, key_no, manifest_hash, content_key,
-                sealed_key, sealed_manifest, signature)
-             VALUES (:id, :direction, :account, :peer, :peer_name, :state, :text, :tags,
-                :total_bytes, :created_at, :now, :chunk_size, :key_no, :manifest_hash,
-                :content_key, :sealed_key, :sealed_manifest, :signature)",
-            named_params! {
-                ":id": blob(&new.id),
-                ":direction": to_text(&direction),
-                ":account": blob(&new.account),
-                ":peer": blob(&new.peer),
-                ":peer_name": new.peer_name,
-                ":state": to_text(&state),
-                ":text": new.manifest.text,
-                ":tags": to_json(&new.manifest.tags),
-                ":total_bytes": new.manifest.total_size().cast_signed(),
-                ":created_at": new.manifest.created_at,
-                ":now": now(),
-                ":chunk_size": new.manifest.chunk_size.cast_signed(),
-                ":key_no": new.key_no.cast_signed(),
-                ":manifest_hash": blob(&new.manifest_hash),
-                ":content_key": sealed.map(|s| s.key.0.as_slice()),
-                ":sealed_key": sealed.map(|s| s.sealed_key.as_slice()),
-                ":sealed_manifest": sealed.map(|s| s.sealed_manifest.as_slice()),
-                ":signature": sealed.map(|s| s.signature.0.as_slice()),
-            },
-        )?;
-        for (position, file) in new.manifest.files.iter().enumerate() {
-            let path = new.outgoing.map(|(_, paths)| to_path(&paths[position]));
-            change.execute(
-                "INSERT INTO files (transfer, position, name, size, media_type, modified_at, path)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    blob(&new.id),
-                    position as i64,
-                    file.name,
-                    file.size.cast_signed(),
-                    file.media_type,
-                    file.modified_at,
-                    path
-                ],
-            )?;
-        }
-        add_history(&change, &new.id, state, None)?;
+        insert_transfer(&change, new, now())?;
         change.commit()?;
         Ok(())
+    }
+
+    /// How often an outgoing transfer was started, counting the ones it replaced.
+    pub fn starts(&self, id: &Id) -> Result<u64> {
+        let count = "SELECT count(*) FROM history WHERE transfer = ?1 AND state = 'sending'";
+        let starts: i64 = self.db().query_row(count, [blob(id)], |row| row.get(0))?;
+        Ok(starts.cast_unsigned())
+    }
+
+    /// Puts a new transfer in the place of an unfinished one. False if the person canceled that
+    /// one meanwhile.
+    pub fn replace_transfer(&self, old: &Id, new: &NewTransfer<'_>) -> Result<bool> {
+        let mut db = self.db();
+        let change = db.transaction()?;
+        let added_at = change
+            .query_row(
+                "SELECT added_at FROM transfers
+                 WHERE id = ?1 AND state = 'sending' AND finished_at IS NULL",
+                [blob(old)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(added_at) = added_at else {
+            return Ok(false);
+        };
+        insert_transfer(&change, new, added_at)?;
+        change.execute(
+            "UPDATE history SET transfer = ?2 WHERE transfer = ?1",
+            params![blob(old), blob(&new.id)],
+        )?;
+        for table in ["pieces", "files"] {
+            let sql = format!("DELETE FROM {table} WHERE transfer = ?1");
+            change.execute(&sql, [blob(old)])?;
+        }
+        change.execute("DELETE FROM transfers WHERE id = ?1", [blob(old)])?;
+        change.commit()?;
+        Ok(true)
     }
 
     /// Records a transfer that ended before its manifest could be read.
@@ -741,6 +729,60 @@ fn files_of(db: &Connection, id: &Id) -> Result<Vec<TransferFile>> {
         .query_map([blob(id)], read)?
         .collect::<Result<_, _>>()?;
     Ok(files)
+}
+
+fn insert_transfer(db: &Connection, new: &NewTransfer<'_>, added_at: i64) -> Result<()> {
+    let (direction, state) = match new.outgoing {
+        Some(_) => (Direction::Outgoing, TransferState::Sending),
+        None => (Direction::Incoming, TransferState::Receiving),
+    };
+    let sealed = new.outgoing.map(|(sealed, _)| sealed);
+    db.execute(
+        "INSERT INTO transfers (id, direction, account, peer, peer_name, state, text, tags,
+            total_bytes, created_at, added_at, chunk_size, key_no, manifest_hash, content_key,
+            sealed_key, sealed_manifest, signature)
+         VALUES (:id, :direction, :account, :peer, :peer_name, :state, :text, :tags,
+            :total_bytes, :created_at, :now, :chunk_size, :key_no, :manifest_hash,
+            :content_key, :sealed_key, :sealed_manifest, :signature)",
+        named_params! {
+            ":id": blob(&new.id),
+            ":direction": to_text(&direction),
+            ":account": blob(&new.account),
+            ":peer": blob(&new.peer),
+            ":peer_name": new.peer_name,
+            ":state": to_text(&state),
+            ":text": new.manifest.text,
+            ":tags": to_json(&new.manifest.tags),
+            ":total_bytes": new.manifest.total_size().cast_signed(),
+            ":created_at": new.manifest.created_at,
+            ":now": added_at,
+            ":chunk_size": new.manifest.chunk_size.cast_signed(),
+            ":key_no": new.key_no.cast_signed(),
+            ":manifest_hash": blob(&new.manifest_hash),
+            ":content_key": sealed.map(|s| s.key.0.as_slice()),
+            ":sealed_key": sealed.map(|s| s.sealed_key.as_slice()),
+            ":sealed_manifest": sealed.map(|s| s.sealed_manifest.as_slice()),
+            ":signature": sealed.map(|s| s.signature.0.as_slice()),
+        },
+    )?;
+    for (position, file) in new.manifest.files.iter().enumerate() {
+        let path = new.outgoing.map(|(_, paths)| to_path(&paths[position]));
+        db.execute(
+            "INSERT INTO files (transfer, position, name, size, media_type, modified_at, path)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                blob(&new.id),
+                position as i64,
+                file.name,
+                file.size.cast_signed(),
+                file.media_type,
+                file.modified_at,
+                path
+            ],
+        )?;
+    }
+    add_history(db, &new.id, state, None)?;
+    Ok(())
 }
 
 fn add_history(db: &Connection, id: &Id, state: TransferState, detail: Option<&str>) -> Result<()> {

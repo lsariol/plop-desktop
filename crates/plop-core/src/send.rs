@@ -24,9 +24,14 @@ use crate::error::{Error, Result};
 use crate::events::retry_after;
 use crate::partial::read_at;
 use crate::store::{KnownDevice, NewTransfer, Outgoing, StoredTransfer, now};
-use crate::transfers::{Hint, Moving, Progress, Stop};
-use crate::view::{Notice, TransferState, Trouble, sealed_size};
+use crate::transfers::{Hint, Moving, Progress, Stop, Transfers};
+use crate::view::{Direction, Event, Notice, TransferState, Trouble, sealed_size};
 
+/// How often one transfer is started before it's given up. Whatever keeps it from finishing would
+/// otherwise make it upload the same bytes forever.
+const MOST_STARTS: u64 = 5;
+/// The reason of one that ran out of time without ever being uploaded completely.
+const NEVER_UPLOADED: &str = "never_uploaded";
 /// How long to wait at most before asking again about a transfer nobody signed for yet.
 const SELDOM: Duration = Duration::from_secs(3600);
 
@@ -255,27 +260,31 @@ impl Sending<'_> {
         let sealed = sealed.ok_or(Stop::Failed("signed_out"))?;
         let sealer = Sealer::new(self.id, &sealed.key);
         let manifest = Manifest::open(&sealer, &sealed.sealed_manifest).map_err(Error::from)?;
-        let record = match self.create(&sealed, &manifest).await {
+        let mut record = match self.create(&sealed, &manifest).await {
             Err(Stop::Error(error)) if error.is(Code::StaleKey) => {
                 return self.reseal(&manifest).await;
             }
             record => record?,
         };
-        if record.state.is_final() {
-            return self.conclude(&record);
-        }
-        self.core.set_trouble(&self.id, None)?;
-
         let destination = self.session.device(&self.destination);
-        let files = self.known.view.files.iter();
+        let files = self.known.view.files.iter().map(|f| f.path.clone());
         let source = Arc::new(Source {
-            paths: files.map(|f| f.path.clone()).collect(),
+            paths: files
+                .map(|path| path.expect("a transfer to send has a path for each file"))
+                .collect(),
             first_chunks: manifest.first_chunks(),
             codec: destination.map_or(Codec::Gzip, |d| d.capabilities.codec()),
             sealer,
             manifest,
         });
-        let mut record = record;
+        if record.expired_unfinished() {
+            return self.start_over(&source).await;
+        }
+        if record.state.is_final() {
+            return self.conclude(&record);
+        }
+        self.core.set_trouble(&self.id, None)?;
+
         if record.state == ServerState::Open {
             self.upload(&source, hint).await?;
             record = self.complete(&source).await?;
@@ -334,6 +343,45 @@ impl Sending<'_> {
         let key_no = destination.keys.key_no;
         self.core.store.reseal(&self.id, key_no, &hash, &sealed)?;
         Err(Stop::Changed)
+    }
+
+    /// The server stopped waiting for the rest, so nobody received it: a new transfer takes this
+    /// one's place. A file that can't be read is waited for first, since the new one would end the
+    /// same way.
+    async fn start_over(&self, source: &Arc<Source>) -> Result<(), Stop> {
+        if self.core.store.starts(&self.id)? >= MOST_STARTS {
+            return self.end(TransferState::Expired, Some(NEVER_UPLOADED));
+        }
+        let total = source.manifest.chunks();
+        let read = self.core.store.pieces(&self.id)?;
+        let read = ChunkSet::of(total, read.iter().map(|(chunk, _)| *chunk));
+        let stopped_at = read.missing().next();
+        let files = source.clone();
+        let check = spawn_blocking(move || files.check(stopped_at));
+        check.await.expect("reading a file doesn't panic")?;
+
+        let destination = destination(self.session, &self.destination)?;
+        let id = Id::random();
+        let sealed = seal(self.session, &id, &destination, &source.manifest)?;
+        let new = NewTransfer {
+            id,
+            account: self.session.account,
+            peer: destination.id,
+            peer_name: &destination.name,
+            key_no: destination.keys.key_no,
+            manifest: &source.manifest,
+            manifest_hash: sha256(&sealed.sealed_manifest),
+            outgoing: Some((&sealed, &source.paths)),
+        };
+        if !self.core.store.replace_transfer(&self.id, &new)? {
+            return Err(Stop::Changed);
+        }
+        if let Some(new) = self.core.store.transfer(&id)? {
+            let new = Box::new(new.view);
+            self.core.emit(Event::Replaced { old: self.id, new });
+        }
+        Transfers::start(self.core, self.session, id, Direction::Outgoing);
+        Ok(())
     }
 
     /// Uploads the chunks the server doesn't have.
@@ -538,7 +586,7 @@ impl Sending<'_> {
 
 /// The files being sent.
 struct Source {
-    paths: Vec<Option<PathBuf>>,
+    paths: Vec<PathBuf>,
     first_chunks: Vec<u64>,
     codec: Codec,
     sealer: Sealer,
@@ -552,23 +600,34 @@ impl Source {
             .expect("only chunks the manifest has are asked for")
     }
 
-    /// Reads a piece, unless its file isn't what the manifest describes any more.
+    /// Whether every file can still be sent, and the piece can be read where it stopped.
+    fn check(&self, stopped_at: Option<u64>) -> Result<(), Stop> {
+        for at in 0..self.paths.len() {
+            self.open(at)?;
+        }
+        if let Some(chunk) = stopped_at {
+            self.read(&self.piece(chunk))?;
+        }
+        Ok(())
+    }
+
+    /// Opens a file, unless it isn't what the manifest describes any more.
+    fn open(&self, at: usize) -> Result<File, Stop> {
+        let (path, entry) = (&self.paths[at], &self.manifest.files[at]);
+        let file = File::open(path).map_err(Error::disk(path))?;
+        let now = file.metadata().map_err(Error::disk(path))?;
+        if now.len() != entry.size || modified_at(&now) != entry.modified_at {
+            return Err(Stop::Failed("file_changed"));
+        }
+        Ok(file)
+    }
+
     fn read(&self, piece: &Piece) -> Result<Vec<u8>, Stop> {
         let at = piece.place.file as usize;
-        let entry = &self.manifest.files[at];
-        let path = self.paths[at].as_ref();
-        let path = path.expect("a transfer to send has a path for each file");
-        let read = || {
-            let file = File::open(path)?;
-            let now = file.metadata()?;
-            if now.len() != entry.size || modified_at(&now) != entry.modified_at {
-                return Ok(None);
-            }
-            let mut data = vec![0; piece.size as usize];
-            Ok(read_at(&file, &mut data, piece.offset)?.then_some(data))
-        };
-        let data = read().map_err(Error::disk(path))?;
-        data.ok_or(Stop::Failed("file_changed"))
+        let file = self.open(at)?;
+        let mut data = vec![0; piece.size as usize];
+        let read = read_at(&file, &mut data, piece.offset).map_err(Error::disk(&self.paths[at]))?;
+        read.then_some(data).ok_or(Stop::Failed("file_changed"))
     }
 
     /// Reads and seals a chunk. Its hash is recorded before the server can have it.

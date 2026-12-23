@@ -323,8 +323,18 @@ pub(crate) struct TransferRecord {
     pub signature: Option<Signature>,
     #[serde(default)]
     pub sealed_trailer: Option<Bytes>,
+    /// When its upload was complete. None when the server doesn't say.
+    #[serde(default, deserialize_with = "even_null")]
+    pub ready_at: Option<Option<jiff::Timestamp>>,
     #[serde(default)]
     pub expires_at: Option<jiff::Timestamp>,
+}
+
+impl TransferRecord {
+    /// It ran out of time before everything was uploaded, so nobody can have received it.
+    pub fn expired_unfinished(&self) -> bool {
+        self.state == ServerState::Expired && self.ready_at == Some(None)
+    }
 }
 
 #[derive(Serialize)]

@@ -260,6 +260,12 @@ pub enum Event {
     DatabaseProblem(Option<String>),
     /// A new or changed transfer: replaces the one with its ID, or goes on top.
     Transfer(Box<Transfer>),
+    /// A send that ran out of time before it was uploaded began again as a new transfer, which
+    /// takes its place.
+    Replaced {
+        old: Id,
+        new: Box<Transfer>,
+    },
     /// How far a transfer is, a few times a second while it moves.
     Progress {
         transfer: Id,
@@ -599,6 +605,12 @@ impl Snapshot {
             Event::Settings(settings) => self.settings = settings.clone(),
             Event::DatabaseProblem(problem) => self.database_problem = problem.clone(),
             Event::Transfer(transfer) => self.apply_transfer(transfer),
+            Event::Replaced { old, new } => {
+                match self.transfers.iter_mut().find(|t| t.id == *old) {
+                    Some(known) => *known = (**new).clone(),
+                    None => self.apply_transfer(new),
+                }
+            }
             Event::Progress {
                 transfer,
                 done_bytes,
@@ -702,6 +714,14 @@ mod tests {
             done_bytes: 7,
         });
         assert_eq!(snapshot.transfers.last().unwrap().done_bytes, 7);
+
+        let new = transfer(TransferState::Sending);
+        snapshot.apply(&Event::Replaced {
+            old: unfinished.id,
+            new: Box::new(new.clone()),
+        });
+        assert_eq!(snapshot.transfers.len(), RECENT_TRANSFERS + 1);
+        assert_eq!(snapshot.transfers.last(), Some(&new), "in the same place");
 
         let sent = Transfer {
             direction: Direction::Outgoing,
