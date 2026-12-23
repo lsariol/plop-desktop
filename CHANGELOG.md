@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.2.0 (2026-12-23)
+
+Plop for Windows can now send, not only receive. Sending to a phone or browser needs a server with
+Plop v0.6.0.
+
+### Added
+
+- Messages and files can be sent from the PC to any other device of the account, with tags. Files
+  are chosen, dropped on the window or pasted.
+- Quick Send: Ctrl+Alt+P opens a small window for sending from anywhere. The shortcut can be changed
+  or turned off in Settings.
+- The Sent page shows what's under way, what was delivered, and what couldn't be and why. A send that
+  failed can be sent again.
+- A default destination can be set for this PC, or for all devices.
+- Removing a phone or browser asks whether what it received is erased there or kept.
+
 ## v0.1.0 (2026-12-23)
 
 The first version of Plop for Windows. It receives what your phone and browsers send, and replaces
