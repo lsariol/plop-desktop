@@ -227,6 +227,27 @@ fn sending_works_with_the_keyboard_alone(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_device_is_chosen_with_the_keyboard(cx: &mut TestAppContext) {
+    draw("quick", quick::SIZE, cx, |plop, cx| {
+        let chosen = |cx: &mut VisualTestContext| draft(plop, Place::Quick, cx).to;
+        let press = |keys: &str, cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+        };
+        press("shift-tab shift-tab", cx);
+        press("enter down enter", cx);
+        let first = chosen(cx).expect("a device was chosen");
+        // The list opens again, from where the focus was before.
+        press("enter down down enter", cx);
+        let second = chosen(cx).unwrap();
+        assert_ne!(first, second);
+        press("enter down escape", cx);
+        assert_eq!(chosen(cx), Some(second));
+        assert!(plop.read_with(cx, |plop, _| plop.quick.is_some()));
+    });
+}
+
+#[gpui::test]
 fn escape_closes_quick_send_and_keeps_the_draft(cx: &mut TestAppContext) {
     draw("quick-full", quick::SIZE, cx, |plop, cx| {
         let before = draft(plop, Place::Quick, cx);

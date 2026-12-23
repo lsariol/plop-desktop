@@ -4,12 +4,13 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, img, px, svg,
+    AnyElement, App, ClickEvent, DismissEvent, Div, ElementId, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, img, px, svg,
 };
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use gpui_component::popover::Popover;
 use gpui_component::radio::Radio;
 use gpui_component::{FocusableExt as _, h_flex, v_flex};
 
@@ -318,22 +319,58 @@ pub fn picker<T: Copy + 'static>(
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(div().min_w_0().truncate().child(shown))
                 .child(icon("chevron-down", p.muted, 16.)),
-        )
-        .dropdown_menu(move |menu, window, _| {
-            let menu = menu
-                .max_w(px(420.))
-                .max_h(window.viewport_size().height * 0.6)
-                .scrollable(true);
-            choices.iter().fold(menu, |menu, choice| {
-                let (choose, value) = (choose.clone(), choice.value);
-                menu.item(
-                    PopupMenuItem::new(choice.words.clone())
-                        .checked(choice.is_chosen)
-                        .on_click(move |_, _, cx| choose(value, cx)),
-                )
-            })
-        });
-    ringed(id, 12., button)
+        );
+    let list = with_menu(id, button, cx, move |menu, window| {
+        let menu = menu
+            .max_w(px(420.))
+            .max_h(window.viewport_size().height * 0.6)
+            .scrollable(true);
+        choices.iter().fold(menu, |menu, choice| {
+            let (choose, value) = (choose.clone(), choice.value);
+            menu.item(
+                PopupMenuItem::new(choice.words.clone())
+                    .checked(choice.is_chosen)
+                    .on_click(move |_, _, cx| choose(value, cx)),
+            )
+        })
+    });
+    ringed(id, 12., list)
+}
+
+/// A button that opens a menu. The component's own can't have a border, and without one the menu
+/// has no visible edge in a contrast theme.
+fn with_menu(
+    id: &'static str,
+    button: Button,
+    cx: &App,
+    build: impl Fn(PopupMenu, &Window) -> PopupMenu + 'static,
+) -> Popover {
+    let build = Rc::new(build);
+    Popover::new(format!("menu-{id}"))
+        .appearance(false)
+        .overlay_closable(false)
+        .border_1()
+        .border_color(color(cx.colors().border))
+        .rounded(px(13.))
+        .trigger(button)
+        .content(move |_, window, cx| {
+            let open = window.use_keyed_state(id, cx, |_, _| None::<Entity<PopupMenu>>);
+            if let Some(menu) = open.read(cx) {
+                return menu.clone();
+            }
+            let build = build.clone();
+            let menu = PopupMenu::build(window, cx, move |menu, window, _| build(menu, window));
+            open.update(cx, |open, _| *open = Some(menu.clone()));
+            menu.focus_handle(cx).focus(window, cx);
+            // Weak, or an open menu would keep itself alive.
+            let popover = cx.entity().downgrade();
+            window
+                .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+                    let _ = popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                })
+                .detach();
+            menu
+        })
 }
 
 /// A quieter button that looks like a link.
