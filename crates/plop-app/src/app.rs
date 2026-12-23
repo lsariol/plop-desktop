@@ -15,6 +15,7 @@ use gpui::{
     WindowingRequest, point, px, size,
 };
 use gpui_component::Root;
+use jiff::Timestamp;
 use plop_core::{Account, Command, Connection, Event, Id, Notice, Reply, Snapshot, Transfer};
 use plop_os::startup::Startup;
 use plop_os::toast::Toast;
@@ -96,7 +97,12 @@ pub struct Plop {
     pub is_demo: bool,
     started: Instant,
     update_checks: Schedule,
+    /// How often a code for a phone that ran out is still replaced without asking.
+    invites_left: u8,
 }
+
+/// Codes shown by themselves after the one asked for: an hour in all.
+const MORE_INVITES: u8 = 5;
 
 impl Plop {
     pub fn start(profile: Rc<Profile>, asks: UnboundedReceiver<Ask>, cx: &mut App) -> Entity<Self> {
@@ -126,6 +132,7 @@ impl Plop {
             is_demo: false,
             started,
             update_checks: Schedule::new(started),
+            invites_left: 0,
         });
 
         cx.on_window_closed({
@@ -210,6 +217,9 @@ impl Plop {
     /// Runs a command whose failure is told on the open page.
     pub fn run_and_tell(&mut self, command: Command, cx: &mut Context<Self>) {
         self.message = None;
+        if matches!(command, Command::Invite) {
+            self.invites_left = MORE_INVITES;
+        }
         let answer = self.run(command);
         cx.spawn(async move |this, cx| {
             if let Err(problem) = answer.await {
@@ -238,7 +248,19 @@ impl Plop {
         }
     }
 
+    /// Shows a new code when one ran out, so a phone never scans an old one.
+    fn renew_invite(&mut self, cx: &mut Context<Self>) {
+        let is_shown = self.window.is_some() || self.is_demo;
+        if is_shown && let Some(left) = self.invites_left.checked_sub(1) {
+            self.run_and_tell(Command::Invite, cx);
+            self.invites_left = left;
+        }
+    }
+
     fn follow(&mut self, event: Event, cx: &mut Context<Self>) {
+        let invite = self.snapshot.as_ref().and_then(|s| s.invite.as_ref());
+        let ran_out = matches!(event, Event::Invite(None))
+            && invite.is_some_and(|i| i.expires_at <= Timestamp::now().as_second());
         match &mut self.snapshot {
             Some(snapshot) => {
                 let before = snapshot.devices.clone();
@@ -265,6 +287,7 @@ impl Plop {
         }
         match event {
             Event::Notice(notice) => self.notice(&notice, cx),
+            Event::Invite(None) if ran_out => self.renew_invite(cx),
             Event::Connection(Connection::TooOld) if !matches!(self.update, Update::Ready(_)) => {
                 self.check_for_update(cx);
             }
@@ -1054,6 +1077,45 @@ mod tests {
         // A folder can't be made inside a file.
         snapshot.settings.receive_folder = std::env::current_exe().unwrap().join("Plop");
         Event::Everything(Box::new(snapshot))
+    }
+
+    #[gpui::test]
+    fn a_code_that_ran_out_is_replaced_for_an_hour(cx: &mut TestAppContext) {
+        struct Counting(Rc<std::cell::Cell<u8>>);
+        impl Engine for Counting {
+            fn run(&self, command: Command) -> Answer {
+                if matches!(command, Command::Invite) {
+                    self.0.set(self.0.get() + 1);
+                }
+                async { Ok(Reply::Done) }.boxed()
+            }
+        }
+        let (plop, _asks, _) = started(cx);
+        let (tell, events) = unbounded();
+        let made = Rc::new(std::cell::Cell::new(0));
+        let invite = |expires_at| {
+            Event::Invite(Some(plop_core::Invite {
+                link: plop_core::Private("https://plop.example.com/phone#1".to_owned()),
+                code: plop_core::Private("ABCD-EFGH".to_owned()),
+                expires_at,
+            }))
+        };
+        plop.update(cx, |plop, cx| {
+            plop.use_engine(Rc::new(Counting(made.clone())), events, cx);
+        });
+        tell.unbounded_send(everything(vec![])).unwrap();
+        plop.update(cx, |plop, cx| plop.run_and_tell(Command::Invite, cx));
+        // Closed or used before it ran out.
+        tell.unbounded_send(invite(i64::MAX)).unwrap();
+        tell.unbounded_send(Event::Invite(None)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(made.get(), 1);
+        for _ in 0..8 {
+            tell.unbounded_send(invite(0)).unwrap();
+            tell.unbounded_send(Event::Invite(None)).unwrap();
+            cx.run_until_parked();
+        }
+        assert_eq!(made.get(), 1 + MORE_INVITES);
     }
 
     #[gpui::test]
