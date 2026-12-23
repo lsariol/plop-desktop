@@ -25,7 +25,17 @@ pub struct Preferences {
     /// The server this PC was last signed in to.
     pub server: Option<String>,
     pub window: Option<Placement>,
+    /// Whether a shortcut opens Quick Send from anywhere.
+    pub use_shortcut: bool,
+    /// The one the person chose, as it's shown: `Ctrl+Alt+K`. None for one of Plop's own.
+    pub shortcut: Option<String>,
+    /// Quick Send stays in front of other windows.
+    pub quick_on_top: bool,
 }
+
+/// The first of these that's free opens Quick Send until the person chooses another. Ctrl+Alt+P
+/// types a character on some keyboards, and the last one does on none.
+pub const SHORTCUTS: [&str; 3] = ["Ctrl+Alt+P", "Ctrl+Alt+Shift+P", "Ctrl+Alt+F9"];
 
 impl Default for Preferences {
     fn default() -> Self {
@@ -35,6 +45,9 @@ impl Default for Preferences {
             set_up: false,
             server: None,
             window: None,
+            use_shortcut: true,
+            shortcut: None,
+            quick_on_top: true,
         }
     }
 }
@@ -67,6 +80,7 @@ impl Preferences {
             Err(_) => Self::default(),
         };
         read.window = read.window.filter(Placement::is_usable);
+        read.shortcut = read.shortcut.filter(|s| plop_os::hotkey::is_shortcut(s));
         read
     }
 
@@ -76,6 +90,34 @@ impl Preferences {
         std::fs::write(&draft, serde_json::to_string_pretty(self)?)?;
         std::fs::rename(draft, folder.join(FILE))
     }
+}
+
+/// What the pressed keys are as a shortcut, or why they can't be one.
+pub fn shortcut_of(pressed: &gpui::Keystroke) -> Result<String, &'static str> {
+    let modifiers = &pressed.modifiers;
+    let key = pressed.key.to_ascii_uppercase();
+    let is_letter = key.len() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric());
+    // Windows keeps F12 for debuggers.
+    let is_function = key
+        .strip_prefix('F')
+        .and_then(|number| number.parse().ok())
+        .is_some_and(|number: u8| (1..12).contains(&number));
+    let held: Vec<&str> = [
+        (modifiers.control, "Ctrl"),
+        (modifiers.alt, "Alt"),
+        (modifiers.shift, "Shift"),
+    ]
+    .into_iter()
+    .filter_map(|(is_held, name)| is_held.then_some(name))
+    .collect();
+    if !is_letter && !is_function {
+        return Err("Use a letter, a digit or F1 to F11.");
+    }
+    // With one of them, every other program would lose a shortcut such as Ctrl+C.
+    if modifiers.platform || held.len() < 2 {
+        return Err("Hold at least two of Ctrl, Alt and Shift.");
+    }
+    Ok(format!("{}+{key}", held.join("+")))
 }
 
 /// Why received files can't go to a folder, if they can't: an update or an uninstall empties
@@ -108,13 +150,30 @@ mod tests {
         // From an older version, which knew fewer settings.
         std::fs::write(folder.join(FILE), r#"{"set_up": true}"#).unwrap();
         let old = Preferences::load(&folder);
-        assert!(old.set_up && old.notifications);
+        assert!(old.set_up && old.notifications && old.use_shortcut);
+        std::fs::write(folder.join(FILE), r#"{"shortcut": "Ctrl+"}"#).unwrap();
+        assert_eq!(Preferences::load(&folder).shortcut, None);
         let tiny = r#"{"window": {"x":0,"y":0,"width":3,"height":3,"maximized":false}}"#;
         std::fs::write(folder.join(FILE), tiny).unwrap();
         assert_eq!(Preferences::load(&folder).window, None);
         std::fs::write(folder.join(FILE), "{").unwrap();
         assert_eq!(Preferences::load(&folder), Preferences::default());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn a_shortcut_never_takes_one_that_programs_use() {
+        let of = |keys: &str| shortcut_of(&gpui::Keystroke::parse(keys).unwrap());
+        assert_eq!(of("ctrl-alt-p").as_deref(), Ok("Ctrl+Alt+P"));
+        assert_eq!(of("ctrl-shift-7").as_deref(), Ok("Ctrl+Shift+7"));
+        assert_eq!(of("ctrl-alt-shift-f9").as_deref(), Ok("Ctrl+Alt+Shift+F9"));
+        for not in ["ctrl-c", "p", "shift-a", "ctrl-alt-f12", "ctrl-alt-enter"] {
+            assert!(of(not).is_err(), "{not}");
+        }
+        for keys in ["ctrl-alt-p", "alt-shift-f1", "ctrl-shift-0"] {
+            assert!(plop_os::hotkey::is_shortcut(&of(keys).unwrap()));
+        }
+        assert!(SHORTCUTS.iter().all(|s| plop_os::hotkey::is_shortcut(s)));
     }
 
     #[test]

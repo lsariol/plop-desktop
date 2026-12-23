@@ -623,7 +623,8 @@ async fn deleting_plop_forgets_the_keys_even_when_the_server_isnt_told() {
     desk.register(&server).await;
     let (account, me) = desk.account();
     desk.engine = None;
-    plop_core::remove_for_good(desk.options.clone(), Duration::ZERO)
+    server.judge(|_| Verdict::Delay(Duration::from_secs(60)));
+    plop_core::remove_for_good(desk.options.clone(), Duration::from_millis(300))
         .await
         .unwrap();
     assert_ne!(

@@ -80,7 +80,7 @@ pub(crate) async fn work(core: Arc<Core>, session: Arc<Session>) {
             if session.ended_by(&core, &error) {
                 return;
             }
-            tracing::warn!(err = %error, "couldn't catch up with the server");
+            tracing::warn!(err = %error.for_log(), "couldn't catch up with the server");
             core.heed(&error);
             tokio::select! {
                 () = tokio::time::sleep(backoff.next()) => {}
@@ -138,7 +138,7 @@ async fn work_once(core: &Arc<Core>, session: &Arc<Session>) -> Result<()> {
         }
     }
     if std::mem::take(&mut lock(pending).account) {
-        let checked = account::check_password(core, session)
+        let checked = account::refresh(core, session)
             .await
             .inspect_err(|_| lock(pending).account = true);
         result = result.and(checked);

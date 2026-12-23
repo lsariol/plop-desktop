@@ -14,7 +14,7 @@ use crate::account::Session;
 use crate::api::{Code, ServerState};
 use crate::devices::retire_keys;
 use crate::engine::{Backoff, Core, lock};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, disk_words};
 use crate::events::retry_after;
 use crate::view::{Direction, Event, Notice, TransferState, Trouble};
 use crate::{receive, send};
@@ -67,9 +67,8 @@ impl From<Error> for Stop {
 /// Names what's wrong with a file or folder.
 fn disk_trouble(path: PathBuf, error: &std::io::Error) -> Trouble {
     use std::io::ErrorKind;
-    // Sharing violation, lock violation, and "access denied", which is what a virus scanner or
-    // the indexer still reading a new file looks like.
-    const LOCKED: [i32; 3] = [32, 33, 5];
+    // Sharing violation and lock violation.
+    const LOCKED: [i32; 2] = [32, 33];
     match error.kind() {
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
             let folder = path.parent().unwrap_or(&path);
@@ -79,12 +78,17 @@ fn disk_trouble(path: PathBuf, error: &std::io::Error) -> Trouble {
             }
         }
         ErrorKind::NotFound | ErrorKind::NotADirectory => Trouble::FileMissing { path },
+        ErrorKind::PermissionDenied => Trouble::FileForbidden { path },
         _ if error.raw_os_error().is_some_and(|c| LOCKED.contains(&c)) => {
             Trouble::FileLocked { path }
         }
-        _ => Trouble::Other {
-            message: format!("Disk: {}: {error}", path.display()),
-        },
+        _ => {
+            let name = path.file_name().unwrap_or(path.as_os_str()).display();
+            let words = disk_words(error);
+            Trouble::Other {
+                message: format!("\"{name}\" can't be used: {words}. Plop tries again by itself."),
+            }
+        }
     }
 }
 
@@ -127,7 +131,7 @@ impl Transfers {
         lock(&self.0).contains_key(id)
     }
 
-    fn start(core: &Arc<Core>, session: &Arc<Session>, id: Id, direction: Direction) {
+    pub fn start(core: &Arc<Core>, session: &Arc<Session>, id: Id, direction: Direction) {
         let mut running = lock(&session.transfers.0);
         if running.contains_key(&id) {
             return;
@@ -182,7 +186,7 @@ async fn run(
         }
         let stop = match stop {
             Stop::Vanished(path) => {
-                tracing::warn!(transfer = %id, path = %path.display(), "a received file disappeared");
+                tracing::warn!(transfer = %id, "a received file disappeared");
                 vanished += 1;
                 if vanished < DISAPPEARANCES {
                     Stop::Wait(removed_by_another(&path), None)
@@ -213,7 +217,7 @@ async fn run(
             }
             Stop::Hold(trouble) => (trouble, None),
             Stop::Error(error) => {
-                tracing::warn!(transfer = %id, err = %error, "a transfer stopped");
+                tracing::warn!(transfer = %id, err = %error.for_log(), "a transfer stopped");
                 if session.ended_by(&core, &error) {
                     break;
                 }
@@ -230,10 +234,12 @@ async fn run(
             (Direction::Incoming, Trouble::FileMissing { .. }) => Trouble::FolderMissing {
                 folder: core.receive_folder(),
             },
+            // That's what a virus scanner or the indexer still reading a new file looks like.
+            (Direction::Incoming, Trouble::FileForbidden { path }) => Trouble::FileLocked { path },
             (_, trouble) => trouble,
         };
         if let Err(error) = core.set_trouble(&id, Some(&trouble)) {
-            tracing::warn!(transfer = %id, err = %error, "couldn't record what a transfer waits for");
+            tracing::warn!(transfer = %id, err = %error.for_log(), "couldn't record what a transfer waits for");
             core.heed(&error);
         }
         match wait {

@@ -2,6 +2,7 @@
 
 pub mod clipboard;
 mod credentials;
+pub mod hotkey;
 pub mod instance;
 pub mod process;
 pub mod startup;

@@ -224,6 +224,27 @@ pub fn when(at: i64, now: i64, zone: &TimeZone) -> String {
     }
 }
 
+/// Until when something lasts, as in `until tomorrow, 14:00`. None for a time that's over.
+pub fn until(at: i64, now: i64, zone: &TimeZone) -> Option<String> {
+    let local = |second| {
+        Timestamp::from_second(second)
+            .ok()
+            .map(|time| time.to_zoned_datetime(zone.clone()))
+    };
+    let (then, today) = (local(at)?, local(now)?);
+    if at <= now {
+        return None;
+    }
+    let words = if then.date() == today.date() {
+        then.strftime("until today, %H:%M")
+    } else if today.tomorrow().is_ok_and(|day| day.date() == then.date()) {
+        then.strftime("until tomorrow, %H:%M")
+    } else {
+        then.strftime("until %-d %b, %H:%M")
+    };
+    Some(words.to_string())
+}
+
 /// The same moment inside a sentence: `last seen today, 09:30`.
 pub fn when_in_sentence(at: i64, now: i64, zone: &TimeZone) -> String {
     let text = when(at, now, zone);
@@ -356,6 +377,14 @@ mod tests {
             ("2025-12-05T18:00:00Z", "5 Dec 2025"),
         ] {
             assert_eq!(when(at(then), now, &zone), words);
+        }
+        for (then, words) in [
+            ("2026-12-22T18:29:30Z", None),
+            ("2026-12-23T04:00:00Z", Some("until today, 22:00")),
+            ("2026-12-23T18:00:00Z", Some("until tomorrow, 12:00")),
+            ("2026-12-29T18:00:00Z", Some("until 29 Dec, 12:00")),
+        ] {
+            assert_eq!(until(at(then), now, &zone).as_deref(), words);
         }
         assert_eq!(
             when_in_sentence(at("2026-12-22T15:05:00Z"), now, &zone),

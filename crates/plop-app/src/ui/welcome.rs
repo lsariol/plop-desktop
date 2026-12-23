@@ -205,7 +205,6 @@ impl Welcome {
                         this.way = None;
                     }
                     Err(problem) => {
-                        tracing::warn!(err = %problem, "signing in failed");
                         this.error = Some(present::problem_words(&problem));
                     }
                 }

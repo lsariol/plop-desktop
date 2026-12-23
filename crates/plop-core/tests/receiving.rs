@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use common::{CHUNK, Desk, Phone, noise, until};
 use plop_core::{Command, Direction, Notice, TransferState, Trouble};
-use plop_fake::{FakeServer, Verdict};
+use plop_fake::{FakeServer, Policy, Verdict};
 use plop_protocol::{FileEntry, Manifest, Statement, StatementKind, Trailer, sha256};
 use serde_json::json;
 
@@ -94,7 +94,7 @@ async fn a_message_alone_is_saved_too() {
 #[tokio::test(flavor = "multi_thread")]
 async fn chunks_are_fetched_while_the_sender_still_uploads() {
     let (server, mut desk) = start().await;
-    server.relay();
+    server.set_policy(Policy::relay());
     let phone = Phone::new(&server, &mut desk).await;
     let content = noise(5 * CHUNK as usize, 2);
     let parcel = phone.pack(&desk, None, &[("a.bin", &content)]);
@@ -148,7 +148,7 @@ async fn a_restart_goes_on_where_it_stopped() {
 async fn message_file_after_a_restart(relay: bool, text: Option<&str>) -> Vec<String> {
     let (server, mut desk) = start().await;
     if relay {
-        server.relay();
+        server.set_policy(Policy::relay());
     }
     let phone = Phone::new(&server, &mut desk).await;
     let content = noise(3 * CHUNK as usize, 5);
@@ -548,6 +548,11 @@ async fn a_full_disk_is_shown_and_waited_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_impossible_size_reserves_nothing() {
     let (server, mut desk) = start().await;
+    server.set_policy(Policy {
+        max_transfer_bytes: u64::MAX,
+        pending_bytes: u64::MAX,
+        ..Policy::queue()
+    });
     let phone = Phone::new(&server, &mut desk).await;
     let mut manifest = phone.pack(&desk, None, &[("a.bin", b"x")]).manifest;
     manifest.files[0].size = 1 << 44;
@@ -643,7 +648,7 @@ async fn a_folder_plop_may_not_write_in_is_shown_and_waited_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn chunks_lost_after_reporting_them_end_the_transfer() {
     let (server, mut desk) = start().await;
-    server.relay();
+    server.set_policy(Policy::relay());
     let phone = Phone::new(&server, &mut desk).await;
     let content = noise(3 * CHUNK as usize, 9);
     let parcel = phone.pack(&desk, None, &[("a.bin", &content)]);
@@ -937,7 +942,7 @@ async fn two_plops_can_share_a_receive_folder() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_report_is_made_again() {
     let (server, mut desk) = start().await;
-    server.relay();
+    server.set_policy(Policy::relay());
     let phone = Phone::new(&server, &mut desk).await;
     let mut lost = false;
     server.judge(

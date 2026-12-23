@@ -139,8 +139,9 @@ fn device_row(plop: &Entity<Plop>, snapshot: &Snapshot, device: &Device, cx: &Ap
     let approved = present::approved_by(snapshot, &device.approved_by);
     let (tone, seen) = if device.this_device {
         (Tone::Calm, "This PC".to_owned())
-    } else if device.online {
-        (Tone::Good, "Online".to_owned())
+    } else if device.online || device.push {
+        let (tone, words) = present::presence(device);
+        (tone, words.to_owned())
     } else {
         let seen = device.last_seen_at.map_or("Offline".to_owned(), |at| {
             let now = Timestamp::now().as_second();

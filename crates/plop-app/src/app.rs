@@ -1,6 +1,7 @@
 //! Plop while it runs: follows the engine, and looks after the tray icon, notifications, the
 //! window and updates.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -8,25 +9,32 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
+use futures::lock::Mutex;
 use futures::{FutureExt as _, StreamExt as _};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, Entity,
-    GraphicalEnvironment, PathPromptOptions, TitlebarOptions, Window, WindowBounds, WindowOptions,
-    WindowingRequest, point, px, size,
+    GraphicalEnvironment, PathPromptOptions, Render, TitlebarOptions, Window, WindowBounds,
+    WindowOptions, WindowingRequest, point, px, size,
 };
 use gpui_component::Root;
 use jiff::Timestamp;
-use plop_core::{Account, Command, Connection, Event, Id, Notice, Reply, Snapshot, Transfer};
+use plop_core::{
+    Account, Command, Connection, Direction, Event, Id, Notice, Reply, Snapshot, Transfer,
+};
+use plop_os::hotkey::Hotkey;
 use plop_os::startup::Startup;
 use plop_os::toast::Toast;
 use plop_os::tray::Tray;
 
 use crate::alarms::{self, Alarms};
+use crate::drafts::{Drafts, Place};
 use crate::engine::{self, Answer, Engine, Events};
 use crate::notices::{self, Arrivals, Click};
+use crate::outbox::Outbox;
 use crate::preferences::{OnClose, Placement, Preferences, folder_problem};
 use crate::present::{self, Part, Stage, Standing, Tone};
 use crate::profile::Profile;
+use crate::quick::{Recording, Shortcut};
 use crate::removal::Removal;
 use crate::ui::Shell;
 use crate::updates::{self, Schedule, Update};
@@ -36,11 +44,15 @@ use crate::{health, text, theme, tray};
 const GATHER: Duration = Duration::from_millis(400);
 const LOOK_AROUND: Duration = Duration::from_secs(60);
 const COPIED_SHOWN: Duration = Duration::from_secs(2);
+/// A second click this soon is part of the first.
+const DOUBLE_CLICK: Duration = Duration::from_secs(1);
 
 /// Something from outside GPUI: the tray, a notification, or another start of Plop.
 pub enum Ask {
     Tray(String),
     Click(Click),
+    /// Quick Send's shortcut was pressed.
+    Shortcut,
     /// A line from another process, and where the answer goes.
     Line(String, mpsc::Sender<String>),
 }
@@ -49,8 +61,27 @@ pub enum Ask {
 pub enum Page {
     #[default]
     Received,
+    Send,
+    Sent,
     Devices,
     Settings,
+}
+
+/// What File Explorer is asked to show.
+enum Shown {
+    File(PathBuf),
+    Folder(PathBuf),
+    /// A folder that isn't there any more.
+    Gone(PathBuf),
+}
+
+impl Shown {
+    fn folder(folder: PathBuf) -> Self {
+        match folder.is_dir() {
+            true => Self::Folder(folder),
+            false => Self::Gone(folder),
+        }
+    }
 }
 
 /// A question in front of everything else.
@@ -89,12 +120,26 @@ pub struct Plop {
     alarms: Alarms,
     /// Clicks on notifications that came before the engine was ready.
     clicks: Vec<Click>,
+    /// What's written but not sent.
+    pub outbox: Outbox,
+    /// Transfers that are being sent again.
+    sending_again: HashSet<Id>,
     tray: Option<Tray>,
     window: Option<AnyWindowHandle>,
     opening: bool,
+    /// Quick Send's window.
+    pub(crate) quick: Option<AnyWindowHandle>,
+    pub(crate) opening_quick: bool,
+    /// Held while Plop takes the graphics card or lets go of it.
+    pub(crate) attach: Rc<Mutex<()>>,
+    pub(crate) hotkey: Option<Hotkey>,
+    pub shortcut: Shortcut,
+    pub recording: Option<Recording>,
     /// Windows of a demo stay behind what the person is doing.
     pub quiet: bool,
     pub is_demo: bool,
+    #[cfg(test)]
+    pub(crate) shown: Vec<Toast>,
     started: Instant,
     update_checks: Schedule,
     /// How often a code for a phone that ran out is still replaced without asking.
@@ -107,6 +152,7 @@ const MORE_INVITES: u8 = 5;
 impl Plop {
     pub fn start(profile: Rc<Profile>, asks: UnboundedReceiver<Ask>, cx: &mut App) -> Entity<Self> {
         let preferences = Preferences::load(&profile.settings);
+        let outbox = Outbox::new(Drafts::load(&profile.data));
         let started = Instant::now();
         let plop = cx.new(|_| Self {
             startup: profile.startup.state(),
@@ -125,11 +171,21 @@ impl Plop {
             gathering: false,
             alarms: Alarms::default(),
             clicks: Vec::new(),
+            outbox,
+            sending_again: HashSet::new(),
             tray: None,
             window: None,
             opening: false,
+            quick: None,
+            opening_quick: false,
+            attach: Rc::default(),
+            hotkey: None,
+            shortcut: Shortcut::default(),
+            recording: None,
             quiet: false,
             is_demo: false,
+            #[cfg(test)]
+            shown: Vec::new(),
             started,
             update_checks: Schedule::new(started),
             invites_left: 0,
@@ -138,9 +194,8 @@ impl Plop {
         cx.on_window_closed({
             let plop = plop.clone();
             move |cx, _| {
-                if cx.windows().is_empty() {
-                    plop.update(cx, |this, cx| this.window_closed(cx));
-                }
+                let open = cx.windows();
+                plop.update(cx, |this, cx| this.window_closed(&open, cx));
             }
         })
         .detach();
@@ -167,6 +222,12 @@ impl Plop {
         plop
     }
 
+    /// Whether it may use what it shares with other programs, such as notifications. A demo and
+    /// tests mustn't.
+    pub(crate) fn is_real(&self) -> bool {
+        !self.is_demo && !cfg!(test)
+    }
+
     // The engine
 
     pub fn start_engine(&mut self, cx: &mut Context<Self>) {
@@ -179,7 +240,7 @@ impl Plop {
                 let words = Some(present::problem_words(&problem));
                 // It's tried again every minute, which would fill the log.
                 if self.broken != words {
-                    tracing::error!(err = %problem, "the engine couldn't start");
+                    tracing::error!(why = ?problem.kind, "the engine couldn't start");
                 }
                 self.broken = words;
             }
@@ -223,12 +284,31 @@ impl Plop {
         let answer = self.run(command);
         cx.spawn(async move |this, cx| {
             if let Err(problem) = answer.await {
-                tracing::warn!(err = %problem, "a command failed");
                 let _ = this.update(cx, |this, cx| {
-                    this.message = Some((Tone::Bad, present::problem_words(&problem)));
-                    cx.notify();
+                    this.tell(Tone::Bad, present::problem_words(&problem), cx);
                 });
             }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Sends a transfer again, once for a double-click.
+    pub fn send_again(&mut self, transfer: Id, cx: &mut Context<Self>) {
+        if !self.sending_again.insert(transfer) {
+            return;
+        }
+        self.message = None;
+        let answer = self.run(Command::SendAgain { transfer });
+        let pause = cx.background_executor().timer(DOUBLE_CLICK);
+        cx.spawn(async move |this, cx| {
+            if let Err(problem) = answer.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.tell(Tone::Bad, present::problem_words(&problem), cx);
+                });
+            }
+            pause.await;
+            let _ = this.update(cx, |this, _| this.sending_again.remove(&transfer));
         })
         .detach();
         cx.notify();
@@ -267,7 +347,7 @@ impl Plop {
                 snapshot.apply(&event);
                 for device in notices::no_longer_waiting(&before, &snapshot.devices) {
                     let tag = notices::tag(&device);
-                    if !self.is_demo {
+                    if !self.is_demo && !cfg!(test) {
                         self.profile.sender.withdraw(notices::WAITING, &tag);
                     }
                 }
@@ -275,7 +355,7 @@ impl Plop {
             None => {
                 if let Event::Everything(snapshot) = &event {
                     self.snapshot = Some((**snapshot).clone());
-                    if !self.is_demo && !snapshot.devices.iter().any(|device| device.waiting) {
+                    if self.is_real() && !snapshot.devices.iter().any(|device| device.waiting) {
                         // Left from before Plop was closed.
                         self.profile.sender.withdraw_group(notices::WAITING);
                     }
@@ -284,6 +364,12 @@ impl Plop {
                     }
                 }
             }
+        }
+        if !matches!(event, Event::Progress { .. } | Event::Notice(_)) {
+            self.look_after_drafts(cx);
+        }
+        if self.quick.is_some() && self.stage() != Stage::Main {
+            self.close_quick_send(cx);
         }
         match event {
             Event::Notice(notice) => self.notice(&notice, cx),
@@ -392,10 +478,16 @@ impl Plop {
             cx.background_executor().timer(GATHER).await;
             let _ = this.update(cx, |this, cx| {
                 this.gathering = false;
-                let toasts = [this.arrivals.toast(), notices::lost(&this.lost)];
-                this.lost.clear();
-                if !this.is_looking_at(Page::Received, cx) {
-                    toasts.into_iter().flatten().for_each(|t| this.show(t));
+                let lost = std::mem::take(&mut this.lost);
+                let toasts = [
+                    (Page::Received, this.arrivals.toast()),
+                    (Page::Received, notices::lost(Direction::Incoming, &lost)),
+                    (Page::Sent, notices::lost(Direction::Outgoing, &lost)),
+                ];
+                for (page, toast) in toasts {
+                    if let Some(toast) = toast.filter(|_| !this.is_looking_at(page, cx)) {
+                        this.show(toast);
+                    }
                 }
             });
         })
@@ -411,10 +503,7 @@ impl Plop {
             Instant::now(),
         );
         for kind in over {
-            let (group, tag) = notices::alarm_place(kind);
-            if !self.is_demo {
-                self.profile.sender.withdraw(group, tag);
-            }
+            self.withdraw(notices::alarm_place(kind));
         }
         let is_seen = self.opening || (self.window.is_some() && cx.active_window() == self.window);
         for alarm in new {
@@ -436,8 +525,13 @@ impl Plop {
             && cx.active_window() == self.window
     }
 
-    fn show(&self, mut toast: Toast) {
+    pub(crate) fn show(&mut self, mut toast: Toast) {
         if !self.preferences.notifications || self.is_demo {
+            return;
+        }
+        #[cfg(test)]
+        self.shown.push(toast.clone());
+        if !self.is_real() {
             return;
         }
         toast.silent = self.profile.is_dev;
@@ -446,10 +540,18 @@ impl Plop {
         }
     }
 
+    pub(crate) fn withdraw(&self, (group, tag): (&str, &str)) {
+        if self.is_real() {
+            self.profile.sender.withdraw(group, tag);
+        }
+    }
+
     fn click(&mut self, click: Click, cx: &mut Context<Self>) {
         // These only open the window, which also says it when the engine can't start.
         match click {
             Click::Received => return self.open(Some(Page::Received), cx),
+            Click::Sent => return self.open(Some(Page::Sent), cx),
+            Click::Send => return self.open(Some(Page::Send), cx),
             Click::Devices => return self.open(Some(Page::Devices), cx),
             Click::Settings => return self.open(Some(Page::Settings), cx),
             _ if self.broken.is_some() => return self.open(None, cx),
@@ -461,7 +563,8 @@ impl Plop {
         };
         let find = |id: Id| snapshot.transfers.iter().find(|t| t.id == id).cloned();
         match click {
-            Click::Received | Click::Devices | Click::Settings => {}
+            Click::Received | Click::Sent | Click::Send | Click::Devices | Click::Settings => {}
+            Click::QuickSend => self.open_quick_send(cx),
             Click::OpenReceiveFolder => self.open_receive_folder(cx),
             // An older one may have left the list by now. Then the list is the best there is.
             Click::Copy(id, part) => match find(id) {
@@ -537,13 +640,18 @@ impl Plop {
 
     /// Shows a transfer's files in File Explorer. It never opens the files themselves.
     pub fn open_folder_of(&mut self, transfer: &Transfer, cx: &mut Context<Self>) {
-        if let [file] = &transfer.files[..]
-            && let Some(path) = file.path.as_deref().filter(|path| path.is_file())
-        {
-            cx.reveal_path(path);
-        } else if let Some(folder) = transfer.folder.clone() {
-            self.open_folder(&folder, cx);
-        }
+        let only = match &transfer.files[..] {
+            [file] => file.path.clone(),
+            _ => None,
+        };
+        // What was sent has no folder of its own: its files are wherever they were chosen.
+        let first = transfer.files.first().and_then(|file| file.path.as_deref());
+        let folder = transfer.folder.as_deref().or(first.and_then(Path::parent));
+        let folder = folder.map(Path::to_owned);
+        self.show_in_explorer(cx, move || match only.filter(|file| file.is_file()) {
+            Some(file) => Some(Shown::File(file)),
+            None => folder.map(Shown::folder),
+        });
     }
 
     pub fn open_receive_folder(&mut self, cx: &mut Context<Self>) {
@@ -551,21 +659,34 @@ impl Plop {
             return;
         };
         let folder = snapshot.settings.receive_folder.clone();
-        // It's made when the first file arrives, but looking earlier is fine.
-        let _ = std::fs::create_dir_all(&folder);
-        self.open_folder(&folder, cx);
+        self.show_in_explorer(cx, move || {
+            // It's made when the first file arrives, but looking earlier is fine.
+            let _ = std::fs::create_dir_all(&folder);
+            Some(Shown::folder(folder))
+        });
     }
 
-    fn open_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
-        if folder.is_dir() {
-            cx.open_with_system(folder);
-        } else {
-            self.message = Some((
-                Tone::Bad,
-                format!("{} isn't there any more.", folder.display()),
-            ));
-            self.open(None, cx);
-        }
+    /// Shows what `find` finds. It may take long, since a network drive can be out of reach.
+    fn show_in_explorer(
+        &mut self,
+        cx: &mut Context<Self>,
+        find: impl FnOnce() -> Option<Shown> + Send + 'static,
+    ) {
+        let finding = cx.background_executor().spawn(async move { find() });
+        cx.spawn(async move |this, cx| {
+            let found = finding.await;
+            let _ = this.update(cx, |this, cx| match found {
+                Some(Shown::File(file)) => cx.reveal_path(&file),
+                Some(Shown::Folder(folder)) => cx.open_with_system(&folder),
+                Some(Shown::Gone(folder)) => {
+                    let words = format!("{} isn't there any more.", folder.display());
+                    this.tell(Tone::Bad, words, cx);
+                    this.open(None, cx);
+                }
+                None => {}
+            });
+        })
+        .detach();
     }
 
     /// Asks where received files should go.
@@ -672,38 +793,41 @@ impl Plop {
             self.go_to(page, cx);
         }
         if let Some(window) = self.window {
-            if let Ok(number) = window.update(cx, |_, window, _| window_number(window)) {
-                cx.defer(move |_| plop_os::window::bring_to_front(number));
-            }
-            return;
+            return bring_to_front(window, cx);
         }
         if std::mem::replace(&mut self.opening, true) {
             return;
         }
+        let attach = self.attach.clone();
         cx.spawn(async move |this, cx| {
-            let opened = open_window(&this.upgrade()?, cx).await;
+            let plop = this.upgrade()?;
+            let opened = open_window(&plop, &attach, cx, window_options, Shell::new).await;
             this.update(cx, |this, cx| {
                 this.opening = false;
                 match opened {
-                    Ok(window) => this.window = Some(window),
-                    Err(e) => {
-                        tracing::error!(err = %format!("{e:#}"), "the window couldn't open");
-                        let words = format!(
-                            "Plop's window couldn't open ({e:#}). Plop keeps receiving. Restart Windows if this happens again."
-                        );
-                        // The message waits for the person, and Plop goes on meanwhile.
-                        if !this.is_demo {
-                            std::thread::spawn(move || {
-                                plop_os::process::tell_plainly("Plop", &words);
-                            });
-                        }
-                    }
+                    Ok((window, _)) => this.window = Some(window),
+                    Err(e) => this.window_failed(&e),
                 }
                 cx.notify();
             })
             .ok()
         })
         .detach();
+    }
+
+    pub(crate) fn window_failed(&self, why: &impl std::fmt::Display) {
+        tracing::error!(err = %format!("{why:#}"), "the window couldn't open");
+        let words = format!(
+            "Plop's window couldn't open ({why:#}). Plop keeps receiving. Restart Windows if this happens again."
+        );
+        // The message waits for the person, and Plop goes on meanwhile.
+        if self.is_real() {
+            std::thread::spawn(move || plop_os::process::tell_plainly("Plop", &words));
+        }
+    }
+
+    pub(crate) fn has_window(&self) -> bool {
+        self.window.is_some() || self.opening
     }
 
     pub fn go_to(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -714,6 +838,10 @@ impl Plop {
             }
             self.page = page;
             self.message = None;
+            self.stop_recording(cx);
+            if page == Page::Send {
+                self.look_at_files(Place::Page, cx);
+            }
         }
         cx.notify();
     }
@@ -731,6 +859,7 @@ impl Plop {
             height: bounds.size.height.into(),
             maximized,
         };
+        self.save_drafts(cx);
         let quits = self.preferences.on_close == OnClose::Quit;
         self.change(cx, |p| p.window = Some(placement));
         if quits {
@@ -741,11 +870,24 @@ impl Plop {
     }
 
     /// Without a window, Plop lets go of the graphics card, which saves about 70 MB.
-    fn window_closed(&mut self, cx: &mut Context<Self>) {
-        self.window = None;
-        self.asking = None;
-        self.message = None;
+    fn window_closed(&mut self, open: &[AnyWindowHandle], cx: &mut Context<Self>) {
+        let is_closed = |window: &AnyWindowHandle| !open.contains(window);
+        if self.window.as_ref().is_some_and(is_closed) {
+            self.window = None;
+            self.asking = None;
+            self.message = None;
+            self.stop_recording(cx);
+        }
+        if self.quick.as_ref().is_some_and(is_closed) {
+            self.quick = None;
+            self.save_drafts(cx);
+        }
+        if !open.is_empty() {
+            return;
+        }
+        let attach = self.attach.clone();
         cx.spawn(async move |_, cx| {
+            let _alone = attach.lock().await;
             let released = cx.update(|cx| {
                 (cx.windows().is_empty() && cx.graphical_environment().is_some())
                     .then(|| cx.request_windowing(WindowingRequest::Headless))
@@ -794,7 +936,9 @@ impl Plop {
     fn answer(&mut self, ask: Ask, cx: &mut Context<Self>) {
         match ask {
             Ask::Click(click) => self.click(click, cx),
+            Ask::Shortcut => self.toggle_quick_send(cx),
             Ask::Tray(command) => match command.as_str() {
+                tray::QUICK_SEND => self.open_quick_send(cx),
                 tray::RECEIVED_FILES => self.open_receive_folder(cx),
                 tray::SETTINGS => self.open(Some(Page::Settings), cx),
                 tray::INSTALL => self.ask_to_install(cx),
@@ -812,7 +956,9 @@ impl Plop {
             "open" => self.open(None, cx),
             // For measuring and trying things out.
             _ if !self.profile.is_dev => return "unknown".into(),
+            "quick" => self.toggle_quick_send(cx),
             "close" => {
+                self.close_quick_send(cx);
                 if let Some(window) = self.window {
                     cx.defer(move |cx| {
                         let _ = window.update(cx, |_, window, _| window.remove_window());
@@ -864,8 +1010,12 @@ impl Plop {
 
     /// Stops the engine and takes the icon away, so nothing is left behind however this ends.
     fn let_go(&mut self) {
+        if !self.is_demo {
+            self.outbox.save(&self.profile.data);
+        }
         self.engine = None;
         self.tray = None;
+        self.hotkey = None;
     }
 
     // Looking after itself
@@ -884,7 +1034,9 @@ impl Plop {
     }
 
     fn look_around(&mut self, cx: &mut Context<Self>) {
-        let window_open = self.window.is_some() || self.opening;
+        let window_open = [self.window, self.quick].iter().any(Option::is_some)
+            || self.opening
+            || self.opening_quick;
         if self.broken.is_some() {
             self.start_engine(cx);
         }
@@ -892,6 +1044,8 @@ impl Plop {
         self.look_for_alarms(cx);
         // While File Explorer is down, the icon can't change.
         self.refresh_tray();
+        // Another program may have let go of the shortcut.
+        self.follow_shortcut(cx);
         if self.update_checks.is_due(&self.update, Instant::now()) {
             self.check_for_update(cx);
         }
@@ -967,10 +1121,26 @@ impl Plop {
     fn go_on(&mut self, cx: &mut Context<Self>) {
         self.start_engine(cx);
         crate::show_tray(self);
+        self.follow_shortcut(cx);
     }
 }
 
-async fn open_window(plop: &Entity<Plop>, cx: &mut AsyncApp) -> gpui::Result<AnyWindowHandle> {
+/// Shows a window in front of the others and gives it the keyboard.
+pub fn bring_to_front(window: AnyWindowHandle, cx: &mut Context<Plop>) {
+    if let Ok(number) = window.update(cx, |_, window, _| window_number(window)) {
+        cx.defer(move |_| plop_os::window::bring_to_front(number));
+    }
+}
+
+/// Opens a window around a view, and answers its handle, also as a number.
+pub async fn open_window<V: Render>(
+    plop: &Entity<Plop>,
+    attach: &Mutex<()>,
+    cx: &mut AsyncApp,
+    options: impl FnOnce(&Plop, &App) -> WindowOptions,
+    view: impl FnOnce(Entity<Plop>, &mut Window, &mut Context<V>) -> V,
+) -> gpui::Result<(AnyWindowHandle, isize)> {
+    let _alone = attach.lock().await;
     let attached = cx.update(|cx| match cx.graphical_environment() {
         Some(_) => gpui::Task::ready(Ok(())),
         None => cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())),
@@ -978,10 +1148,10 @@ async fn open_window(plop: &Entity<Plop>, cx: &mut AsyncApp) -> gpui::Result<Any
     attached.await?;
     let (window, number) = cx.update(|cx| {
         theme::refresh(cx);
-        let options = window_options(plop.read(cx), cx);
+        let options = options(plop.read(cx), cx);
         let window = cx.open_window(options, |window, cx| {
-            let shell = cx.new(|cx| Shell::new(plop.clone(), window, cx));
-            cx.new(|cx| Root::new(shell, window, cx))
+            let view = cx.new(|cx| view(plop.clone(), window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
         })?;
         let number = window.update(cx, |_, window, _| window_number(window))?;
         gpui::Result::<_>::Ok((window, number))
@@ -989,7 +1159,7 @@ async fn open_window(plop: &Entity<Plop>, cx: &mut AsyncApp) -> gpui::Result<Any
     if !cx.update(|cx| plop.read(cx).quiet) {
         plop_os::window::bring_to_front(number);
     }
-    Ok(window.into())
+    Ok((window.into(), number))
 }
 
 fn window_options(plop: &Plop, cx: &App) -> WindowOptions {
@@ -1033,8 +1203,11 @@ pub fn handle(window: &Window) -> isize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::cell::{Cell, RefCell};
+
     use futures::channel::mpsc::{UnboundedSender, unbounded};
+    use futures::channel::oneshot;
     use gpui::TestAppContext;
 
     use super::*;
@@ -1054,6 +1227,7 @@ mod tests {
     ) -> (Entity<Plop>, UnboundedSender<Ask>, UnboundedSender<Event>) {
         let mut profile = Profile::find().unwrap();
         profile.settings = std::env::temp_dir().join("plop-test-no-settings");
+        profile.data = std::env::temp_dir().join("plop-test-no-data");
         let (asks, asked) = unbounded();
         let (tell, events) = unbounded();
         let plop = cx.update(|cx| Plop::start(Rc::new(profile), asked, cx));
@@ -1064,7 +1238,7 @@ mod tests {
         (plop, asks, tell)
     }
 
-    fn everything(transfers: Vec<Transfer>) -> Event {
+    pub fn everything(transfers: Vec<Transfer>) -> Event {
         let mut snapshot = ready();
         snapshot.transfers = transfers;
         // A folder can't be made inside a file.
@@ -1074,7 +1248,7 @@ mod tests {
 
     #[gpui::test]
     fn a_code_that_ran_out_is_replaced_for_an_hour(cx: &mut TestAppContext) {
-        struct Counting(Rc<std::cell::Cell<u8>>);
+        struct Counting(Rc<Cell<u8>>);
         impl Engine for Counting {
             fn run(&self, command: Command) -> Answer {
                 if matches!(command, Command::Invite) {
@@ -1085,7 +1259,7 @@ mod tests {
         }
         let (plop, _asks, _) = started(cx);
         let (tell, events) = unbounded();
-        let made = Rc::new(std::cell::Cell::new(0));
+        let made = Rc::new(Cell::new(0));
         let invite = |expires_at| {
             Event::Invite(Some(plop_core::Invite {
                 link: plop_core::Private("https://plop.example.com/phone#1".to_owned()),
@@ -1214,6 +1388,176 @@ mod tests {
             assert_eq!(plop.page, Page::Settings);
             // Nothing waits that would surprise the person much later.
             assert!(plop.clicks.is_empty());
+        });
+    }
+
+    /// An engine that takes everything it's given to send, or refuses it.
+    #[derive(Clone, Default)]
+    pub struct Taking {
+        pub sent: Rc<RefCell<Vec<Command>>>,
+        pub refuses: Rc<Cell<bool>>,
+        /// Answers only once `let_through` is called.
+        pub is_slow: Rc<Cell<bool>>,
+        waiting: Rc<RefCell<Vec<oneshot::Sender<()>>>>,
+    }
+
+    impl Taking {
+        pub fn let_through(&self) {
+            for waiting in self.waiting.take() {
+                waiting.send(()).unwrap();
+            }
+        }
+    }
+
+    impl Engine for Taking {
+        fn run(&self, command: Command) -> Answer {
+            self.sent.borrow_mut().push(command);
+            let answer = if self.refuses.get() {
+                Err(engine::closing())
+            } else {
+                Ok(Reply::Sending(id(50)))
+            };
+            let (go_on, waiting) = oneshot::channel();
+            match self.is_slow.get() {
+                true => self.waiting.borrow_mut().push(go_on),
+                false => go_on.send(()).unwrap(),
+            }
+            async move {
+                let _ = waiting.await;
+                answer
+            }
+            .boxed()
+        }
+    }
+
+    /// A Plop that keeps its files in a folder of its own, unlike a demo, which keeps none.
+    pub struct Trial {
+        pub plop: Entity<Plop>,
+        pub engine: Taking,
+        pub tell: UnboundedSender<Event>,
+        pub folder: PathBuf,
+        _asks: UnboundedSender<Ask>,
+    }
+
+    impl Trial {
+        pub fn new(name: &str, cx: &mut TestAppContext) -> Self {
+            let folder = format!("plop-test-{name}-{}", std::process::id());
+            let folder = std::env::temp_dir().join(folder);
+            let mut profile = Profile::find().unwrap();
+            profile.settings = folder.join("settings");
+            profile.data = folder.join("data");
+            std::fs::create_dir_all(&profile.data).unwrap();
+            let (asks, asked) = unbounded();
+            let (tell, events) = unbounded();
+            let engine = Taking::default();
+            let plop = cx.update(|cx| Plop::start(Rc::new(profile), asked, cx));
+            plop.update(cx, |plop, cx| {
+                plop.preferences.set_up = true;
+                plop.use_engine(Rc::new(engine.clone()), events, cx);
+            });
+            tell.unbounded_send(everything(vec![])).unwrap();
+            cx.run_until_parked();
+            Self {
+                plop,
+                engine,
+                tell,
+                folder,
+                _asks: asks,
+            }
+        }
+
+        /// Pretends that both windows are open.
+        pub fn show_windows(&self, cx: &mut TestAppContext) {
+            let main = cx.add_window(|_, _| gpui::Empty);
+            let quick = cx.add_window(|_, _| gpui::Empty);
+            self.plop.update(cx, |plop, _| {
+                plop.window = Some(main.into());
+                plop.quick = Some(quick.into());
+            });
+        }
+    }
+
+    impl Drop for Trial {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    #[gpui::test]
+    fn a_double_click_sends_again_once(cx: &mut TestAppContext) {
+        let trial = Trial::new("double-click", cx);
+        trial.engine.is_slow.set(true);
+        let click = |cx: &mut TestAppContext| {
+            trial.plop.update(cx, |plop, cx| plop.send_again(id(1), cx));
+            cx.run_until_parked();
+            trial.engine.sent.borrow().len()
+        };
+        assert_eq!((click(cx), click(cx)), (1, 1));
+        // However long the answer takes.
+        cx.executor().advance_clock(DOUBLE_CLICK * 2);
+        assert_eq!(click(cx), 1);
+        trial.engine.let_through();
+        cx.run_until_parked();
+        assert_eq!(click(cx), 2);
+        // And answered at once, the second click still belongs to the first.
+        trial.engine.let_through();
+        cx.executor().advance_clock(DOUBLE_CLICK);
+        cx.run_until_parked();
+        trial.engine.is_slow.set(false);
+        assert_eq!((click(cx), click(cx)), (3, 3));
+        cx.executor().advance_clock(DOUBLE_CLICK);
+        cx.run_until_parked();
+        assert_eq!(click(cx), 4);
+    }
+
+    #[gpui::test]
+    fn a_draft_stays_until_the_engine_took_it(cx: &mut TestAppContext) {
+        let (plop, _asks, _) = started(cx);
+        let (tell, events) = unbounded();
+        let engine = Taking::default();
+        let (sent, refuses) = (&engine.sent, &engine.refuses);
+        refuses.set(true);
+        plop.update(cx, |plop, cx| {
+            plop.use_engine(Rc::new(engine.clone()), events, cx);
+        });
+        tell.unbounded_send(everything(vec![])).unwrap();
+        cx.run_until_parked();
+        let send = |cx: &mut TestAppContext| {
+            plop.update(cx, |plop, cx| {
+                plop.go_to(Page::Send, cx);
+                plop.send_draft(Place::Page, cx);
+                // Pressed twice, it's still sent once.
+                plop.send_draft(Place::Page, cx);
+            });
+            cx.run_until_parked();
+            plop.update(cx, |plop, _| {
+                let composing = plop.outbox.at(Place::Page);
+                assert!(!composing.is_sending);
+                (composing.problem.clone(), composing.draft.text.clone())
+            })
+        };
+        let (problem, _) = send(cx);
+        assert!(problem.unwrap().starts_with("Write something"));
+        assert!(sent.borrow().is_empty());
+
+        plop.update(cx, |plop, cx| {
+            plop.draft(Place::Page, cx, |draft| draft.text = "hi".into());
+            plop.draft(Place::Quick, cx, |draft| draft.text = "other".into());
+        });
+        let (problem, text) = send(cx);
+        assert_eq!((problem.is_some(), text.as_str()), (true, "hi"));
+        refuses.set(false);
+        assert_eq!(send(cx), (None, String::new()));
+        let wanted = Command::Send {
+            to: id(2),
+            text: Some("hi".into()),
+            tags: vec![],
+            files: vec![],
+        };
+        assert_eq!(*sent.borrow(), [wanted.clone(), wanted]);
+        plop.update(cx, |plop, _| {
+            assert_eq!(plop.page, Page::Sent);
+            assert_eq!(plop.outbox.at(Place::Quick).draft.text, "other");
         });
     }
 

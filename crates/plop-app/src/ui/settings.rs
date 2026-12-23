@@ -1,20 +1,27 @@
 //! Settings.
 
 use gpui::prelude::FluentBuilder as _;
-use gpui::{AnyElement, App, Entity, IntoElement, ParentElement as _, Styled as _, div, px};
+use gpui::{
+    AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, px,
+};
 use gpui_component::radio::RadioGroup;
 use gpui_component::switch::Switch;
 use gpui_component::{FocusableExt as _, h_flex, v_flex};
-use plop_core::Account;
+use plop_core::{Account, Command, Device, Id};
+use plop_os::hotkey::Refused;
 use plop_os::startup::Startup;
 
 use super::scroll::reach;
 use super::widgets::{
-    self, choice, main_button, plain_button, ringed, row, soft, status_line, strong, title,
+    self, Choice, choice, main_button, picker, plain_button, ringed, row, soft, status_line,
+    strong, title,
 };
 use crate::app::{Asking, Plop};
-use crate::preferences::OnClose;
-use crate::present::Tone;
+use crate::outbox;
+use crate::preferences::{OnClose, SHORTCUTS};
+use crate::present::{self, Tone};
+use crate::quick::{Recording, Shortcut};
 use crate::text::plain;
 use crate::theme::{Colors as _, color};
 use crate::updates::Update;
@@ -25,7 +32,11 @@ pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
         v_flex()
             .child(title("Settings", None).pb(px(20.)))
             .children(
+                destinations(plop, cx).map(|content| reach("destinations", row(cx).child(content))),
+            )
+            .children(
                 [
+                    ("quick_send", quick_send(plop, cx)),
                     ("receive_folder", receive_folder(plop, cx)),
                     ("startup", startup(plop, cx)),
                     ("closing", closing(plop, cx)),
@@ -57,6 +68,188 @@ fn setting(
                 .child(soft(meaning, cx).line_height(px(20.))),
         )
         .child(div().flex_none().child(control))
+}
+
+/// Where new sends go. None when the server doesn't know such a choice, or there's none to make.
+fn destinations(plop: &Entity<Plop>, cx: &App) -> Option<gpui::Div> {
+    let snapshot = plop.read(cx).snapshot.as_ref()?;
+    let this = snapshot.devices.iter().find(|d| d.this_device)?;
+    let has_others = snapshot.devices.iter().any(Device::is_destination);
+    if !snapshot.sending.has_defaults || !has_others {
+        return None;
+    }
+    let name = |id: &Id| match *id == this.id {
+        true => "This PC".to_owned(),
+        false => present::short_device_name(snapshot, id),
+    };
+    let choices = |none: String, chosen: Option<Id>, can_be: fn(&&Device) -> bool| {
+        let devices = snapshot.devices.iter().filter(can_be);
+        let mut choices = vec![Choice {
+            value: None,
+            words: none,
+            is_chosen: chosen.is_none(),
+        }];
+        choices.extend(devices.map(|d| Choice {
+            value: Some(d.id),
+            words: name(&d.id),
+            is_chosen: chosen == Some(d.id),
+        }));
+        choices
+    };
+    let shown = |choices: &[Choice<Option<Id>>]| {
+        let chosen = choices.iter().find(|choice| choice.is_chosen);
+        chosen.map_or("Choose a device".to_owned(), |choice| choice.words.clone())
+    };
+    let run = |command: fn(Id, Option<Id>) -> Command| {
+        let (plop, this) = (plop.clone(), this.id);
+        move |to, cx: &mut App| {
+            plop.update(cx, |plop, cx| plop.run_and_tell(command(this, to), cx));
+        }
+    };
+
+    let own = choices(
+        "The same as all devices".into(),
+        this.default_destination,
+        |d| d.is_destination(),
+    );
+    let own = picker(
+        "own-default",
+        "This PC sends to",
+        shown(&own),
+        own,
+        run(|device, to| Command::SetDeviceDefault { device, to }),
+        cx,
+    );
+    let all = choices(
+        "No device".into(),
+        snapshot.sending.default_destination,
+        |d| d.trusted && d.can_receive,
+    );
+    let all = picker(
+        "account-default",
+        "All devices send to",
+        shown(&all),
+        all,
+        run(|_, to| Command::SetAccountDefault { to }),
+        cx,
+    );
+    let default = snapshot.default_destination();
+    let default = default.and_then(|id| snapshot.devices.iter().find(|d| d.id == id));
+    let now = default.and_then(|device| outbox::offline_words(device, snapshot));
+    Some(
+        v_flex()
+            .gap(px(16.))
+            .child(setting(
+                "This PC sends to",
+                "You can choose another device each time.",
+                own,
+                cx,
+            ))
+            .child(setting(
+                "All devices send to",
+                "Unless a device has its own choice.",
+                all,
+                cx,
+            ))
+            .children(now.map(|words| status_line(Tone::Calm, words, cx))),
+    )
+}
+
+fn quick_send(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
+    let this = plop.read(cx);
+    let on = this.preferences.use_shortcut;
+    let chosen = this.preferences.shortcut.as_deref();
+    let shortcut = match &this.shortcut {
+        Shortcut::Works(shortcut) => shortcut,
+        _ => chosen.unwrap_or(SHORTCUTS[0]),
+    };
+    let control = Switch::new("shortcut")
+        .focus_ring(false)
+        .checked(on)
+        .color(color(cx.colors().accent))
+        .accessibility_label("Open Quick Send with a shortcut")
+        .on_change({
+            let plop = plop.clone();
+            move |on, _, cx| plop.update(cx, |plop, cx| plop.use_shortcut(*on, cx))
+        });
+    let fails = matches!(this.shortcut, Shortcut::Refused(_) | Shortcut::NoneFree);
+    let works = on && !fails;
+    let meaning = if works {
+        format!("{shortcut} opens a small window for sending, whatever you're doing.")
+    } else {
+        "A small window for sending. Open it from the menu of Plop's icon beside the clock.".into()
+    };
+    let refused = match &this.shortcut {
+        Shortcut::Refused(Refused::Taken) => Some(format!(
+            "Another program uses {shortcut}, so it can't open Quick Send. Choose another one."
+        )),
+        Shortcut::Refused(Refused::Types) => Some(format!(
+            "Your keyboard types a character with {shortcut}, so it can't open Quick Send. Choose another one."
+        )),
+        Shortcut::Refused(Refused::Other(_)) => Some(format!(
+            "Windows didn't let Plop use {shortcut}. Choose another one."
+        )),
+        Shortcut::NoneFree => Some(
+            "Plop's own shortcuts are taken on this PC, so none opens Quick Send. Choose another one."
+                .into(),
+        ),
+        Shortcut::Off | Shortcut::Works(_) => None,
+    };
+    let change = match &this.recording {
+        Some(recording) => record(plop, recording, cx).into_any_element(),
+        None => h_flex()
+            .child(
+                plain_button("change-shortcut", "Change shortcut", cx).on_click({
+                    let plop = plop.clone();
+                    move |_, window, cx| {
+                        plop.update(cx, |plop, cx| plop.record_shortcut(window, cx));
+                    }
+                }),
+            )
+            .into_any_element(),
+    };
+    v_flex()
+        .gap(px(12.))
+        .child(setting(
+            "Quick Send",
+            meaning,
+            ringed("shortcut", 10., control),
+            cx,
+        ))
+        .children(refused.map(|words| status_line(Tone::Warning, words, cx)))
+        .when(on, |s| s.child(change))
+}
+
+/// Listens to the keys of a new shortcut.
+fn record(plop: &Entity<Plop>, recording: &Recording, cx: &App) -> gpui::Div {
+    let p = cx.colors();
+    let plop = plop.clone();
+    let words = "Press the new shortcut. Esc keeps the old one.";
+    let listener = div()
+        .id("new-shortcut")
+        .role(gpui::Role::Button)
+        .aria_label(words)
+        .track_focus(&recording.focus)
+        .key_context("Shortcut")
+        .px(px(16.))
+        .py(px(10.))
+        .rounded(px(12.))
+        .border_2()
+        .border_color(color(p.accent))
+        .bg(color(p.surface))
+        .child(words)
+        .on_key_down(move |event, _, cx| {
+            cx.stop_propagation();
+            plop.update(cx, |plop, cx| match event.keystroke.key.as_str() {
+                "escape" => plop.stop_recording(cx),
+                _ => plop.record(&event.keystroke, cx),
+            });
+        });
+    let problem = recording.problem.map(str::to_owned);
+    v_flex()
+        .gap(px(10.))
+        .child(h_flex().child(listener))
+        .children(problem.map(|words| status_line(Tone::Warning, words, cx)))
 }
 
 pub fn receive_folder(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
@@ -137,7 +330,7 @@ fn notifications(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
         .gap(px(12.))
         .child(setting(
             "Notifications",
-            "Tells you when something arrives or a device wants to join.",
+            "Tells you when something arrives, couldn't be sent, or a device wants to join.",
             ringed("notifications", 10., control),
             cx,
         ))

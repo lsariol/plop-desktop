@@ -69,7 +69,7 @@ pub(crate) fn sweep(core: &Arc<Core>) {
     let core = core.clone();
     std::thread::spawn(move || {
         if let Err(error) = sweep_all(&core) {
-            tracing::warn!(err = %error, "couldn't look for what's left of old transfers");
+            tracing::warn!(err = %error.for_log(), "couldn't look for what's left of old transfers");
         }
     });
 }
@@ -91,7 +91,7 @@ fn sweep_all(core: &Core) -> Result<()> {
         let in_use: HashSet<OsString> = unsettled.iter().map(|(id, _)| hex(&id.0).into()).collect();
         for folder in found.iter().filter(|f| !in_use.contains(&f.file_name())) {
             if let Err(error) = remove_partial(&folder.path()) {
-                tracing::warn!(err = %error, "couldn't remove what's left of an old transfer");
+                tracing::warn!(err = %error.for_log(), "couldn't remove what's left of an old transfer");
             }
         }
     }
@@ -353,7 +353,7 @@ pub(crate) fn read_at(file: &File, mut buffer: &mut [u8], mut offset: u64) -> io
 
 /// Why nothing can be received in a folder.
 fn unusable(root: &Path, error: &io::Error) -> Stop {
-    tracing::warn!(err = %error, folder = %root.display(), "the receive folder can't be used");
+    tracing::warn!(err = %error, "the receive folder can't be used");
     let folder = root.to_owned();
     let trouble = match is_forbidden(error) {
         true => Trouble::FolderForbidden { folder },

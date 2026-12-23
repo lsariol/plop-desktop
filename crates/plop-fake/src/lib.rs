@@ -16,7 +16,7 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use state::{Device, State, Tell};
-pub use state::{DeviceState, NewTransfer};
+pub use state::{DeviceState, NewTransfer, Policy};
 
 /// The invite code that makes a new account.
 pub const INVITE: &str = "invite";
@@ -97,9 +97,21 @@ impl FakeServer {
         let _ = (&mut self.task).await;
     }
 
-    /// Relay deletes chunks once they're reported, and needs the destination online.
-    pub fn relay(&self) {
-        self.fake.state().relay = true;
+    pub fn set_policy(&self, policy: Policy) {
+        self.fake.state().policy = policy;
+    }
+
+    /// Answers as a server did before there were default destinations and waking.
+    pub fn be_older(&self) {
+        self.fake.state().is_older = true;
+    }
+
+    /// Lets a device be woken while it's offline.
+    pub fn wake(&self, account: &Id, device: &Id) {
+        let mut state = self.fake.state();
+        let known = state.account(account).devices.get_mut(device);
+        known.expect("it's a device").push = true;
+        state.tell_trusted(account, &json!({"type": "devices"}));
     }
 
     /// Decides about each request, written like `GET transfers/<id>/chunks/3`.
@@ -200,6 +212,8 @@ impl FakeServer {
             keys,
             capabilities: json!({"protocol": 1, "codecs": codecs, "receive": true}),
             last_seen_at: None,
+            default_destination: None,
+            push: false,
         };
         self.fake
             .state()
@@ -252,6 +266,7 @@ impl FakeServer {
         let found = state.transfers.iter_mut().find(|t| t.new.id == *id);
         let found = found.expect("it was created");
         found.stored.insert(chunk, Body::from(sealed));
+        state.renew(id);
         state.changed(id);
     }
 
@@ -295,6 +310,14 @@ impl FakeServer {
         finished.expect("the server takes it");
     }
 
+    /// Says a transfer was delivered, with a receipt nobody checked.
+    pub fn claim_delivery(&self, id: &Id, receipt: Signature) {
+        let mut state = self.fake.state();
+        let found = state.transfers.iter_mut().find(|t| t.new.id == *id);
+        found.expect("it was created").receipt = Some(receipt);
+        state.end_transfer(id, "delivered", None);
+    }
+
     pub fn end_transfer(&self, id: &Id, state: &'static str, reason: Option<&str>) {
         self.fake.state().end_transfer(id, state, reason);
     }
@@ -311,7 +334,9 @@ impl Drop for FakeServer {
 
 impl Fake {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.expire_overdue();
+        state
     }
 
     fn account_named(&self, username: &str) -> Option<Id> {

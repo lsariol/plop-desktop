@@ -1,7 +1,9 @@
 //! Every state of Plop without a server, for looking at the screens: `plop --demo received`.
 //! Other scenes are shown by sending `scene <name>` to the running demo.
 
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -11,13 +13,18 @@ use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::Context;
 use plop_core::{
     Account, Command, Comparison, Connection, Device, Direction, Event, Id, Invite, LostDevice,
-    Notice, Private, Problem, ProblemKind, Reply, Settings, SignedIn, SignedOut, Snapshot,
+    Notice, Private, Problem, ProblemKind, Reply, Sending, Settings, SignedIn, SignedOut, Snapshot,
     Transfer, TransferFile, TransferState, Trouble,
 };
+use plop_os::hotkey::Refused;
 use plop_os::startup::Startup;
 
 use crate::app::{Asking, Page, Plop};
+use crate::drafts::{Attached, Draft, Drafts, Found};
 use crate::engine::{Answer, Engine};
+use crate::outbox::Outbox;
+use crate::preferences::SHORTCUTS;
+use crate::quick::Shortcut;
 use crate::removal::{Choice, Removal};
 use crate::updates::{Ready, Update};
 
@@ -27,6 +34,9 @@ const LAPTOP: u8 = 3;
 const TABLET: u8 = 4;
 const NEW: u8 = 5;
 
+/// Numbers for the transfers that are started while the demo runs.
+static SENT: AtomicU8 = AtomicU8::new(100);
+
 pub fn start(scene: Option<&str>, plop: &mut Plop, cx: &mut Context<Plop>) {
     let (sender, events) = unbounded();
     let demo = Demo {
@@ -35,9 +45,25 @@ pub fn start(scene: Option<&str>, plop: &mut Plop, cx: &mut Context<Plop>) {
     };
     plop.is_demo = true;
     plop.use_engine(Rc::new(demo), events, cx);
-    if !show(scene.unwrap_or("welcome"), plop, cx) {
-        show("welcome", plop, cx);
+    if !show_window(scene.unwrap_or("welcome"), plop, cx) {
+        show_window("welcome", plop, cx);
     }
+}
+
+/// Shows a scene in the window it belongs to.
+fn show_window(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
+    let known = show(scene, plop, cx);
+    if known && is_quick(scene) {
+        plop.open_quick_send(cx);
+    } else if known {
+        plop.open(None, cx);
+    }
+    known
+}
+
+/// Whether a scene is about Quick Send's window.
+pub fn is_quick(scene: &str) -> bool {
+    scene.starts_with("quick")
 }
 
 /// Answers a line from another process. False if it isn't a scene.
@@ -45,7 +71,7 @@ pub fn answer(line: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     plop.is_demo
         && line
             .strip_prefix("scene ")
-            .is_some_and(|scene| show(scene, plop, cx))
+            .is_some_and(|scene| show_window(scene, plop, cx))
 }
 
 pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
@@ -55,7 +81,9 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     let mut update = Update::UpToDate;
     let mut startup = Startup::On;
     let mut broken = None;
+    let mut shortcut = Shortcut::Works(SHORTCUTS[0].into());
     let mut s = ready();
+    let mut draft = Draft::default();
     match scene {
         "welcome" => {
             set_up = false;
@@ -139,17 +167,116 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             s.transfers.insert(0, transfer(21, 30, Some(&huge), &[]));
         }
         "settings" => page = Page::Settings,
+        "settings-old-server" => {
+            page = Page::Settings;
+            s.sending = Sending::default();
+        }
+        "defaults" => {
+            page = Page::Settings;
+            s.devices[0].default_destination = Some(id(LAPTOP));
+            s.sending.needs_online = true;
+        }
+        "shortcut" => {
+            page = Page::Settings;
+            shortcut = Shortcut::Refused(Refused::Taken);
+        }
+        "send" | "quick" => page = Page::Send,
+        "send-full" | "quick-full" => {
+            page = Page::Send;
+            draft = written();
+        }
+        "send-many" | "quick-many" => {
+            page = Page::Send;
+            let photo = |n: u64| attached(&format!("IMG_{n:04}.HEIC"), 2_100_000 + n * 977);
+            draft.files = (1..=1000).map(photo).collect();
+            draft.tags = (1..=20).map(|n| format!("Trip day {n}")).collect();
+        }
+        "send-choose" | "quick-choose" => {
+            page = Page::Send;
+            s.sending.default_destination = None;
+            draft.text = "Which one gets this?".into();
+        }
+        "send-asleep" | "quick-asleep" => {
+            page = Page::Send;
+            draft.to = Some(id(TABLET));
+        }
+        "send-offline" => {
+            page = Page::Send;
+            s.connection = Connection::Offline;
+            draft = written();
+        }
+        "send-not-kept" | "quick-not-kept" => {
+            page = Page::Send;
+            s.sending.needs_online = true;
+            draft = written();
+            draft.to = Some(id(LAPTOP));
+        }
+        "send-large" => {
+            page = Page::Send;
+            s.devices[1].max_file_bytes = Some(2 << 30);
+            draft = written();
+            draft
+                .files
+                .push(attached("holiday, all of it.mov", 9_700_000_000));
+        }
+        "send-gone" | "quick-gone" => {
+            page = Page::Send;
+            draft = written();
+            draft.files[1].found = Found::Gone;
+        }
+        "send-alone" | "quick-alone" => {
+            page = Page::Send;
+            s.devices.truncate(1);
+        }
+        "send-long" | "quick-long" => {
+            page = Page::Send;
+            let long = "A name that somebody typed without thinking of small windows ".repeat(3);
+            for device in &mut s.devices {
+                device.name = long.clone();
+            }
+            draft.text = format!("{long}\n").repeat(30);
+            draft.files = (0..8)
+                .map(|n| attached(&format!("{n} {long}.pdf"), 81_000))
+                .collect();
+            draft.tags = vec!["A tag as long as a tag can be, which is 50 letters".into()];
+            draft.to = Some(id(LAPTOP));
+        }
+        "sent" => {
+            page = Page::Sent;
+            s.transfers = sent();
+        }
+        "sent-over" => {
+            page = Page::Sent;
+            s.transfers = not_delivered();
+        }
+        "sent-long" => {
+            page = Page::Sent;
+            let long = "A name that somebody typed without thinking of small windows ".repeat(3);
+            s.transfers = sent();
+            for transfer in &mut s.transfers {
+                transfer.peer_name = long.clone();
+                for file in &mut transfer.files {
+                    file.name = format!("{long}.pdf");
+                }
+            }
+        }
+        "sent-empty" => page = Page::Sent,
+        "sign-out" => {
+            page = Page::Settings;
+            draft = written();
+            asking = Some(Asking::SignOut);
+        }
         "update" => {
             page = Page::Settings;
             startup = Startup::TurnedOffInWindows;
-            update = Update::Ready(Ready::pretend("0.2.0"));
+            update = Update::Ready(Ready::pretend("0.3.0"));
         }
         "password" => {
             page = Page::Settings;
             asking = Some(Asking::ChangePassword);
         }
         "quit" | "install" => {
-            s.transfers.insert(0, receiving(0.64));
+            s.transfers.insert(0, sending(0.64));
             asking = Some(if scene == "quit" {
                 Asking::Quit
             } else {
@@ -165,6 +292,12 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     plop.update = update;
     plop.startup = startup;
     plop.broken = broken;
+    plop.shortcut = shortcut;
+    plop.outbox = Outbox::new(Drafts {
+        account: Some(id(9)),
+        page: draft.clone(),
+        quick: draft,
+    });
     plop.message = None;
     plop.go_to(page, cx);
     plop.show_scene(s, cx);
@@ -200,6 +333,50 @@ impl Demo {
                 let _ = sender.unbounded_send(Event::Notice(notice));
             }
         });
+    }
+
+    /// Plays a transfer from its start to its delivery.
+    fn send(&self, mut new: Transfer, to: Id, tags: Vec<String>, files: Vec<PathBuf>) {
+        const STEPS: u64 = 20;
+        let size = |path: &PathBuf| std::fs::metadata(path).map_or(1_000_000, |found| found.len());
+        new.files = files
+            .into_iter()
+            .map(|path| TransferFile {
+                name: crate::present::file_name(&path),
+                size: size(&path),
+                path: Some(path),
+            })
+            .collect();
+        new.total_bytes = new.files.iter().map(|f| f.size).sum();
+        new.done_bytes = 0;
+        new.tags = tags;
+        new.peer = to;
+        new.state = TransferState::Sending;
+        new.finished_at = None;
+        let transfer = new.id;
+        self.change(0, move |s| {
+            let peer = s.devices.iter().find(|d| d.id == to);
+            new.peer_name = peer.map(|d| d.name.clone()).unwrap_or_default();
+            s.transfers.insert(0, new);
+        });
+        let change = |after, change: fn(&mut Transfer, u64), step| {
+            self.change(after, move |s| {
+                let mut transfers = s.transfers.iter_mut();
+                if let Some(t) = transfers.find(|t| t.id == transfer && !t.state.is_finished()) {
+                    change(t, step);
+                }
+            });
+        };
+        for step in 1..=STEPS {
+            let progress = |t: &mut Transfer, step| t.done_bytes = t.total_bytes / STEPS * step;
+            change(1000 + 200 * step, progress, step);
+        }
+        let deliver = |t: &mut Transfer, _| {
+            t.done_bytes = t.total_bytes;
+            t.state = TransferState::Delivered;
+            t.finished_at = Some(now());
+        };
+        change(1200 + 200 * (STEPS + 1), deliver, 0);
     }
 
     fn sign_in(&self, password: &str, to: Snapshot) -> Result<Reply, Problem> {
@@ -294,6 +471,39 @@ impl Demo {
                     t.state = TransferState::Declined;
                 }
             }),
+            Command::Send {
+                to,
+                text,
+                tags,
+                files,
+            } => {
+                let number = SENT.fetch_add(1, Ordering::Relaxed);
+                self.send(outgoing(number, 0, text.as_deref(), &[]), to, tags, files);
+                return Ok(Reply::Sending(id(number)));
+            }
+            Command::SendAgain { transfer } => {
+                let number = SENT.fetch_add(1, Ordering::Relaxed);
+                let known = self.snapshot.lock().unwrap().transfers.clone();
+                if let Some(again) = known.into_iter().find(|t| t.id == transfer) {
+                    let files = again.files.iter().filter_map(|f| f.path.clone()).collect();
+                    let new = outgoing(number, 0, again.text.as_deref(), &[]);
+                    self.send(new, again.peer, again.tags, files);
+                }
+            }
+            Command::Cancel { transfer } => self.change(100, move |s| {
+                for t in s.transfers.iter_mut().filter(|t| t.id == transfer) {
+                    t.state = TransferState::Canceled;
+                    t.finished_at = Some(now());
+                }
+            }),
+            Command::SetDeviceDefault { device, to } => self.change(200, move |s| {
+                for d in s.devices.iter_mut().filter(|d| d.id == device) {
+                    d.default_destination = to;
+                }
+            }),
+            Command::SetAccountDefault { to } => {
+                self.change(200, move |s| s.sending.default_destination = to);
+            }
             Command::Retry { transfer } => self.change(100, move |s| {
                 for t in s.transfers.iter_mut().filter(|t| t.id == transfer) {
                     t.trouble = None;
@@ -339,14 +549,17 @@ fn device(number: u8, name: &str, kind: &str, platform: &str) -> Device {
         this_device: number == THIS,
         trusted: true,
         waiting: false,
-        online: number != LAPTOP,
+        online: number != LAPTOP && number != TABLET,
+        push: number == TABLET,
         can_receive: true,
+        max_file_bytes: None,
         keys_refused: false,
         approved_by: match number {
             THIS => vec![],
             PHONE => vec![id(THIS)],
             _ => vec![id(PHONE)],
         },
+        default_destination: None,
         last_seen_at: Some(now() - 26 * 3600),
     }
 }
@@ -378,6 +591,7 @@ fn signed_out(why: Option<SignedOut>) -> Snapshot {
         invite: None,
         comparison: None,
         transfers: vec![],
+        sending: Sending::default(),
         settings: Settings {
             receive_folder: r"C:\Users\Sam\Documents\Plop".into(),
         },
@@ -450,6 +664,7 @@ fn transfer(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
         folder: Some(r"C:\Users\Sam\Documents\Plop".into()),
         added_at: now() - ago,
         finished_at: Some(now() - ago),
+        expires_at: None,
     }
 }
 
@@ -459,6 +674,109 @@ fn receiving(part: f64) -> Transfer {
     arriving.finished_at = None;
     arriving.done_bytes = (arriving.total_bytes as f64 * part) as u64;
     arriving
+}
+
+fn attached(name: &str, size: u64) -> Attached {
+    Attached {
+        path: Path::new(r"C:\Users\Sam\Pictures").join(name),
+        found: Found::File { size },
+    }
+}
+
+fn written() -> Draft {
+    Draft {
+        to: None,
+        text: "The pancakes from Sunday.\nThe recipe is in the PDF, but use less sugar.".into(),
+        tags: vec!["recipes".into(), "sunday".into()],
+        files: vec![
+            attached("pancakes.jpg", 3_250_000),
+            attached("blueberries on top.jpg", 2_870_000),
+            attached("recipe.pdf", 246_000),
+        ],
+    }
+}
+
+fn outgoing(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> Transfer {
+    let mut transfer = transfer(number, ago, text, files);
+    transfer.direction = Direction::Outgoing;
+    transfer.folder = None;
+    for file in &mut transfer.files {
+        file.path = Some(Path::new(r"C:\Users\Sam\Pictures").join(&file.name));
+    }
+    transfer
+}
+
+fn sending(part: f64) -> Transfer {
+    let mut moving = outgoing(30, 40, None, &[("beach-day.mov", 2_400_000_000)]);
+    moving.state = TransferState::Sending;
+    moving.finished_at = None;
+    moving.done_bytes = (moving.total_bytes as f64 * part) as u64;
+    moving
+}
+
+fn sent() -> Vec<Transfer> {
+    let mut preparing = outgoing(
+        31,
+        4,
+        Some("All of Saturday"),
+        &[
+            ("IMG_2041.HEIC", 2_100_000),
+            ("IMG_2042.HEIC", 2_300_000),
+            ("IMG_2043.HEIC", 1_900_000),
+        ],
+    );
+    preparing.state = TransferState::Sending;
+    preparing.finished_at = None;
+    preparing.done_bytes = 0;
+    let mut waiting = outgoing(32, 1500, Some("Bring the big pan on Friday"), &[]);
+    waiting.state = TransferState::Sent;
+    waiting.finished_at = None;
+    waiting.peer = id(LAPTOP);
+    waiting.peer_name = "Kitchen laptop".into();
+    waiting.expires_at = Some(now() + 6 * 86_400);
+    let mut stuck = outgoing(33, 3000, None, &[("budget.xlsx", 88_000)]);
+    stuck.state = TransferState::Sending;
+    stuck.finished_at = None;
+    stuck.done_bytes = 0;
+    stuck.trouble = Some(Trouble::FileMissing {
+        path: r"E:\Papers\budget.xlsx".into(),
+    });
+    let mut delivered = outgoing(
+        34,
+        7200,
+        Some("The recipe from Sunday"),
+        &[("pancakes.jpg", 3_250_000), ("recipe.pdf", 246_000)],
+    );
+    delivered.tags = vec!["recipes".into(), "sunday".into()];
+    // Listed by age, so the page has to bring what's under way to the top.
+    vec![
+        preparing,
+        sending(0.64),
+        delivered,
+        outgoing(35, 90_000, Some("https://example.com/blueberries"), &[]),
+        waiting,
+        stuck,
+    ]
+}
+
+fn not_delivered() -> Vec<Transfer> {
+    let ended = |number, state, reason: Option<&str>| {
+        let hours = i64::from(number) - 30;
+        let mut over = outgoing(number, hours * 3600, None, &[("tax-2025.zip", 48_000_000)]);
+        over.state = state;
+        over.reason = reason.map(str::to_owned);
+        over
+    };
+    let mut removed = ended(35, TransferState::Failed, Some("destination_revoked"));
+    removed.peer = id(77);
+    removed.peer_name = "Old phone".into();
+    vec![
+        ended(31, TransferState::Failed, Some("file_changed")),
+        ended(32, TransferState::Expired, None),
+        ended(33, TransferState::Canceled, None),
+        ended(34, TransferState::Declined, None),
+        removed,
+    ]
 }
 
 fn ready() -> Snapshot {
@@ -500,6 +818,11 @@ fn ready() -> Snapshot {
             from_laptop,
             failed,
         ],
+        sending: Sending {
+            has_defaults: true,
+            default_destination: Some(id(PHONE)),
+            ..Sending::default()
+        },
         ..signed_out(None)
     }
 }

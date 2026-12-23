@@ -2,9 +2,11 @@
 
 mod ask;
 mod compare;
+mod composer;
 mod devices;
 mod invite;
-mod received;
+mod items;
+mod quick;
 mod scroll;
 mod settings;
 #[cfg(all(test, debug_assertions))]
@@ -21,13 +23,17 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use gpui_component::{WindowExt as _, h_flex, v_flex};
+use plop_core::Direction;
 
 use crate::app::{Page, Plop, window_number};
+use crate::drafts::Place;
 use crate::present::{self, Stage, Tone};
 
 use crate::theme::{self, Colors as _, color};
 use ask::Ask;
-use received::Received;
+use composer::{Composer, drop_area};
+use items::Items;
+pub use quick::QuickSend;
 use welcome::Welcome;
 use widgets::{banner, big, icon, logo, main_button, plain_button, soft, status_line};
 
@@ -54,10 +60,18 @@ impl AssetSource for Assets {
     }
 }
 
+/// The keys Plop adds to those of the toolkit.
+pub fn bind_keys(cx: &mut gpui::App) {
+    composer::bind_keys(cx);
+    quick::bind_keys(cx);
+}
+
 pub struct Shell {
     plop: Entity<Plop>,
     welcome: Entity<Welcome>,
-    received: Entity<Received>,
+    received: Entity<Items>,
+    sent: Entity<Items>,
+    composer: Entity<Composer>,
     asks: bool,
     was_signed_in: bool,
     /// Without a focus somewhere in the window, the Tab key does nothing.
@@ -92,13 +106,18 @@ impl Shell {
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     look_like_plop(window, cx);
-                    this.plop.update(cx, Plop::look_at_startup);
+                    this.plop.update(cx, |plop, cx| {
+                        plop.look_at_startup(cx);
+                        plop.look_at_files(Place::Page, cx);
+                    });
                 }
             }),
         ];
         let mut shell = Self {
             welcome: cx.new(|cx| Welcome::new(plop.clone(), window, cx)),
-            received: cx.new(|_| Received::new(plop.clone())),
+            received: cx.new(|_| Items::new(plop.clone(), Direction::Incoming)),
+            sent: cx.new(|_| Items::new(plop.clone(), Direction::Outgoing)),
+            composer: cx.new(|cx| Composer::new(plop.clone(), Place::Page, window, cx)),
             plop,
             asks: false,
             was_signed_in: false,
@@ -138,6 +157,8 @@ impl Shell {
         let page = self.plop.read(cx).page;
         let content = match page {
             Page::Received => self.received.clone().into_any_element(),
+            Page::Send => self.composer.clone().into_any_element(),
+            Page::Sent => self.sent.clone().into_any_element(),
             Page::Devices => devices::page(&self.plop, cx),
             Page::Settings => settings::page(&self.plop, cx),
         };
@@ -148,7 +169,16 @@ impl Shell {
             .and_then(|s| s.database_problem.as_deref())
             .map(|why| (Tone::Bad, present::database_words(why)));
         let banners = problem.into_iter().chain(plop.message.clone());
-        h_flex()
+        let add = {
+            let plop = self.plop.clone();
+            move |files, _: &mut Window, cx: &mut gpui::App| {
+                plop.update(cx, |plop, cx| {
+                    plop.go_to(Page::Send, cx);
+                    plop.add_files(Place::Page, files, cx);
+                });
+            }
+        };
+        let content = h_flex()
             .size_full()
             .items_stretch()
             .child(self.side(page, cx))
@@ -160,8 +190,8 @@ impl Shell {
                         div().px(px(32.)).pt(px(24.)).child(banner(tone, words, cx))
                     }))
                     .child(div().flex_1().min_h_0().child(content)),
-            )
-            .into_any_element()
+            );
+        drop_area("window", content, add, cx).into_any_element()
     }
 
     fn side(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -229,6 +259,8 @@ impl Shell {
             .role(gpui::Role::TabList)
             .gap(px(2.))
             .child(item(Page::Received, "Received", "inbox", 0))
+            .child(item(Page::Send, "Send", "send", 0))
+            .child(item(Page::Sent, "Sent", "check-check", 0))
             .child(item(
                 Page::Devices,
                 "Devices",

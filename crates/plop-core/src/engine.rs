@@ -15,7 +15,8 @@ use crate::partial::hex;
 use crate::secrets::{SecretStore, Vault};
 use crate::store::{Store, now};
 use crate::view::{
-    Account, Command, Connection, Event, Notice, Problem, Reply, Settings, Snapshot, Trouble,
+    Account, Command, Connection, Event, Notice, Problem, Reply, Sending, Settings, Snapshot,
+    Trouble,
 };
 use crate::{account, devices, pairing, transfers};
 
@@ -99,8 +100,14 @@ impl Engine {
     /// Opens the database, and connects if this device is signed in. Must be called inside a
     /// Tokio runtime; everything else can be called from any thread and awaited anywhere.
     pub fn start(options: Options) -> Result<Self, Problem> {
-        let core = Core::open(options)?;
-        account::resume(&core)?;
+        let open = || {
+            let core = Core::open(options)?;
+            account::resume(&core)?;
+            Ok(core)
+        };
+        let core = open().inspect_err(|error: &Error| {
+            tracing::error!(err = %error.for_log(), "the engine couldn't start");
+        })?;
         Ok(Self {
             core,
             runtime: Handle::current(),
@@ -114,7 +121,9 @@ impl Engine {
             .runtime
             .spawn(async move { carry_out(&core, command).await });
         match running.await {
-            Ok(result) => Ok(result?),
+            Ok(result) => Ok(result.inspect_err(|error| {
+                tracing::warn!(err = %error.for_log(), "a command failed");
+            })?),
             Err(_) => {
                 Err(Error::refused("Plop is closing, or ran into a mistake of its own.").into())
             }
@@ -234,6 +243,10 @@ async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
         } => devices::revoke(core, device, &keep, &remove).await?,
         C::Rename { device, name } => devices::rename(core, device, &name).await?,
         C::ReplaceKey => devices::replace_key(core).await?,
+        C::SetDeviceDefault { device, to } => {
+            devices::set_device_default(core, device, to).await?;
+        }
+        C::SetAccountDefault { to } => devices::set_account_default(core, to).await?,
         C::Send {
             to,
             text,
@@ -294,6 +307,7 @@ impl Core {
             invite: None,
             comparison: None,
             transfers: store.recent_transfers()?,
+            sending: store.setting(account::SENDING)?.unwrap_or_default(),
             settings: Settings {
                 receive_folder: receive_folder.unwrap_or_else(|| options.receive_folder.clone()),
             },
@@ -326,6 +340,7 @@ impl Core {
             Event::Connection(connection) => view.snapshot.connection != *connection,
             Event::Invite(invite) => view.snapshot.invite != *invite,
             Event::Comparison(comparison) => view.snapshot.comparison != *comparison,
+            Event::Sending(sending) => view.snapshot.sending != *sending,
             Event::DatabaseProblem(problem) => view.snapshot.database_problem != *problem,
             _ => true,
         };
@@ -374,6 +389,11 @@ impl Core {
 
     pub fn is_online(&self) -> bool {
         self.view().snapshot.connection == Connection::Online
+    }
+
+    /// What the server last said about sending from this account.
+    pub fn sending(&self) -> Sending {
+        self.view().snapshot.sending.clone()
     }
 
     pub fn receive_folder(&self) -> PathBuf {

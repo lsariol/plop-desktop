@@ -11,6 +11,8 @@ pub struct Palette {
     pub border: u32,
     pub selected: u32,
     pub on_selected: u32,
+    /// A button under the mouse or with its list open. The words on it stay `text`.
+    pub pressed: u32,
     /// Under a progress bar.
     pub track: u32,
     pub text: u32,
@@ -34,6 +36,7 @@ pub const LIGHT: Palette = Palette {
     border: 0xDEDFE3,
     selected: 0xDDF3FF,
     on_selected: 0x16171B,
+    pressed: 0xDDF3FF,
     track: 0xDDF3FF,
     text: 0x16171B,
     muted: 0x5C5F69,
@@ -53,6 +56,7 @@ pub const DARK: Palette = Palette {
     border: 0x33353E,
     selected: 0x123B52,
     on_selected: 0xF6F6F8,
+    pressed: 0x123B52,
     track: 0x123B52,
     text: 0xF6F6F8,
     muted: 0xA5A8B3,

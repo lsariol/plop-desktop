@@ -1,11 +1,16 @@
 //! The small parts every page is made of.
 
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, img, px, svg,
+    AnyElement, App, ClickEvent, DismissEvent, Div, ElementId, Entity, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, img, px, svg,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
+use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use gpui_component::popover::Popover;
 use gpui_component::radio::Radio;
 use gpui_component::{FocusableExt as _, h_flex, v_flex};
 
@@ -81,7 +86,16 @@ pub fn strong(words: impl Into<SharedString>) -> Div {
 pub struct Ringed {
     id: ElementId,
     radius: f32,
+    is_tall: bool,
     control: AnyElement,
+}
+
+impl Ringed {
+    /// Takes all the height there is.
+    pub fn full_height(mut self) -> Self {
+        self.is_tall = true;
+        self
+    }
 }
 
 /// The id is the control's own, `radius` how round it is.
@@ -89,6 +103,7 @@ pub fn ringed(id: impl Into<ElementId>, radius: f32, control: impl IntoElement) 
     Ringed {
         id: id.into(),
         radius,
+        is_tall: false,
         control: control.into_any_element(),
     }
 }
@@ -112,6 +127,7 @@ impl RenderOnce for Ringed {
         div()
             .relative()
             .flex_none()
+            .when(self.is_tall, |s| s.h_full())
             .track_focus(&focus)
             .child(self.control)
             .children(ring)
@@ -174,6 +190,187 @@ pub fn plain_button(id: impl Into<ElementId>, words: impl Into<SharedString>, cx
             .border_1()
             .border_color(border)
     })
+}
+
+/// A button that shows only a symbol, and what it does when the mouse rests on it.
+pub fn symbol_button(
+    id: impl Into<ElementId>,
+    symbol: &'static str,
+    words: impl Into<SharedString>,
+    cx: &App,
+) -> Push {
+    symbol_in(id, symbol, words, cx.colors().muted)
+}
+
+/// A symbol button that switches something on and off.
+pub fn symbol_switch(
+    id: impl Into<ElementId>,
+    symbol: &'static str,
+    words: impl Into<SharedString>,
+    on: bool,
+    cx: &App,
+) -> Push {
+    let p = cx.colors();
+    let tint = if on { p.on_selected } else { p.muted };
+    symbol_in(id, symbol, words, tint).look(|button| {
+        let button = button.toggled(on);
+        if on {
+            button.bg(color(p.selected))
+        } else {
+            button
+        }
+    })
+}
+
+fn symbol_in(
+    id: impl Into<ElementId>,
+    symbol: &'static str,
+    words: impl Into<SharedString>,
+    tint: u32,
+) -> Push {
+    let id = id.into();
+    let words = words.into();
+    let button = Button::new(id.clone())
+        .ghost()
+        .focus_ring(false)
+        .size(px(32.))
+        .rounded(px(10.))
+        .child(icon(symbol, tint, 16.))
+        .tooltip(words.clone())
+        .accessibility_label(words);
+    Push { id, button }
+}
+
+/// A word on a colored ground.
+pub fn pill(words: impl Into<SharedString>, cx: &App) -> Div {
+    let p = cx.colors();
+    div()
+        .max_w_full()
+        .px(px(10.))
+        .py(px(3.))
+        .rounded_full()
+        .bg(color(p.selected))
+        .text_color(color(p.on_selected))
+        .text_size(px(14.))
+        .truncate()
+        .child(words.into())
+}
+
+/// A word that goes away when it's pressed.
+pub fn removable_pill(id: impl Into<ElementId>, words: String, cx: &App) -> Push {
+    let p = cx.colors();
+    let id = id.into();
+    let button = Button::new(id.clone())
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(color(p.selected))
+                .foreground(color(p.on_selected))
+                .hover(color(p.selected))
+                .active(color(p.selected)),
+        )
+        .bg(color(p.selected))
+        .focus_ring(false)
+        .h(px(30.))
+        .px(px(10.))
+        .rounded(px(15.))
+        .accessibility_label(format!("Remove the tag {words}"))
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .child(div().max_w(px(260.)).truncate().child(words))
+                .child(icon("x", p.on_selected, 14.)),
+        );
+    Push { id, button }
+}
+
+/// One of the things a [`picker`] offers.
+pub struct Choice<T> {
+    pub value: T,
+    pub words: String,
+    pub is_chosen: bool,
+}
+
+/// A button that opens a list to choose from. `label` says what for. The words can't break into
+/// lines, so they should be short.
+pub fn picker<T: Copy + 'static>(
+    id: &'static str,
+    label: &'static str,
+    shown: String,
+    choices: Vec<Choice<T>>,
+    choose: impl Fn(T, &mut App) + 'static,
+    cx: &App,
+) -> Ringed {
+    let p = cx.colors();
+    let choose = Rc::new(choose);
+    let choices = Rc::new(choices);
+    let button = Button::new(id)
+        .focus_ring(false)
+        .h(px(40.))
+        .max_w_full()
+        .px(px(14.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(color(p.muted))
+        .accessibility_label(format!("{label}: {shown}"))
+        .child(
+            h_flex()
+                .max_w_full()
+                .gap(px(8.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(div().min_w_0().truncate().child(shown))
+                .child(icon("chevron-down", p.muted, 16.)),
+        );
+    let list = with_menu(id, button, cx, move |menu, window| {
+        let menu = menu
+            .max_w(px(420.))
+            .max_h(window.viewport_size().height * 0.6)
+            .scrollable(true);
+        choices.iter().fold(menu, |menu, choice| {
+            let (choose, value) = (choose.clone(), choice.value);
+            menu.item(
+                PopupMenuItem::new(choice.words.clone())
+                    .checked(choice.is_chosen)
+                    .on_click(move |_, _, cx| choose(value, cx)),
+            )
+        })
+    });
+    ringed(id, 12., list)
+}
+
+/// A button that opens a menu. The component's own can't have a border, and without one the menu
+/// has no visible edge in a contrast theme.
+fn with_menu(
+    id: &'static str,
+    button: Button,
+    cx: &App,
+    build: impl Fn(PopupMenu, &Window) -> PopupMenu + 'static,
+) -> Popover {
+    let build = Rc::new(build);
+    Popover::new(format!("menu-{id}"))
+        .appearance(false)
+        .overlay_closable(false)
+        .border_1()
+        .border_color(color(cx.colors().border))
+        .rounded(px(13.))
+        .trigger(button)
+        .content(move |_, window, cx| {
+            let open = window.use_keyed_state(id, cx, |_, _| None::<Entity<PopupMenu>>);
+            if let Some(menu) = open.read(cx) {
+                return menu.clone();
+            }
+            let build = build.clone();
+            let menu = PopupMenu::build(window, cx, move |menu, window, _| build(menu, window));
+            open.update(cx, |open, _| *open = Some(menu.clone()));
+            menu.focus_handle(cx).focus(window, cx);
+            // Weak, or an open menu would keep itself alive.
+            let popover = cx.entity().downgrade();
+            window
+                .subscribe(&menu, cx, move |_, _: &DismissEvent, window, cx| {
+                    let _ = popover.update(cx, |popover, cx| popover.dismiss(window, cx));
+                })
+                .detach();
+            menu
+        })
 }
 
 /// A quieter button that looks like a link.

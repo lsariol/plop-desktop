@@ -3,11 +3,14 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use plop_core::{Device, Id, Notice, Snapshot, Transfer};
+use plop_core::{Device, Direction, Id, Notice, Snapshot, Transfer};
 use plop_os::toast::Toast;
 
 use crate::alarms::Alarm;
-use crate::present::{Part, are_photos, copy_words, device_name, failure_words, files_words};
+use crate::drafts::Place;
+use crate::present::{
+    Part, are_photos, copy_words, device_name, failure_words, files_words, unsent_words,
+};
 use crate::text::{count, links_within, plain, shorten, show};
 
 /// Arrivals closer together than this share one notification.
@@ -32,6 +35,11 @@ pub const WAITING: &str = "waiting";
 pub enum Click {
     /// Shows what arrived.
     Received,
+    /// Shows what this PC sent.
+    Sent,
+    /// Shows the page for sending.
+    Send,
+    QuickSend,
     /// Shows the devices, where a waiting one can be approved.
     Devices,
     Settings,
@@ -46,6 +54,9 @@ impl Click {
     pub fn encode(&self) -> String {
         match self {
             Self::Received => "received".into(),
+            Self::Sent => "sent".into(),
+            Self::Send => "send".into(),
+            Self::QuickSend => "quick-send".into(),
             Self::Devices => "devices".into(),
             Self::Settings => "settings".into(),
             Self::Copy(id, Part::Text) => format!("copy {id}"),
@@ -60,6 +71,9 @@ impl Click {
     pub fn decode(sent: &str) -> Self {
         let (what, id) = sent.split_once(' ').unwrap_or((sent, ""));
         match (what, id.parse().ok()) {
+            ("sent", _) => Self::Sent,
+            ("send", _) => Self::Send,
+            ("quick-send", _) => Self::QuickSend,
             ("devices", _) => Self::Devices,
             ("settings", _) => Self::Settings,
             ("copy", Some(id)) => Self::Copy(id, Part::Text),
@@ -186,9 +200,56 @@ pub fn alarm_place(kind: crate::alarms::Kind) -> (&'static str, &'static str) {
     (ALARMS, kind.tag())
 }
 
-/// Transfers that ended without arriving, all in one notification.
-pub fn lost(transfers: &[Transfer]) -> Option<Toast> {
+/// Said when a draft couldn't be sent and nobody was looking any more.
+pub fn not_sent(place: Place, why: &str) -> Toast {
+    let (group, tag) = not_sent_place(place);
+    let (where_it_is, click) = match place {
+        Place::Page => ("on the Send page", Click::Send),
+        Place::Quick => ("in Quick Send", Click::QuickSend),
+    };
+    toast(
+        group,
+        tag.into(),
+        "Something wasn't sent".into(),
+        format!("{why} It's still {where_it_is}."),
+        click,
+        &[("Show", click)],
+    )
+}
+
+/// Where that notification is, to withdraw it.
+pub fn not_sent_place(place: Place) -> (&'static str, &'static str) {
+    match place {
+        Place::Page => (NEWS, "not-sent-page"),
+        Place::Quick => (NEWS, "not-sent-quick"),
+    }
+}
+
+/// Transfers that ended without arriving, all of one direction in one notification.
+pub fn lost(direction: Direction, transfers: &[Transfer]) -> Option<Toast> {
+    let of_direction = transfers.iter().filter(|t| t.direction == direction);
+    let transfers: Vec<&Transfer> = of_direction.collect();
     let first = transfers.first()?;
+    if direction == Direction::Outgoing {
+        let (title, body) = match transfers.len() {
+            1 => (
+                format!("Something didn't get to {}", plain(&first.peer_name)),
+                unsent_words(first, true),
+            ),
+            many => (
+                format!("{many} things you sent didn't arrive"),
+                "Open Plop to see which ones.".to_owned(),
+            ),
+        };
+        return Some(toast(
+            NEWS,
+            tag(&first.id),
+            title,
+            body,
+            Click::Sent,
+            &[("Show", Click::Sent)],
+        ));
+    }
     let from = plain(&first.peer_name);
     let (title, body) = match transfers.len() {
         1 => (
@@ -369,6 +430,9 @@ mod tests {
             Click::Received,
             Click::Devices,
             Click::Settings,
+            Click::Sent,
+            Click::Send,
+            Click::QuickSend,
             Click::Copy(id(1), Part::Text),
             Click::Copy(id(1), Part::Photos),
             Click::OpenLink(id(2)),
@@ -476,6 +540,7 @@ mod tests {
     fn what_did_not_arrive_is_told_together() {
         let mut one = arrived(1, None, &["a.jpg"]);
         one.reason = Some("digest_mismatch".into());
+        let lost = |transfers: &[Transfer]| lost(Direction::Incoming, transfers);
         let shown = lost(std::slice::from_ref(&one)).unwrap();
         assert_eq!(shown.title, "Something from iPhone didn't arrive");
         assert!(shown.body.contains("damaged"));
@@ -484,6 +549,25 @@ mod tests {
             "2 things didn't arrive"
         );
         assert_eq!(lost(&[]), None);
+    }
+
+    #[test]
+    fn what_was_not_sent_is_told_apart_from_what_did_not_arrive() {
+        let mut unsent = arrived(1, None, &["a.jpg"]);
+        unsent.direction = Direction::Outgoing;
+        unsent.state = plop_core::TransferState::Expired;
+        let both = [unsent.clone(), arrived(2, None, &["b.jpg"])];
+        let shown = lost(Direction::Outgoing, &both).unwrap();
+        assert_eq!(shown.title, "Something didn't get to iPhone");
+        assert_eq!(
+            shown.body,
+            "iPhone didn't pick it up in time. Send it again."
+        );
+        assert_eq!(Click::decode(&shown.click), Click::Sent);
+        let arrived = lost(Direction::Incoming, &both).unwrap();
+        assert_ne!((arrived.tag, arrived.click), (shown.tag, shown.click));
+        let two = lost(Direction::Outgoing, &[unsent.clone(), unsent]).unwrap();
+        assert_eq!(two.title, "2 things you sent didn't arrive");
     }
 
     #[test]
@@ -505,7 +589,10 @@ mod tests {
             toasts.push(together("t".into(), &[transfer.clone(), other]));
             transfer.files.clear();
             toasts.push(single(&transfer));
-            toasts.extend(lost(&[transfer]));
+            toasts.extend(lost(Direction::Incoming, std::slice::from_ref(&transfer)));
+            transfer.direction = Direction::Outgoing;
+            transfer.reason = Some("destination_offline".into());
+            toasts.extend(lost(Direction::Outgoing, &[transfer]));
             toasts.extend(announce(
                 &Notice::DeviceAdded {
                     device: id(3),
