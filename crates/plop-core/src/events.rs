@@ -80,7 +80,7 @@ pub(crate) async fn work(core: Arc<Core>, session: Arc<Session>) {
             if session.ended_by(&core, &error) {
                 return;
             }
-            tracing::warn!(err = %error, "couldn't catch up with the server");
+            tracing::warn!(err = %error.for_log(), "couldn't catch up with the server");
             core.heed(&error);
             tokio::select! {
                 () = tokio::time::sleep(backoff.next()) => {}

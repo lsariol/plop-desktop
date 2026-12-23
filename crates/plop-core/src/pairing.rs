@@ -337,7 +337,7 @@ async fn check_invite(core: &Core, session: &Session, pairing: &mut Pairing) -> 
                         Some(Code::NotFound | Code::WrongState | Code::Conflict)
                     ) =>
                 {
-                    tracing::warn!(err = %error, "the device that scanned the code is gone");
+                    tracing::warn!(err = %error.for_log(), "the device that scanned the code is gone");
                     pairing.invite = None;
                     return Ok(());
                 }

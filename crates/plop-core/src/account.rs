@@ -633,7 +633,7 @@ pub(crate) fn end_later(core: &Arc<Core>, session: &Arc<Session>, why: SignedOut
             let _ = tokio::time::timeout(Duration::from_secs(5), told).await;
         }
         if let Err(error) = end(&core, Some(why)) {
-            tracing::error!(err = %error, "couldn't clean up after signing out");
+            tracing::error!(err = %error.for_log(), "couldn't clean up after signing out");
         }
     });
 }

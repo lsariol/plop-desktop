@@ -100,8 +100,14 @@ impl Engine {
     /// Opens the database, and connects if this device is signed in. Must be called inside a
     /// Tokio runtime; everything else can be called from any thread and awaited anywhere.
     pub fn start(options: Options) -> Result<Self, Problem> {
-        let core = Core::open(options)?;
-        account::resume(&core)?;
+        let open = || {
+            let core = Core::open(options)?;
+            account::resume(&core)?;
+            Ok(core)
+        };
+        let core = open().inspect_err(|error: &Error| {
+            tracing::error!(err = %error.for_log(), "the engine couldn't start");
+        })?;
         Ok(Self {
             core,
             runtime: Handle::current(),
@@ -115,7 +121,9 @@ impl Engine {
             .runtime
             .spawn(async move { carry_out(&core, command).await });
         match running.await {
-            Ok(result) => Ok(result?),
+            Ok(result) => Ok(result.inspect_err(|error| {
+                tracing::warn!(err = %error.for_log(), "a command failed");
+            })?),
             Err(_) => {
                 Err(Error::refused("Plop is closing, or ran into a mistake of its own.").into())
             }

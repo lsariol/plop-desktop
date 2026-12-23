@@ -186,7 +186,7 @@ async fn run(
         }
         let stop = match stop {
             Stop::Vanished(path) => {
-                tracing::warn!(transfer = %id, path = %path.display(), "a received file disappeared");
+                tracing::warn!(transfer = %id, "a received file disappeared");
                 vanished += 1;
                 if vanished < DISAPPEARANCES {
                     Stop::Wait(removed_by_another(&path), None)
@@ -217,7 +217,7 @@ async fn run(
             }
             Stop::Hold(trouble) => (trouble, None),
             Stop::Error(error) => {
-                tracing::warn!(transfer = %id, err = %error, "a transfer stopped");
+                tracing::warn!(transfer = %id, err = %error.for_log(), "a transfer stopped");
                 if session.ended_by(&core, &error) {
                     break;
                 }
@@ -239,7 +239,7 @@ async fn run(
             (_, trouble) => trouble,
         };
         if let Err(error) = core.set_trouble(&id, Some(&trouble)) {
-            tracing::warn!(transfer = %id, err = %error, "couldn't record what a transfer waits for");
+            tracing::warn!(transfer = %id, err = %error.for_log(), "couldn't record what a transfer waits for");
             core.heed(&error);
         }
         match wait {

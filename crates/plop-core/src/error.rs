@@ -50,6 +50,15 @@ impl Error {
         Self::Refused(why.into())
     }
 
+    /// The error for the log, which never names the person's files or devices.
+    pub fn for_log(&self) -> String {
+        match self {
+            Self::Disk { source, .. } => format!("Disk: {source}"),
+            Self::Refused(_) => "Refused".into(),
+            error => error.to_string(),
+        }
+    }
+
     pub fn code(&self) -> Option<&Code> {
         match self {
             Self::Api { code, .. } => Some(code),
