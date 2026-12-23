@@ -78,6 +78,8 @@ pub fn in_contrast(theme: ContrastTheme) -> Palette {
         border: theme.text,
         selected: theme.highlight,
         on_selected: theme.on_highlight,
+        // `text` can't be read on a contrast theme's highlight.
+        pressed: theme.window,
         track: theme.window,
         text: theme.text,
         muted: theme.text,
@@ -141,8 +143,8 @@ fn apply(p: Palette, cx: &mut App) {
         c.button_primary_active = color(p.primary_hover);
         c.button_primary_foreground = color(p.on_primary);
         c.button = color(p.surface);
-        c.button_hover = color(p.selected);
-        c.button_active = color(p.selected);
+        c.button_hover = color(p.pressed);
+        c.button_active = color(p.pressed);
         c.button_foreground = color(p.text);
         c.danger = color(p.error);
         c.danger_foreground = color(p.background);
@@ -190,6 +192,7 @@ mod tests {
                 }
             }
             for (text, on) in [
+                (p.text, p.pressed),
                 (p.on_selected, p.selected),
                 (p.on_primary, p.primary),
                 (p.on_primary, p.primary_hover),
