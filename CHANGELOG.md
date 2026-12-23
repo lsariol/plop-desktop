@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.1.0 (unreleased)
+## v0.1.0 (2026-12-23)
 
 The first version of Plop for Windows. It receives what your phone and browsers send, and replaces
 the Windows client that came with Plop v0.4.0 and earlier. It needs a server with Plop v0.5.0.
