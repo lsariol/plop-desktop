@@ -1,12 +1,15 @@
 //! Writing and sending: what happens to the drafts, and whether one can be sent.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{ClipboardItem, Context, PathPromptOptions};
-use jiff::ZonedDateTime;
-use plop_core::{Account, Command, Connection, Device, Id, Reply, SignedOut, Snapshot, limits};
+use jiff::{Timestamp, ZonedDateTime};
+use plop_core::{
+    Account, Command, Connection, Device, Direction, Id, Reply, SignedOut, Snapshot, Transfer,
+    TransferState, limits,
+};
 
 use crate::app::{Page, Plop};
 use crate::drafts::{self, Attached, Draft, Drafts, Found, Pasted, Place};
@@ -16,6 +19,10 @@ use crate::text::{shorten, size};
 
 /// Typing isn't saved letter by letter.
 const SAVE_AFTER: Duration = Duration::from_secs(1);
+/// How long to wait after saving failed.
+const SAVE_AGAIN: Duration = Duration::from_secs(10);
+/// How long, in seconds, a pasted picture that didn't get anywhere can still be sent again.
+const PICTURES_KEPT: i64 = 30 * 24 * 3600;
 
 /// A draft while it's written.
 #[derive(Default)]
@@ -26,6 +33,16 @@ pub struct Composing {
     /// How many groups of files are being looked at.
     pub adding: usize,
     pub is_sending: bool,
+    /// Files added while the draft is being sent, which are for the next one.
+    later: Vec<Attached>,
+}
+
+impl Composing {
+    /// Ends sending, whichever way, and adds the files that waited for that.
+    fn stop_sending(&mut self) {
+        self.is_sending = false;
+        self.problem = self.draft.attach(std::mem::take(&mut self.later));
+    }
 }
 
 #[derive(Default)]
@@ -35,6 +52,12 @@ pub struct Outbox {
     quick: Composing,
     /// Files of transfers the engine accepted but hasn't shown yet.
     accepted: HashMap<Id, Vec<PathBuf>>,
+    /// The pasted pictures that are still there.
+    pub pictures: HashSet<PathBuf>,
+    /// The files that were needed when the others were removed.
+    needed_before: Option<HashSet<PathBuf>>,
+    is_unsaved: bool,
+    /// Something is already on its way to save them.
     will_save: bool,
 }
 
@@ -99,16 +122,50 @@ impl Outbox {
         goes
     }
 
-    /// The files a pasted picture could still be needed as.
-    fn needed(&self, snapshot: &Snapshot) -> HashSet<PathBuf> {
-        let drafts = [&self.page.draft, &self.quick.draft];
-        let drafted = drafts.into_iter().flat_map(|d| &d.files).map(|f| &f.path);
-        let under_way = snapshot.transfers.iter().filter(|t| !t.state.is_finished());
-        let sent = under_way
-            .flat_map(|t| &t.files)
-            .filter_map(|f| f.path.as_ref());
+    /// Saves the drafts. False if that failed.
+    pub fn save(&mut self, folder: &Path) -> bool {
+        let saved = self.drafts().save(folder);
+        if let Err(e) = &saved
+            && !self.is_unsaved
+        {
+            tracing::warn!(err = %e, "the drafts couldn't be saved");
+        }
+        self.is_unsaved = saved.is_err();
+        !self.is_unsaved
+    }
+
+    /// The files a pasted picture could still be needed as: written but not sent, on their way, or
+    /// not delivered, since those can be sent again for a while.
+    fn needed(&self, snapshot: &Snapshot, now: i64) -> HashSet<PathBuf> {
+        let composing = [&self.page, &self.quick];
+        let written = composing
+            .into_iter()
+            .flat_map(|c| c.draft.files.iter().chain(&c.later))
+            .map(|f| &f.path);
         let accepted = self.accepted.values().flatten();
-        drafted.chain(sent).chain(accepted).cloned().collect()
+
+        fn paths(t: &Transfer) -> impl Iterator<Item = PathBuf> {
+            t.files.iter().filter_map(|f| f.path.clone())
+        }
+        let outgoing = || {
+            let all = snapshot.transfers.iter();
+            all.filter(|t| t.direction == Direction::Outgoing)
+        };
+        let delivered: HashSet<PathBuf> = outgoing()
+            .filter(|t| t.state == TransferState::Delivered)
+            .flat_map(paths)
+            .collect();
+        let is_recent = |t: &&Transfer| t.finished_at.is_some_and(|at| now - at < PICTURES_KEPT);
+        let lost = outgoing().filter(is_recent).flat_map(paths);
+        let lost = lost.filter(|path| !delivered.contains(path));
+        let under_way = outgoing().filter(|t| !t.state.is_finished());
+
+        written
+            .chain(accepted)
+            .cloned()
+            .chain(under_way.flat_map(paths))
+            .chain(lost)
+            .collect()
     }
 }
 
@@ -216,32 +273,45 @@ impl Plop {
     }
 
     fn save_drafts_soon(&mut self, cx: &mut Context<Self>) {
+        if self.is_demo {
+            return;
+        }
+        self.outbox.is_unsaved = true;
+        self.keep_saving(SAVE_AFTER, cx);
+    }
+
+    /// Saves the drafts after a while, and again until it works.
+    fn keep_saving(&mut self, first: Duration, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.outbox.will_save, true) {
             return;
         }
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_AFTER).await;
-            let _ = this.update(cx, |this, _| {
-                if this.outbox.will_save {
-                    this.save_drafts();
+            let mut wait = first;
+            loop {
+                cx.background_executor().timer(wait).await;
+                let is_done = this.update(cx, |this, _| {
+                    let outbox = &mut this.outbox;
+                    let is_done = !outbox.is_unsaved || outbox.save(&this.profile.data);
+                    outbox.will_save = !is_done;
+                    is_done
+                });
+                if is_done.unwrap_or(true) {
+                    break;
                 }
-            });
+                wait = SAVE_AGAIN;
+            }
         })
         .detach();
     }
 
-    pub fn save_drafts(&mut self) {
-        self.outbox.will_save = false;
-        if self.is_demo {
-            return;
-        }
-        if let Err(e) = self.outbox.drafts().save(&self.profile.data) {
-            tracing::warn!(err = %e, "the drafts couldn't be saved");
+    pub fn save_drafts(&mut self, cx: &mut Context<Self>) {
+        if !self.is_demo && !self.outbox.save(&self.profile.data) {
+            self.keep_saving(SAVE_AGAIN, cx);
         }
     }
 
     /// Keeps the drafts and pasted pictures in step with the account and its transfers.
-    pub fn look_after_drafts(&mut self) {
+    pub fn look_after_drafts(&mut self, cx: &mut Context<Self>) {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
@@ -249,14 +319,14 @@ impl Plop {
         let known = |id: &Id| snapshot.transfers.iter().any(|t| t.id == *id);
         self.outbox.accepted.retain(|id, _| !known(id));
         if !self.is_demo && self.outbox.page.adding + self.outbox.quick.adding == 0 {
-            let needed = self.outbox.needed(snapshot);
-            if self.pictures_needed.as_ref() != Some(&needed) {
-                drafts::clear_pictures(&self.profile.pasted(), &needed);
-                self.pictures_needed = Some(needed);
+            let needed = self.outbox.needed(snapshot, Timestamp::now().as_second());
+            if self.outbox.needed_before.as_ref() != Some(&needed) {
+                self.outbox.pictures = drafts::clear_pictures(&self.profile.pasted(), &needed);
+                self.outbox.needed_before = Some(needed);
             }
         }
         if went {
-            self.save_drafts();
+            self.save_drafts(cx);
         }
     }
 
@@ -304,18 +374,21 @@ impl Plop {
         find: impl FnOnce() -> std::io::Result<Vec<Attached>> + Send + 'static,
     ) {
         let composing = self.outbox.at_mut(place);
-        if composing.is_sending {
-            return;
-        }
         composing.adding += 1;
         composing.problem = None;
         let finding = cx.background_executor().spawn(async move { find() });
         cx.spawn(async move |this, cx| {
             let found = finding.await;
             let _ = this.update(cx, |this, cx| {
+                // Taken out again before anything else changes, a picture would stay otherwise.
+                this.outbox.needed_before = None;
                 let composing = this.outbox.at_mut(place);
                 composing.adding = composing.adding.saturating_sub(1);
                 composing.problem = match found {
+                    Ok(files) if composing.is_sending => {
+                        composing.later.extend(files);
+                        None
+                    }
                     Ok(files) => composing.draft.attach(files),
                     Err(e) => {
                         tracing::warn!(err = %e, "a pasted picture couldn't be kept");
@@ -364,7 +437,7 @@ impl Plop {
     fn cannot_send(&mut self, place: Place, why: String, cx: &mut Context<Self>) {
         self.tell_if_unseen(place, &why);
         let composing = self.outbox.at_mut(place);
-        composing.is_sending = false;
+        composing.stop_sending();
         composing.problem = Some(why);
         cx.notify();
     }
@@ -454,22 +527,30 @@ impl Plop {
             self.tell_if_unseen(place, why);
         }
         let composing = self.outbox.at_mut(place);
-        composing.is_sending = false;
-        composing.problem = why.filter(|_| !is_shown);
+        composing.stop_sending();
+        if !is_shown {
+            composing.problem = why;
+        }
         cx.notify();
         None
     }
 
     fn accepted(&mut self, place: Place, reply: &Reply, cx: &mut Context<Self>) {
-        let composing = std::mem::take(self.outbox.at_mut(place));
+        let composing = self.outbox.at_mut(place);
+        let sent = std::mem::take(&mut composing.draft);
+        composing.stop_sending();
+        let has_more = composing.adding > 0 || !composing.draft.is_empty();
         if let Reply::Sending(id) = reply {
-            let files = composing.draft.files.into_iter().map(|f| f.path);
+            let files = sent.files.into_iter().map(|f| f.path);
             self.outbox.accepted.insert(*id, files.collect());
         }
         // Were Plop to end now, the draft must not come back and be sent twice.
-        self.save_drafts();
-        self.look_after_drafts();
+        self.save_drafts(cx);
+        self.look_after_drafts(cx);
+        self.withdraw(notices::not_sent_place(place));
         match place {
+            // The next draft has begun already.
+            _ if has_more => {}
             Place::Page if self.page == Page::Send => self.go_to(Page::Sent, cx),
             Place::Page => {}
             Place::Quick => self.close_quick_send(cx),
@@ -610,15 +691,18 @@ mod tests {
     }
 
     #[test]
-    fn a_pasted_picture_is_needed_until_its_transfer_ended() {
+    fn a_pasted_picture_is_needed_until_it_is_delivered_or_old() {
         let mut outbox = Outbox::default();
         let mut s = ready();
         let picture = file("pasted.png", 1);
-        let is_needed = |outbox: &Outbox, s: &Snapshot| outbox.needed(s).contains(&picture.path);
+        let is_needed_at =
+            |outbox: &Outbox, s: &Snapshot, now| outbox.needed(s, now).contains(&picture.path);
+        let is_needed = |outbox: &Outbox, s: &Snapshot| is_needed_at(outbox, s, 0);
         outbox.page.draft.files = vec![picture.clone()];
         assert!(is_needed(&outbox, &s));
         // Handed over, but not in the list yet.
         outbox.page.draft.files.clear();
+        assert!(!is_needed(&outbox, &s));
         outbox.accepted.insert(id(1), vec![picture.path.clone()]);
         assert!(is_needed(&outbox, &s));
         outbox.accepted.clear();
@@ -626,8 +710,10 @@ mod tests {
         transfer.direction = Direction::Outgoing;
         transfer.files[0].path = Some(picture.path.clone());
         transfer.state = TransferState::Sent;
-        s.transfers = vec![transfer];
+        transfer.finished_at = None;
+        s.transfers = vec![transfer.clone()];
         assert!(is_needed(&outbox, &s));
+        s.transfers[0].finished_at = Some(1000);
         s.transfers[0].state = TransferState::Delivered;
         assert!(!is_needed(&outbox, &s));
     }

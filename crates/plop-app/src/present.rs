@@ -1,7 +1,7 @@
 //! What to show for the engine's state: which words, and what can be done about it.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use plop_core::{
     Account, ComparisonEnd, Connection, Device, Direction, Id, Problem, ProblemKind, SignedOut,
@@ -116,12 +116,18 @@ pub fn received(snapshot: &Snapshot, unfolded: &HashSet<Id>) -> Vec<Card> {
         .collect()
 }
 
-/// What this PC sent: first what's still on its way, then the rest, each newest first. `pasted` is
-/// where Plop keeps pasted pictures, which it removes once they're sent.
+/// The pictures the person pasted, which Plop keeps only until they're delivered.
+#[derive(Clone, Copy)]
+pub struct Pasted<'a> {
+    pub folder: &'a Path,
+    pub kept: &'a HashSet<PathBuf>,
+}
+
+/// What this PC sent: first what's still on its way, then the rest, each newest first.
 pub fn sent(
     snapshot: &Snapshot,
     unfolded: &HashSet<Id>,
-    pasted: &Path,
+    pasted: Pasted<'_>,
     now: i64,
     zone: &TimeZone,
 ) -> Vec<Card> {
@@ -135,7 +141,11 @@ pub fn sent(
         .chain(over)
         .map(|t| {
             let mut card = card(t, unfolded.contains(&t.id));
-            card.offers = sent_offers(t, snapshot, pasted);
+            let can_repeat = can_send_again(t, snapshot, pasted);
+            card.offers = sent_offers(t, can_repeat, pasted.folder);
+            if matches!(t.state, TransferState::Expired | TransferState::Failed) {
+                card.why = Some(unsent_words(t, can_repeat));
+            }
             if t.state == TransferState::Sent && t.trouble.is_none() {
                 card.why = Some(waiting_words(t, now, zone));
             }
@@ -144,23 +154,34 @@ pub fn sent(
         .collect()
 }
 
-fn sent_offers(transfer: &Transfer, snapshot: &Snapshot, pasted: &Path) -> Vec<Offer> {
+/// Whether the other device and everything that was sent are still there, as far as Plop knows.
+fn can_send_again(transfer: &Transfer, snapshot: &Snapshot, pasted: Pasted<'_>) -> bool {
+    let is_there = |path: &PathBuf| !path.starts_with(pasted.folder) || pasted.kept.contains(path);
+    let mut files = transfer.files.iter().map(|f| f.path.as_ref());
+    let mut devices = snapshot.devices.iter();
+    transfer.state.is_finished()
+        && devices.any(|d| d.id == transfer.peer && d.is_destination())
+        && files.all(|path| path.is_some_and(is_there))
+}
+
+fn sent_offers(transfer: &Transfer, can_repeat: bool, pasted: &Path) -> Vec<Offer> {
     let mut offers = Vec::new();
-    let paths = || transfer.files.iter().map(|f| f.path.as_deref());
-    let is_kept = |path: Option<&Path>| path.is_some_and(|path| !path.starts_with(pasted));
+    let mut paths = transfer.files.iter().filter_map(|f| f.path.as_deref());
     if !transfer.state.is_finished() {
         if transfer.trouble.as_ref().is_some_and(needs_person) {
             offers.push(Offer::TryAgain);
         }
         offers.push(Offer::Cancel);
     } else {
-        let mut devices = snapshot.devices.iter();
-        let is_there = devices.any(|d| d.id == transfer.peer && d.is_destination());
-        if is_there && paths().all(is_kept) {
+        if can_repeat {
             offers.push(Offer::SendAgain);
         }
+        let text = transfer.text.as_deref().unwrap_or_default();
+        if !text.trim().is_empty() {
+            offers.push(Offer::Copy(Part::Text));
+        }
     }
-    if paths().any(is_kept) {
+    if paths.any(|path| !path.starts_with(pasted)) {
         offers.push(Offer::OpenFolder);
     }
     offers
@@ -314,7 +335,6 @@ fn sent_why(transfer: &Transfer) -> Option<String> {
     let name = peer_name(transfer);
     match transfer.state {
         TransferState::Declined => Some(format!("{name} turned it down.")),
-        TransferState::Expired | TransferState::Failed => Some(unsent_words(transfer)),
         state if state.is_finished() => None,
         _ => match transfer.trouble.as_ref()? {
             Trouble::FileMissing { path } => Some(format!(
@@ -326,39 +346,50 @@ fn sent_why(transfer: &Transfer) -> Option<String> {
     }
 }
 
-/// Why something this PC sent never got there.
-pub fn unsent_words(transfer: &Transfer) -> String {
+/// Why something this PC sent never got there, and what to do if it can be sent again.
+pub fn unsent_words(transfer: &Transfer, can_repeat: bool) -> String {
+    const AGAIN: &str = "Send it again.";
     let name = peer_name(transfer);
-    if transfer.state == TransferState::Expired {
-        return format!("{name} didn't pick it up in time. Send it again.");
-    }
-    match transfer.reason.as_deref() {
-        Some("destination_revoked") => {
-            format!("{name} was removed from your account before it arrived.")
-        }
-        Some("sender_revoked") => {
-            "This PC was removed from the account before it arrived.".to_owned()
-        }
-        Some("destination_offline") => format!(
-            "{name} was offline, and your server doesn't keep anything for it. Open Plop on it, then send it again."
+    let is_expired = transfer.state == TransferState::Expired;
+    let (what, then) = match transfer.reason.as_deref() {
+        Some("never_uploaded") => (
+            "This PC couldn't finish sending it in time.".to_owned(),
+            AGAIN,
         ),
-        Some("file_changed") => {
-            "A file changed while it was being sent. Send it again once it stays the same."
-                .to_owned()
-        }
-        Some("too_large") => {
-            "That's more than your account allows in one send. Send it in parts.".to_owned()
-        }
-        Some("signed_out") => {
-            "This PC was signed out before it was sent. Send it again.".to_owned()
-        }
-        Some("content_lost" | "chunks_lost") => {
-            "The server lost part of this. Send it again.".to_owned()
-        }
+        _ if is_expired => (format!("{name} didn't pick it up in time."), AGAIN),
+        Some("destination_revoked") => (
+            format!("{name} was removed from your account before it arrived."),
+            "",
+        ),
+        Some("sender_revoked") => (
+            "This PC was removed from the account before it arrived.".to_owned(),
+            "",
+        ),
+        Some("destination_offline") => (
+            format!("{name} was offline, and your server doesn't keep anything for it."),
+            "Open Plop on it, then send it again.",
+        ),
+        Some("file_changed") => (
+            "A file changed while it was being sent.".to_owned(),
+            "Send it again once it stays the same.",
+        ),
+        Some("too_large") => (
+            "That's more than your account allows in one send.".to_owned(),
+            "Send it in parts.",
+        ),
+        Some("signed_out") => (
+            "This PC was signed out before it was sent.".to_owned(),
+            AGAIN,
+        ),
+        Some("content_lost" | "chunks_lost") => ("The server lost part of this.".to_owned(), AGAIN),
         Some("digest_mismatch" | "bad_content") => {
-            "Part of this was damaged on the way. Send it again.".to_owned()
+            ("Part of this was damaged on the way.".to_owned(), AGAIN)
         }
-        _ => "This couldn't be sent. Send it again.".to_owned(),
+        _ => ("This couldn't be sent.".to_owned(), AGAIN),
+    };
+    match then {
+        then if can_repeat && !then.is_empty() => format!("{what} {then}"),
+        _ => what,
     }
 }
 
@@ -834,7 +865,10 @@ pub mod tests {
             change(&mut transfer);
             let mut snapshot = ready();
             snapshot.transfers = vec![transfer];
-            let pasted = Path::new(r"C:\Plop\pasted");
+            let pasted = Pasted {
+                folder: Path::new(r"C:\Plop\pasted"),
+                kept: &HashSet::from([r"C:\Plop\pasted\kept.png".into()]),
+            };
             let mut cards = sent(&snapshot, &HashSet::new(), pasted, 0, &TimeZone::UTC);
             cards.pop().unwrap()
         };
@@ -880,6 +914,30 @@ pub mod tests {
         assert_eq!(delivered(&|t| t.peer = id(77)).offers, [Offer::OpenFolder]);
         let pasted = |t: &mut Transfer| t.files[0].path = Some(r"C:\Plop\pasted\1.png".into());
         assert_eq!(delivered(&pasted).offers, []);
+
+        // A pasted picture that didn't get there can be sent as long as it's kept.
+        let expired = |picture: &str| {
+            shown(&|t| {
+                t.state = TransferState::Expired;
+                t.text = Some("Look at this".into());
+                t.files[0].path = Some(format!(r"C:\Plop\pasted\{picture}").into());
+            })
+        };
+        let kept = expired("kept.png");
+        let copy = Offer::Copy(Part::Text);
+        assert_eq!(kept.offers, [Offer::SendAgain, copy.clone()]);
+        let words = "iPhone didn't pick it up in time.";
+        assert_eq!(kept.why.unwrap(), format!("{words} Send it again."));
+        let gone = expired("gone.png");
+        assert_eq!(gone.offers, [copy], "the message is still there");
+        assert_eq!(gone.why.unwrap(), words);
+
+        let unfinished = shown(&|t| {
+            t.state = TransferState::Expired;
+            t.reason = Some("never_uploaded".into());
+        });
+        let words = "This PC couldn't finish sending it in time. Send it again.";
+        assert_eq!(unfinished.why.as_deref(), Some(words));
     }
 
     #[test]
@@ -892,7 +950,11 @@ pub mod tests {
             outgoing(4, TransferState::Failed),
             outgoing(5, TransferState::Sending),
         ];
-        let cards = sent(&snapshot, &HashSet::new(), Path::new(""), 0, &TimeZone::UTC);
+        let pasted = Pasted {
+            folder: Path::new("nowhere"),
+            kept: &HashSet::new(),
+        };
+        let cards = sent(&snapshot, &HashSet::new(), pasted, 0, &TimeZone::UTC);
         let ids: Vec<Id> = cards.iter().map(|card| card.id).collect();
         assert_eq!(ids, [3, 5, 1, 4].map(id));
         assert_eq!(received(&snapshot, &HashSet::new()).len(), 1);

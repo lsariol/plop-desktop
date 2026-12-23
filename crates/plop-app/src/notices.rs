@@ -234,7 +234,7 @@ pub fn lost(direction: Direction, transfers: &[Transfer]) -> Option<Toast> {
         let (title, body) = match transfers.len() {
             1 => (
                 format!("Something didn't get to {}", plain(&first.peer_name)),
-                unsent_words(first),
+                unsent_words(first, true),
             ),
             many => (
                 format!("{many} things you sent didn't arrive"),

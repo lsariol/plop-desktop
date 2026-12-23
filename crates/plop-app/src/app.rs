@@ -120,8 +120,8 @@ pub struct Plop {
     clicks: Vec<Click>,
     /// What's written but not sent.
     pub outbox: Outbox,
-    /// The pasted pictures that were needed when the others were removed.
-    pub(crate) pictures_needed: Option<HashSet<PathBuf>>,
+    /// Transfers that are being sent again.
+    sending_again: HashSet<Id>,
     tray: Option<Tray>,
     window: Option<AnyWindowHandle>,
     opening: bool,
@@ -170,7 +170,7 @@ impl Plop {
             alarms: Alarms::default(),
             clicks: Vec::new(),
             outbox,
-            pictures_needed: None,
+            sending_again: HashSet::new(),
             tray: None,
             window: None,
             opening: false,
@@ -344,7 +344,7 @@ impl Plop {
             }
         }
         if !matches!(event, Event::Progress { .. } | Event::Notice(_)) {
-            self.look_after_drafts();
+            self.look_after_drafts(cx);
         }
         if self.quick.is_some() && self.stage() != Stage::Main {
             self.close_quick_send(cx);
@@ -837,7 +837,7 @@ impl Plop {
             height: bounds.size.height.into(),
             maximized,
         };
-        self.save_drafts();
+        self.save_drafts(cx);
         let quits = self.preferences.on_close == OnClose::Quit;
         let tell = !quits && !self.preferences.told_about_tray;
         self.change(cx, |p| {
@@ -865,7 +865,7 @@ impl Plop {
         }
         if self.quick.as_ref().is_some_and(is_closed) {
             self.quick = None;
-            self.save_drafts();
+            self.save_drafts(cx);
         }
         if !open.is_empty() {
             return;
@@ -995,7 +995,9 @@ impl Plop {
 
     /// Stops the engine and takes the icon away, so nothing is left behind however this ends.
     fn let_go(&mut self) {
-        self.save_drafts();
+        if !self.is_demo {
+            self.outbox.save(&self.profile.data);
+        }
         self.engine = None;
         self.tray = None;
         self.hotkey = None;

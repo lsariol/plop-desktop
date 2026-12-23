@@ -105,7 +105,7 @@ impl Plop {
 
     /// The draft stays for the next time.
     pub fn close_quick_send(&mut self, cx: &mut Context<Self>) {
-        self.save_drafts();
+        self.save_drafts(cx);
         if let Some(window) = self.quick {
             cx.defer(move |cx| {
                 let _ = window.update(cx, |_, window, _| window.remove_window());

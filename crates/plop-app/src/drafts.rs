@@ -255,18 +255,18 @@ pub fn keep_picture(folder: &Path, picture: &Image, now: &ZonedDateTime) -> io::
     Err(ErrorKind::AlreadyExists.into())
 }
 
-/// Removes the pasted pictures that nothing needs any more.
-pub fn clear_pictures(folder: &Path, needed: &HashSet<PathBuf>) {
-    let Ok(pictures) = std::fs::read_dir(folder) else {
-        return;
-    };
-    for picture in pictures.flatten().map(|entry| entry.path()) {
-        if !needed.contains(&picture)
-            && let Err(e) = std::fs::remove_file(&picture)
-        {
+/// Removes the pasted pictures that nothing needs any more. Answers which ones stay.
+pub fn clear_pictures(folder: &Path, needed: &HashSet<PathBuf>) -> HashSet<PathBuf> {
+    let pictures = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    let (kept, old): (HashSet<_>, HashSet<_>) = pictures
+        .map(|entry| entry.path())
+        .partition(|picture| needed.contains(picture));
+    for picture in old {
+        if let Err(e) = std::fs::remove_file(picture) {
             tracing::warn!(err = %e, "a pasted picture couldn't be removed");
         }
     }
+    kept
 }
 
 #[cfg(test)]
@@ -415,7 +415,9 @@ mod tests {
             file_name(&second),
             "Pasted picture 2026-12-23 07.42.59 (2).png"
         );
-        clear_pictures(&pictures, &HashSet::from([second.clone()]));
+        let needed = HashSet::from([second.clone(), pictures.join("gone.png")]);
+        let kept = clear_pictures(&pictures, &needed);
+        assert_eq!(kept, HashSet::from([second.clone()]));
         assert!(!first.exists() && second.exists());
         clear_pictures(&pictures, &HashSet::new());
         assert!(!second.exists());

@@ -15,7 +15,7 @@ use plop_core::{Command, Direction, Id};
 use super::scroll::reach;
 use super::widgets::{big, logo, main_button, pill, plain_button, row, soft, state, strong, title};
 use crate::app::{Page, Plop};
-use crate::present::{self, Card, Offer, Tone};
+use crate::present::{self, Card, Offer, Part, Pasted, Tone};
 use crate::text;
 use crate::theme::{Colors as _, color};
 
@@ -72,10 +72,11 @@ impl Items {
                     .map(|words| div().line_height(px(22.)).child(words.clone())),
             )
             .when(item.is_cut, |s| {
-                s.child(soft(
-                    "This is only the beginning. Copy takes the whole message.",
-                    cx,
-                ))
+                let words = match item.offers.contains(&Offer::Copy(Part::Text)) {
+                    true => "This is only the beginning. Copy takes the whole message.",
+                    false => "This is only the beginning.",
+                };
+                s.child(soft(words, cx))
             })
             .when_some(item.folded, |s, folded| {
                 let words = if folded { "Show all" } else { "Show less" };
@@ -243,8 +244,12 @@ impl Render for Items {
         let cards = snapshot.map_or(vec![], |snapshot| match self.direction {
             Direction::Incoming => present::received(snapshot, &self.unfolded),
             Direction::Outgoing => {
-                let pasted = plop.profile.pasted();
-                present::sent(snapshot, &self.unfolded, &pasted, now, &zone)
+                let folder = plop.profile.pasted();
+                let pasted = Pasted {
+                    folder: &folder,
+                    kept: &plop.outbox.pictures,
+                };
+                present::sent(snapshot, &self.unfolded, pasted, now, &zone)
             }
         });
         let folder = plain_button("folder", "Open received files", cx).on_click(cx.listener(
