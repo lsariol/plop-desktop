@@ -392,7 +392,7 @@ impl Core {
         self.view().snapshot.connection == Connection::Online
     }
 
-    /// What the server last said about sending from this account.
+    /// What the server last said it allows this account and can do for it.
     pub fn sending(&self) -> Sending {
         self.view().snapshot.sending.clone()
     }

@@ -180,11 +180,12 @@ impl Ask {
     }
 
     fn remove(&mut self, cx: &mut Context<Self>) {
-        let Some(Asking::Remove(removal)) = &self.plop.read(cx).asking else {
+        let plop = self.plop.read(cx);
+        let (Some(Asking::Remove(removal)), Some(snapshot)) = (&plop.asking, &plop.snapshot) else {
             return;
         };
         let device = removal.device;
-        let Some(command) = removal.command() else {
+        let Some(command) = removal.command(snapshot.sending.can_keep_received) else {
             self.error = Some("Choose what happens to each device first.".into());
             cx.notify();
             return;
@@ -255,7 +256,7 @@ impl Ask {
         };
         // Everything else in the dialog has to stay visible, the buttons above all.
         let height = window.viewport_size().height;
-        let mut inboxes = Self::inboxes(removal, &name, snapshot.sending.has_defaults, cx);
+        let mut inboxes = Self::inboxes(removal, &name, snapshot.sending.can_keep_received, cx);
         // In a small window or below a message, it scrolls together with the list.
         let is_apart = removal.lost.is_empty() || self.error.is_none() && height >= px(600.);
         let below = if is_apart { inboxes.take() } else { None };

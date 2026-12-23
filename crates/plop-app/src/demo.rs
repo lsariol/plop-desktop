@@ -151,7 +151,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             page = Page::Devices;
             asking = Some(Asking::Remove(Removal::new(id(TABLET), "web", vec![])));
             if scene == "remove-old-server" {
-                s.sending = Sending::default();
+                s.sending.can_keep_received = false;
             }
         }
         "remove-both" => {
@@ -841,6 +841,7 @@ fn ready() -> Snapshot {
         ],
         sending: Sending {
             has_defaults: true,
+            can_keep_received: true,
             default_destination: Some(id(PHONE)),
             ..Sending::default()
         },

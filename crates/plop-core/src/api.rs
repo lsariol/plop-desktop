@@ -207,6 +207,12 @@ pub(crate) struct Challenge {
     pub account_id: Id,
 }
 
+#[derive(Deserialize)]
+struct ServerRecord {
+    #[serde(default)]
+    features: Vec<String>,
+}
+
 /// What the server says about the account. Only what Plop uses is read.
 #[derive(Debug, Deserialize)]
 pub(crate) struct AccountRecord {
@@ -469,6 +475,12 @@ impl Api {
         let body = Some(&json!({ "new": new }));
         self.exchange(Method::PUT, "auth/password", body).await?;
         Ok(())
+    }
+
+    /// The names of the optional things the server can do.
+    pub async fn features(&self) -> Result<Vec<String>> {
+        let server: ServerRecord = self.call(Method::GET, "server", NOTHING).await?;
+        Ok(server.features)
     }
 
     pub async fn account(&self) -> Result<AccountRecord> {

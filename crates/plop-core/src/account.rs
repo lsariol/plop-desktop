@@ -344,15 +344,18 @@ pub(crate) async fn change_password(core: &Core, password: &Private) -> Result<(
     session.api.change_password(&password.0).await
 }
 
-/// Asks the server about the account: its password, what may be sent and where that goes.
+/// Asks the server about the account: its password, what may be sent and where that goes, and
+/// about what the server itself can do.
 pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
     let _refreshing = session.refreshing_account.lock().await;
     let found = session.api.account().await?;
+    let features = session.api.features().await?;
     let sending = Sending {
         needs_online: found.policy.is_relay(),
         most_bytes: found.policy.most_bytes(),
         has_defaults: found.default_destination.is_some(),
         default_destination: found.default_destination.flatten(),
+        can_keep_received: features.iter().any(|f| f == "keep_received"),
     };
     core.store.set(SENDING, &sending)?;
     core.emit(Event::Sending(sending));

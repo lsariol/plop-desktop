@@ -101,7 +101,7 @@ impl FakeServer {
         self.fake.state().policy = policy;
     }
 
-    /// Answers as a server did before there were default destinations and waking.
+    /// Answers as a server did before there were default destinations, waking and kept Inboxes.
     pub fn be_older(&self) {
         self.fake.state().is_older = true;
     }

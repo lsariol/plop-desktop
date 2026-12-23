@@ -572,6 +572,7 @@ async fn the_choice_about_received_things_goes_to_every_device_removed() {
         join_by_link(&mut two, &mut three).await;
         let (second, third) = (two.account().1, three.account().1);
         one.until("trusting the third", trusts(third)).await;
+        one.until("support", |s| s.sending.can_keep_received).await;
         let tokens = [token(&two), token(&three)];
         let revoke = Command::Revoke {
             device: second,
@@ -599,6 +600,7 @@ async fn the_first_choice_about_received_things_stands() {
     let (mut one, mut two) = (Desk::new(), Desk::new());
     one.register(&server).await;
     join_by_link(&mut one, &mut two).await;
+    one.until("support", |s| s.sending.can_keep_received).await;
     let token = token(&two);
     let revoke = |keep_received| Command::Revoke {
         device: two.account().1,
@@ -622,20 +624,26 @@ async fn the_first_choice_about_received_things_stands() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_older_server_does_not_pass_the_choice_on() {
+async fn an_older_server_is_not_asked_to_keep_received_things() {
     let server = FakeServer::start().await;
     server.be_older();
     let (mut one, mut two) = (Desk::new(), Desk::new());
     one.register(&server).await;
     join_by_link(&mut one, &mut two).await;
+    let account = |s: &Snapshot| s.sending.most_bytes.is_some();
+    let snapshot = one.until("the account", account).await;
+    assert!(!snapshot.sending.can_keep_received);
     let token = token(&two);
-    one.run(Command::Revoke {
+    let revoke = |keep_received| Command::Revoke {
         device: two.account().1,
         keep: vec![],
         remove: vec![],
-        keep_received: true,
-    })
-    .await;
+        keep_received,
+    };
+    let before = server.count("POST devices/statements");
+    assert!(one.engine().run(revoke(true)).await.is_err());
+    assert_eq!(server.count("POST devices/statements"), before);
+    one.run(revoke(false)).await;
     assert!(!is_told_to_keep(&server, &token).await);
 }
 
@@ -652,6 +660,7 @@ async fn a_removed_pc_leaves_its_files_alone() {
         let id = one.send(two_id, Some("keep me"), vec![photo]).await;
         let done = two.until_state(&id, TransferState::Delivered).await;
         let folder = done.folder.unwrap();
+        one.until("support", |s| s.sending.can_keep_received).await;
         if !is_running {
             two.stop();
         }

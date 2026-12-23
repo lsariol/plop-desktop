@@ -429,7 +429,7 @@ impl Device {
     }
 }
 
-/// What the server says about sending from this account, as last heard.
+/// What the server allows this account and can do for it, as last heard.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sending {
     /// Nothing is kept for a device that's offline, so sending to one is refused.
@@ -440,6 +440,8 @@ pub struct Sending {
     pub has_defaults: bool,
     /// Where the devices without a default of their own send to.
     pub default_destination: Option<Id>,
+    /// Whether a removed phone or browser can be told to keep what it received.
+    pub can_keep_received: bool,
 }
 
 impl Sending {

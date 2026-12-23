@@ -66,7 +66,7 @@ impl Removal {
     }
 
     /// The command, once there's a choice for every device. Nothing is kept without one.
-    pub fn command(&self) -> Option<Command> {
+    pub fn command(&self, can_keep_received: bool) -> Option<Command> {
         let mut keep = Vec::new();
         let mut remove = Vec::new();
         for (device, choice) in &self.lost {
@@ -79,7 +79,9 @@ impl Removal {
             device: self.device,
             keep,
             remove,
-            keep_received: self.keep_received && self.inboxes() != Inboxes::None,
+            keep_received: can_keep_received
+                && self.keep_received
+                && self.inboxes() != Inboxes::None,
         })
     }
 
@@ -113,9 +115,9 @@ mod tests {
     #[test]
     fn nothing_is_removed_until_every_device_has_a_choice() {
         let mut removal = Removal::new(id(1), "web", vec![lost(2, "web"), lost(3, "desktop")]);
-        assert_eq!(removal.command(), None);
+        assert_eq!(removal.command(true), None);
         removal.choose(&id(2), Choice::Keep);
-        assert_eq!(removal.command(), None);
+        assert_eq!(removal.command(true), None);
         removal.choose(&id(3), Choice::Keep);
         removal.choose(&id(3), Choice::Remove);
         let command = Command::Revoke {
@@ -124,22 +126,22 @@ mod tests {
             remove: vec![id(3)],
             keep_received: false,
         };
-        assert_eq!(removal.command(), Some(command));
+        assert_eq!(removal.command(true), Some(command));
 
         removal.renew(vec![lost(2, "web"), lost(4, "web")]);
         assert_eq!(removal.lost[0].1, Some(Choice::Keep));
         assert_eq!(removal.lost[1].1, None);
-        assert_eq!(removal.command(), None);
+        assert_eq!(removal.command(true), None);
     }
 
     #[test]
     fn a_device_that_approved_nobody_goes_at_once() {
-        assert!(Removal::new(id(1), "web", vec![]).command().is_some());
+        assert!(Removal::new(id(1), "web", vec![]).command(true).is_some());
     }
 
     #[test]
     fn the_choice_about_inboxes_is_only_for_phones_and_browsers() {
-        let keeps = |removal: &Removal| match removal.command() {
+        let keeps = |removal: &Removal| match removal.command(true) {
             Some(Command::Revoke { keep_received, .. }) => keep_received,
             other => panic!("{other:?}"),
         };
@@ -148,6 +150,13 @@ mod tests {
         assert!(!keeps(&phone), "erasing is the default");
         phone.keep_received = true;
         assert!(keeps(&phone));
+        let erases = Command::Revoke {
+            device: id(1),
+            keep: vec![],
+            remove: vec![],
+            keep_received: false,
+        };
+        assert_eq!(phone.command(false), Some(erases), "the server can't");
 
         let mut pc = Removal::new(id(1), "desktop", vec![lost(2, "desktop"), lost(3, "web")]);
         pc.keep_received = true;

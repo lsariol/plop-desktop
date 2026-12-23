@@ -31,6 +31,7 @@ type Answer = Result<Json<Value>, Refusal>;
 
 pub(crate) fn router(fake: Arc<Fake>) -> Router {
     let api = Router::new()
+        .route("/server", get(server))
         .route("/auth/register", post(register))
         .route("/auth/login", post(login))
         .route("/auth/reset", post(reset))
@@ -353,6 +354,14 @@ async fn change_password(
     account.password_changed = Some((Timestamp::now(), Some(who.device)));
     state.tell_trusted(&who.account, &json!({"type": "account"}));
     StatusCode::NO_CONTENT
+}
+
+async fn server(Shared(fake): Shared<Arc<Fake>>) -> Json<Value> {
+    let features: &[&str] = match fake.state().is_older {
+        true => &["direct"],
+        false => &["direct", "push", "keep_received"],
+    };
+    Json(json!({ "protocol": 1, "features": features }))
 }
 
 async fn account(Shared(fake): Shared<Arc<Fake>>, who: Trusted) -> Answer {

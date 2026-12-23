@@ -321,6 +321,11 @@ pub(crate) async fn revoke(
 ) -> Result<()> {
     let session = core.session()?;
     check_can_revoke(&session, &device)?;
+    if keep_received && !core.sending().can_keep_received {
+        return Err(Error::refused(
+            "This server can't let a removed device keep its Inbox yet. It needs an update.",
+        ));
+    }
     let known = session.known().statements.clone();
     let lost = would_lose(&session, &known, &[device]);
     let chosen = |id: &Id| keep.contains(id) != remove.contains(id);

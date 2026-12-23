@@ -180,7 +180,7 @@ pub(crate) struct State {
     pub transfers: Vec<Transfer>,
     pub sockets: HashMap<Id, (u64, UnboundedSender<Tell>)>,
     pub policy: Policy,
-    /// Answers as a server did before there were default destinations and waking.
+    /// Answers as a server did before there were default destinations, waking and kept Inboxes.
     pub is_older: bool,
 }
 
