@@ -83,7 +83,13 @@ impl Shell {
     pub fn new(plop: Entity<Plop>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.on_window_should_close(cx, {
             let plop = plop.clone();
-            move |window, cx| plop.update(cx, |plop, cx| plop.may_close(window, cx))
+            move |window, cx| {
+                if plop.update(cx, |plop, cx| plop.may_close(window, cx)) {
+                    window.remove_window();
+                }
+                // When Windows closes it, GPUI keeps the window and its graphics card for good.
+                false
+            }
         });
         look_like_plop(window, cx);
         let focus = cx.focus_handle();

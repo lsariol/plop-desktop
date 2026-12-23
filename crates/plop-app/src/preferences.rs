@@ -22,8 +22,6 @@ pub struct Preferences {
     pub notifications: bool,
     /// The first-run steps were finished.
     pub set_up: bool,
-    /// The person was told that closing the window keeps Plop running.
-    pub told_about_tray: bool,
     /// The server this PC was last signed in to.
     pub server: Option<String>,
     pub window: Option<Placement>,
@@ -45,7 +43,6 @@ impl Default for Preferences {
             on_close: OnClose::default(),
             notifications: true,
             set_up: false,
-            told_about_tray: false,
             server: None,
             window: None,
             use_shortcut: true,
