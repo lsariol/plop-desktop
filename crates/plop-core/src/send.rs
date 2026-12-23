@@ -1,7 +1,8 @@
 //! Sending a transfer: from the person's files to the destination's signed receipt.
 
-use std::fs::File;
-use std::io::ErrorKind;
+use std::fs::{File, Metadata};
+use std::io::{self, ErrorKind};
+use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
@@ -134,20 +135,40 @@ fn megabytes(bytes: u64) -> String {
     }
 }
 
+/// Whether a file may be read, found out by opening it once. One that another program has open
+/// counts, since that passes, and one that opening would download isn't tried.
+pub fn check_readable(path: &Path, found: &Metadata) -> io::Result<()> {
+    const RECALL_ON_OPEN: u32 = 0x4_0000;
+    const LOCKED: [i32; 2] = [32, 33];
+    if found.file_attributes() & RECALL_ON_OPEN != 0 {
+        return Ok(());
+    }
+    match File::open(path) {
+        Err(error) if !error.raw_os_error().is_some_and(|c| LOCKED.contains(&c)) => Err(error),
+        _ => Ok(()),
+    }
+}
+
 fn describe(path: &Path) -> Result<FileEntry> {
-    let found = std::fs::metadata(path).map_err(|error| match error.kind() {
+    let why = |error: io::Error| match error.kind() {
         ErrorKind::NotFound | ErrorKind::NotADirectory => Error::refused(format!(
             "{} isn't there any more. Choose it again.",
             path.display()
         )),
+        ErrorKind::PermissionDenied => Error::refused(format!(
+            "Windows doesn't let Plop read {}. Change its permissions in File Explorer, or choose another file.",
+            path.display()
+        )),
         _ => Error::disk(path)(error),
-    })?;
+    };
+    let found = std::fs::metadata(path).map_err(why)?;
     if !found.is_file() {
         return Err(Error::refused(format!(
             "{} isn't a file. To send a folder, choose the files in it.",
             path.display()
         )));
     }
+    check_readable(path, &found).map_err(why)?;
     let name = path.to_str().and(path.file_name()).and_then(|n| n.to_str());
     let name = name.ok_or_else(|| {
         Error::refused(format!(
@@ -163,7 +184,7 @@ fn describe(path: &Path) -> Result<FileEntry> {
     })
 }
 
-fn modified_at(file: &std::fs::Metadata) -> Option<i64> {
+fn modified_at(file: &Metadata) -> Option<i64> {
     let since = file.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     i64::try_from(since.as_secs()).ok()
 }

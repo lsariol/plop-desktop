@@ -29,7 +29,7 @@ pub(crate) enum Error {
         "Database: it was made by a newer version of Plop (version {found}, this one knows {known}). Update Plop to open it."
     )]
     NewerDatabase { found: i64, known: i64 },
-    #[error("Disk: {path}: {source}")]
+    #[error("Disk: {path}: {}.", disk_words(source))]
     Disk { path: PathBuf, source: io::Error },
     #[error("Credential Manager: {0}. Sign in to Windows again, then restart Plop.")]
     Secrets(String),
@@ -70,6 +70,29 @@ impl Error {
             }
             _ => false,
         }
+    }
+}
+
+/// What's wrong with a file or its drive. Windows' own words may be in another language.
+pub(crate) fn disk_words(error: &io::Error) -> String {
+    use io::ErrorKind as Kind;
+    let code = error.raw_os_error().unwrap_or_default();
+    let words = match (error.kind(), code) {
+        (Kind::NotFound | Kind::NotADirectory, _) => "it isn't there any more",
+        (Kind::PermissionDenied, _) => "Windows doesn't let Plop use it",
+        (Kind::StorageFull | Kind::QuotaExceeded, _) => "the drive is full",
+        (Kind::ReadOnlyFilesystem, _) => "the drive can only be read",
+        (_, 32 | 33) => "another program has it open",
+        (Kind::HostUnreachable | Kind::NetworkUnreachable | Kind::NetworkDown, _)
+        | (_, 53 | 55 | 59 | 64 | 67 | 121) => "its network drive can't be reached",
+        (_, 21 | 1167) => "its drive isn't connected",
+        (_, 23 | 1117) => "its drive is damaged there",
+        (_, 358..=404) => "it's only in the cloud, and couldn't be downloaded",
+        _ => "Windows can't read or write it",
+    };
+    match code {
+        0 => words.into(),
+        code => format!("{words} (Windows error {code})"),
     }
 }
 

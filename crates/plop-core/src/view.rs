@@ -568,6 +568,10 @@ pub enum Trouble {
     FileLocked {
         path: PathBuf,
     },
+    /// Windows doesn't let Plop read a file being sent.
+    FileForbidden {
+        path: PathBuf,
+    },
     /// A file being sent isn't where it was.
     FileMissing {
         path: PathBuf,
