@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 plop-core.workspace = true
 plop-os.workspace = true
+qrcodegen = "1.8"
 futures = "0.3"
 gpui.workspace = true
 gpui_platform.workspace = true

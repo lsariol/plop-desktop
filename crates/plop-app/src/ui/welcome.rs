@@ -7,10 +7,12 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{h_flex, v_flex};
-use plop_core::{Account, Command, Private};
+use plop_core::{Account, Command, Connection, Private, Snapshot};
 
 use super::ask::field;
 use super::compare::compare;
+use super::devices::waiting_card;
+use super::invite;
 use super::scroll::{reach, scroll};
 use super::settings;
 use super::widgets::{
@@ -42,6 +44,9 @@ pub struct Welcome {
     device: Entity<InputState>,
     server: Entity<InputState>,
     shows_server: bool,
+    /// The phone step made its first code by itself.
+    invited: bool,
+    without_phone: bool,
     busy: bool,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -64,7 +69,10 @@ impl Welcome {
         let code = field(String::new(), false);
         let device = field(device, false);
         let server = field(server, false);
-        let mut subscriptions = vec![cx.observe(&plop, |_, _, cx| cx.notify())];
+        let mut subscriptions = vec![cx.observe(&plop, |this, _, cx| {
+            this.invite_phone(cx);
+            cx.notify();
+        })];
         for field in [&username, &password, &code, &device, &server] {
             subscriptions.push(cx.subscribe_in(
                 field,
@@ -85,6 +93,8 @@ impl Welcome {
             device,
             server,
             shows_server,
+            invited: false,
+            without_phone: false,
             busy: false,
             error: None,
             _subscriptions: subscriptions,
@@ -102,6 +112,26 @@ impl Welcome {
             first.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Whether the phone step comes before the last one: this PC is the account's only device.
+    fn wants_phone(&self, cx: &gpui::App) -> bool {
+        let is_alone = |s: &Snapshot| !s.devices.iter().any(|d| d.trusted && !d.this_device);
+        let plop = self.plop.read(cx);
+        !self.without_phone
+            && plop.stage() == Stage::Done
+            && plop.snapshot.as_ref().is_some_and(is_alone)
+    }
+
+    fn invite_phone(&mut self, cx: &mut Context<Self>) {
+        let is_online = |s: &Snapshot| s.connection == Connection::Online;
+        let plop = self.plop.read(cx);
+        if self.invited || !plop.snapshot.as_ref().is_some_and(is_online) || !self.wants_phone(cx) {
+            return;
+        }
+        self.invited = true;
+        self.plop
+            .update(cx, |plop, cx| plop.run_and_tell(Command::Invite, cx));
     }
 
     /// The way in. Someone who was signed in before only has to sign in again.
@@ -357,6 +387,42 @@ impl Welcome {
             .into_any_element()
     }
 
+    fn phone(&self, cx: &mut Context<Self>) -> AnyElement {
+        let plop = self.plop.read(cx);
+        let Some(snapshot) = &plop.snapshot else {
+            return div().into_any_element();
+        };
+        let waiting = snapshot.devices.iter().find(|d| d.waiting);
+        v_flex()
+            .gap(px(18.))
+            .child(big("Now your phone", 28.))
+            .children(
+                plop.message
+                    .clone()
+                    .map(|(tone, words)| banner(tone, words, cx)),
+            )
+            .child(match waiting {
+                Some(device) => reach(
+                    "waiting",
+                    waiting_card(&self.plop, snapshot, device, true, cx),
+                ),
+                None => reach("invite", invite::code(&self.plop, cx)),
+            })
+            .child(reach(
+                "later",
+                h_flex().child(text_button("skip", "Do this later").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.without_phone = true;
+                        this.plop.update(cx, |plop, cx| {
+                            plop.run_and_tell(Command::CancelInvite, cx);
+                        });
+                        cx.notify();
+                    },
+                ))),
+            ))
+            .into_any_element()
+    }
+
     fn done(&self, cx: &mut Context<Self>) -> AnyElement {
         let message = self.plop.read(cx).message.clone();
         v_flex()
@@ -367,11 +433,7 @@ impl Welcome {
                     .line_height(px(23.))
                     .child("Whatever you send to it arrives by itself, and Plop tells you."),
             )
-            .children(
-                message
-                    .filter(|(tone, _)| *tone == Tone::Bad)
-                    .map(|(tone, words)| banner(tone, words, cx)),
-            )
+            .children(message.map(|(tone, words)| banner(tone, words, cx)))
             .child(reach(
                 "folder",
                 card(cx).child(settings::receive_folder(&self.plop, cx)),
@@ -403,6 +465,7 @@ impl Render for Welcome {
         let p = cx.colors();
         let step = match (self.plop.read(cx).stage(), self.way(cx)) {
             (Stage::Waiting, _) => self.waiting(cx),
+            (Stage::Done, _) if self.wants_phone(cx) => self.phone(cx),
             (Stage::Done, _) => self.done(cx),
             (_, Some(way)) => self.form(way, cx),
             (_, None) => self.greeting(cx),

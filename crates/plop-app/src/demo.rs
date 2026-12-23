@@ -10,9 +10,9 @@ use futures::FutureExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
 use gpui::Context;
 use plop_core::{
-    Account, Command, Comparison, Connection, Device, Direction, Event, Id, LostDevice, Notice,
-    Problem, ProblemKind, Reply, Settings, SignedIn, SignedOut, Snapshot, Transfer, TransferFile,
-    TransferState, Trouble,
+    Account, Command, Comparison, Connection, Device, Direction, Event, Id, Invite, LostDevice,
+    Notice, Private, Problem, ProblemKind, Reply, Settings, SignedIn, SignedOut, Snapshot,
+    Transfer, TransferFile, TransferState, Trouble,
 };
 use plop_os::startup::Startup;
 
@@ -70,6 +70,11 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
                 s.comparison = Some(comparison(PHONE, "iPhone", scene == "confirmed"));
             }
         }
+        "phone" | "phone-expired" => {
+            set_up = false;
+            s.devices.truncate(1);
+            s.invite = (scene == "phone").then(invite);
+        }
         "done" => set_up = false,
         "empty" => s.transfers.clear(),
         "received" => {}
@@ -95,6 +100,10 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
         "too-old" => s.connection = Connection::TooOld,
         "replaced" => s.connection = Connection::Replaced,
         "devices" => page = Page::Devices,
+        "invite" => {
+            page = Page::Devices;
+            s.invite = Some(invite());
+        }
         "joining" => {
             page = Page::Devices;
             s.devices.push(joining());
@@ -224,6 +233,8 @@ impl Demo {
                 self.change(0, |s| s.connection = Connection::Connecting);
                 self.change(900, |s| s.connection = Connection::Online);
             }
+            Command::Invite => self.change(300, |s| s.invite = Some(invite())),
+            Command::CancelInvite => self.change(0, |s| s.invite = None),
             Command::Compare { device } => {
                 self.change(0, move |s| {
                     let mut started = comparison(NEW, "Work laptop", false);
@@ -388,6 +399,15 @@ fn comparison(device: u8, name: &str, confirmed: bool) -> Comparison {
         name: name.into(),
         number: Some("493 201".into()),
         confirmed,
+    }
+}
+
+fn invite() -> Invite {
+    let link = "https://plop.example.com/phone#1.AAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA.AAAAAAAAAAAAAAAAAAAAAA";
+    Invite {
+        link: Private(link.into()),
+        code: Private("K7QM-4XWT".into()),
+        expires_at: now() + 600,
     }
 }
 
