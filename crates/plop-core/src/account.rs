@@ -349,8 +349,8 @@ pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
     let _refreshing = session.refreshing_account.lock().await;
     let found = session.api.account().await?;
     let sending = Sending {
-        needs_online: found.policy.policy == "relay",
-        most_bytes: found.policy.max_transfer_bytes,
+        needs_online: found.policy.is_relay(),
+        most_bytes: found.policy.most_bytes(),
         has_defaults: found.default_destination.is_some(),
         default_destination: found.default_destination.flatten(),
     };

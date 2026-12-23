@@ -228,6 +228,22 @@ pub(crate) struct AccountRecord {
 pub(crate) struct Policy {
     pub policy: String,
     pub max_transfer_bytes: Option<u64>,
+    /// The most that may wait on the server at once.
+    pub pending_bytes: Option<u64>,
+}
+
+impl Policy {
+    /// Nothing is kept for a device that's offline.
+    pub fn is_relay(&self) -> bool {
+        self.policy == "relay"
+    }
+
+    /// The largest transfer the server takes. Unless it only passes things on, a whole one has to
+    /// fit in what may wait there.
+    pub fn most_bytes(&self) -> Option<u64> {
+        let waiting = self.pending_bytes.filter(|_| !self.is_relay());
+        self.max_transfer_bytes.into_iter().chain(waiting).min()
+    }
 }
 
 /// Tells null from a field that's left out.
