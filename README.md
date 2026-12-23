@@ -24,7 +24,8 @@ phone.
   stopped. Nothing is saved twice.
 - **Devices:** a new device joins by scanning a code, or by comparing a six-digit number on both
   screens. The devices decide between themselves whom to trust, so the server can't add one, and
-  any of them can be removed again.
+  any of them can be removed again. When you remove a phone or a browser, you choose whether what it
+  received is erased there or kept, if the server supports it.
 - **In the background:** Plop stays beside the clock, starts with Windows if you like, and tells you
   what arrived. It says so when something needs you, such as a full drive.
 - **Updates:** Plop updates itself while nobody uses the PC.
