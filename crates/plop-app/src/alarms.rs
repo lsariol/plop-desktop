@@ -1,4 +1,4 @@
-//! What keeps things from arriving until a person does something. Each is told once, not again
+//! What keeps things from arriving, or from being sent, until a person does something. Each is told once, not again
 //! while it lasts.
 
 use std::collections::HashMap;
@@ -33,6 +33,8 @@ pub enum Kind {
     FileLocked,
     /// A transfer waits for the person for another reason.
     Stuck,
+    /// Something this PC sends waits for the person.
+    CannotSend,
 }
 
 impl Kind {
@@ -49,6 +51,7 @@ impl Kind {
             Self::FolderForbidden => "folder-forbidden",
             Self::FileLocked => "file-locked",
             Self::Stuck => "stuck",
+            Self::CannotSend => "cannot-send",
         }
     }
 }
@@ -123,9 +126,9 @@ pub fn current(snapshot: Option<&Snapshot>, broken: Option<&str>, set_up: bool) 
     alarms
 }
 
-/// The kind of problem that keeps a transfer from arriving. None if it solves itself.
-fn obstacle(trouble: &Trouble) -> Option<Kind> {
-    match trouble {
+/// The kind of problem a transfer has. None if it solves itself.
+fn obstacle(direction: Direction, trouble: &Trouble) -> Option<Kind> {
+    let kind = match trouble {
         Trouble::DiskFull { .. } => Some(Kind::DiskFull),
         Trouble::FolderMissing { .. } => Some(Kind::FolderMissing),
         Trouble::FolderForbidden { .. } => Some(Kind::FolderForbidden),
@@ -137,14 +140,14 @@ fn obstacle(trouble: &Trouble) -> Option<Kind> {
         | Trouble::ServerBusy
         | Trouble::QuotaFull
         | Trouble::UnverifiedReceipt => None,
+    };
+    match direction {
+        Direction::Incoming => kind,
+        Direction::Outgoing => kind.map(|_| Kind::CannotSend),
     }
 }
 
-fn is_arriving(transfer: &Transfer) -> bool {
-    transfer.direction == Direction::Incoming && !transfer.state.is_finished()
-}
-
-/// What last kept a transfer from arriving. While Plop tries again, the transfer itself shows
+/// What last kept a transfer from going on. While Plop tries again, the transfer itself shows
 /// nothing of it.
 struct Obstacle {
     kind: Kind,
@@ -155,7 +158,31 @@ struct Obstacle {
 }
 
 impl Obstacle {
+    /// Another program uses a file, which usually is over soon.
+    fn may_pass(&self) -> bool {
+        matches!(self.trouble, Trouble::FileLocked { .. })
+    }
+
     fn alarm(&self) -> Alarm {
+        if self.kind == Kind::CannotSend {
+            let body = match &self.trouble {
+                Trouble::FileLocked { path } => format!(
+                    "Plop hasn't been able to read {} for minutes. Close the program that uses it.",
+                    file_name(path)
+                ),
+                Trouble::FileMissing { path } => format!(
+                    "{} isn't there any more. Put it back, or cancel sending it.",
+                    file_name(path)
+                ),
+                trouble => trouble_words(trouble),
+            };
+            return Alarm {
+                kind: self.kind,
+                title: "Something can't be sent",
+                body,
+                click: Click::Sent,
+            };
+        }
         let body = match &self.trouble {
             Trouble::FileLocked { path } => format!(
                 "Plop hasn't been able to write {} for minutes. Close the program that uses it, or choose another folder in Settings.",
@@ -200,7 +227,7 @@ impl Alarms {
                 let obstacles = transfers.filter_map(|t| self.obstacles.get(&t.id));
                 found.extend(
                     obstacles
-                        .filter(|o| o.kind != Kind::FileLocked || now - o.since >= LONG_LOCK)
+                        .filter(|o| !o.may_pass() || now - o.since >= LONG_LOCK)
                         .map(Obstacle::alarm),
                 );
             }
@@ -224,10 +251,10 @@ impl Alarms {
     }
 
     fn watch(&mut self, snapshot: &Snapshot, now: Instant) {
-        let arriving = || snapshot.transfers.iter().filter(|t| is_arriving(t));
+        let unfinished = || snapshot.transfers.iter().filter(|t| !t.state.is_finished());
         self.obstacles
-            .retain(|id, _| arriving().any(|t| t.id == *id));
-        for transfer in arriving() {
+            .retain(|id, _| unfinished().any(|t| t.id == *id));
+        for transfer in unfinished() {
             let known = self.obstacles.get_mut(&transfer.id);
             let Some(trouble) = &transfer.trouble else {
                 let is_solved = |o: &mut Obstacle| {
@@ -238,7 +265,7 @@ impl Alarms {
                 }
                 continue;
             };
-            let Some(kind) = obstacle(trouble) else {
+            let Some(kind) = obstacle(transfer.direction, trouble) else {
                 // Without the server, Plop doesn't get far enough to see it again.
                 if let Some(known) = known {
                     known.seen = now;
@@ -279,11 +306,10 @@ fn is_signed_out(snapshot: &Snapshot) -> bool {
 
 /// Whether a transfer that ended on its own is worth telling: not when someone chose to end it.
 pub fn is_lost(transfer: &Transfer) -> bool {
-    transfer.direction == Direction::Incoming
-        && matches!(
-            transfer.state,
-            TransferState::Failed | TransferState::Expired
-        )
+    matches!(
+        transfer.state,
+        TransferState::Failed | TransferState::Expired
+    )
 }
 
 #[cfg(test)]
@@ -419,6 +445,25 @@ mod tests {
         let now = one.start + Duration::from_secs(600);
         let over = one.alarms.follow(Some(&one.snapshot), None, true, now).1;
         assert_eq!(over, [Kind::FileLocked]);
+    }
+
+    #[test]
+    fn something_that_cannot_be_sent_is_told_once() {
+        let mut one = Arriving::new();
+        one.snapshot.transfers[0].direction = Direction::Outgoing;
+        one.snapshot.transfers[0].state = TransferState::Sending;
+        let path = r"E:\film.mp4";
+        let missing = || Some(Trouble::FileMissing { path: path.into() });
+        let locked = || Some(Trouble::FileLocked { path: path.into() });
+        // These solve themselves.
+        for trouble in [Trouble::Offline, Trouble::ServerBusy, Trouble::QuotaFull] {
+            assert_eq!(one.after(0, Some(trouble)), (vec![], vec![]));
+        }
+        assert_eq!(one.after(1, locked()), (vec![], vec![]));
+        assert_eq!(one.after(2, missing()), (vec![Kind::CannotSend], vec![]));
+        assert_eq!(one.after(3, missing()), (vec![], vec![]));
+        one.snapshot.transfers[0].state = TransferState::Canceled;
+        assert_eq!(one.after(4, None), (vec![], vec![Kind::CannotSend]));
     }
 
     #[test]

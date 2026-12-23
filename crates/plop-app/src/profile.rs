@@ -107,6 +107,12 @@ impl Profile {
         self.data.join("logs")
     }
 
+    /// Where pasted pictures are until they're sent.
+    pub fn pasted(&self) -> PathBuf {
+        let folder = self.data.join("pasted");
+        std::path::absolute(&folder).unwrap_or(folder)
+    }
+
     /// Folders received files can't go to.
     pub fn own_folders(&self) -> Vec<PathBuf> {
         let mut own = vec![self.data.clone(), self.settings.clone()];

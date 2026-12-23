@@ -350,7 +350,11 @@ impl Render for Ask {
             .into_any_element(),
             Some(Asking::SignOut) => question(
                 "Sign out of Plop?",
-                "Nothing arrives on this PC until you sign in again. Files you already received stay where they are.",
+                if self.plop.read(cx).outbox.has_draft() {
+                    "What you wrote but didn't send is discarded. Nothing arrives on this PC until you sign in again. Files you already received stay where they are."
+                } else {
+                    "Nothing arrives on this PC until you sign in again. Files you already received stay where they are."
+                },
             )
             .child(self.buttons(
                 "Cancel",

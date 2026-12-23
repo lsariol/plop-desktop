@@ -1,13 +1,16 @@
 //! What to show for the engine's state: which words, and what can be done about it.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use plop_core::{
     Account, ComparisonEnd, Connection, Device, Direction, Id, Problem, ProblemKind, SignedOut,
     Snapshot, Transfer, TransferFile, TransferState, Trouble,
 };
 
-use crate::text::{count, list, plain, show, size};
+use jiff::tz::TimeZone;
+
+use crate::text::{count, list, plain, shorten, show, size, until};
 
 /// Files listed on a card before "and 4 more".
 const FILES_SHOWN: usize = 4;
@@ -15,6 +18,9 @@ const FILES_SHOWN: usize = 4;
 const FOLDED: (usize, usize) = (6, 420);
 /// And after it. Laying out a longer one would hold up everything else.
 const UNFOLDED: (usize, usize) = (200, 10_000);
+
+/// Characters of a name where a whole one could be in the way.
+pub const SHORT_NAME: usize = 32;
 
 /// Which part of Plop the window shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,15 +72,19 @@ pub enum Offer {
     OpenFolder,
     TryAgain,
     Decline,
+    Cancel,
+    SendAgain,
 }
 
-/// A received transfer as the list shows it.
+/// A transfer as the lists show it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     pub id: Id,
     /// The file, how many there are, or that it's a message.
     pub name: String,
-    pub from: String,
+    /// `From iPhone` or `To iPhone`.
+    pub peer: String,
+    pub tags: Vec<String>,
     pub at: i64,
     /// As much of the message as there's room for.
     pub text: Option<String>,
@@ -90,12 +100,12 @@ pub struct Card {
     pub state: (Tone, String),
     /// What the state means, if there's more to know.
     pub why: Option<String>,
-    /// From 0 to 1 while it's arriving.
+    /// From 0 to 1 while it moves.
     pub progress: Option<f32>,
     pub offers: Vec<Offer>,
 }
 
-/// What arrived, newest first. Transfers this PC sent aren't in it.
+/// What arrived, newest first.
 pub fn received(snapshot: &Snapshot, unfolded: &HashSet<Id>) -> Vec<Card> {
     let incoming = |t: &&Transfer| t.direction == Direction::Incoming;
     snapshot
@@ -104,6 +114,70 @@ pub fn received(snapshot: &Snapshot, unfolded: &HashSet<Id>) -> Vec<Card> {
         .filter(incoming)
         .map(|t| card(t, unfolded.contains(&t.id)))
         .collect()
+}
+
+/// What this PC sent: first what's still on its way, then the rest, each newest first. `pasted` is
+/// where Plop keeps pasted pictures, which it removes once they're sent.
+pub fn sent(
+    snapshot: &Snapshot,
+    unfolded: &HashSet<Id>,
+    pasted: &Path,
+    now: i64,
+    zone: &TimeZone,
+) -> Vec<Card> {
+    let outgoing = snapshot
+        .transfers
+        .iter()
+        .filter(|t| t.direction == Direction::Outgoing);
+    let (under_way, over): (Vec<_>, Vec<_>) = outgoing.partition(|t| !t.state.is_finished());
+    under_way
+        .into_iter()
+        .chain(over)
+        .map(|t| {
+            let mut card = card(t, unfolded.contains(&t.id));
+            card.offers = sent_offers(t, snapshot, pasted);
+            if t.state == TransferState::Sent && t.trouble.is_none() {
+                card.why = Some(waiting_words(t, now, zone));
+            }
+            card
+        })
+        .collect()
+}
+
+fn sent_offers(transfer: &Transfer, snapshot: &Snapshot, pasted: &Path) -> Vec<Offer> {
+    let mut offers = Vec::new();
+    let paths = || transfer.files.iter().map(|f| f.path.as_deref());
+    let is_kept = |path: Option<&Path>| path.is_some_and(|path| !path.starts_with(pasted));
+    if !transfer.state.is_finished() {
+        if transfer.trouble.as_ref().is_some_and(needs_person) {
+            offers.push(Offer::TryAgain);
+        }
+        offers.push(Offer::Cancel);
+    } else {
+        let mut devices = snapshot.devices.iter();
+        let is_there = devices.any(|d| d.id == transfer.peer && d.is_destination());
+        if is_there && paths().all(is_kept) {
+            offers.push(Offer::SendAgain);
+        }
+    }
+    if paths().any(is_kept) {
+        offers.push(Offer::OpenFolder);
+    }
+    offers
+}
+
+/// The other device's name, short enough for a sentence.
+fn peer_name(transfer: &Transfer) -> String {
+    shorten(&plain(&transfer.peer_name), SHORT_NAME)
+}
+
+/// What a transfer that left this PC still waits for.
+fn waiting_words(transfer: &Transfer, now: i64, zone: &TimeZone) -> String {
+    let name = peer_name(transfer);
+    match transfer.expires_at.and_then(|at| until(at, now, zone)) {
+        Some(until) => format!("{name} hasn't picked it up yet. The server keeps it {until}."),
+        None => format!("{name} hasn't picked it up yet."),
+    }
 }
 
 fn card(transfer: &Transfer, unfolded: bool) -> Card {
@@ -149,7 +223,11 @@ fn card(transfer: &Transfer, unfolded: bool) -> Card {
     Card {
         id: transfer.id,
         name,
-        from: plain(&transfer.peer_name),
+        peer: match transfer.direction {
+            Direction::Incoming => format!("From {}", peer_name(transfer)),
+            Direction::Outgoing => format!("To {}", peer_name(transfer)),
+        },
+        tags: transfer.tags.iter().map(|tag| plain(tag)).collect(),
         at: transfer.finished_at.unwrap_or(transfer.added_at),
         is_cut: folded == Some(false) && shown.as_ref().is_some_and(|s| s.is_cut),
         text: shown.map(|s| s.text),
@@ -164,7 +242,7 @@ fn card(transfer: &Transfer, unfolded: bool) -> Card {
         bytes: transfer.total_bytes,
         state: state(transfer),
         why: why(transfer),
-        progress: arriving.then(|| fraction(transfer)),
+        progress: (arriving && transfer.state != TransferState::Sent).then(|| fraction(transfer)),
         offers,
     }
 }
@@ -194,27 +272,92 @@ fn state(transfer: &Transfer) -> (Tone, String) {
     let (tone, words) = match transfer.state {
         TransferState::Delivered => (Tone::Good, "Delivered"),
         TransferState::Receiving if transfer.total_bytes > 0 => {
-            let percent = (fraction(transfer) * 100.0).floor();
-            return (Tone::Calm, format!("{percent:.0}%"));
+            return (Tone::Calm, percent(transfer));
         }
         TransferState::Receiving => (Tone::Calm, "Receiving"),
         TransferState::Saving => (Tone::Calm, "Saving"),
-        TransferState::Sending | TransferState::Sent => (Tone::Calm, "On its way"),
+        TransferState::Sending if transfer.total_bytes == 0 => (Tone::Calm, "Sending"),
+        TransferState::Sending if transfer.done_bytes == 0 => (Tone::Calm, "Preparing"),
+        TransferState::Sending => return (Tone::Calm, percent(transfer)),
+        TransferState::Sent => (Tone::Calm, "Waiting"),
         TransferState::Declined => (Tone::Calm, "Turned down"),
         TransferState::Canceled => (Tone::Calm, "Canceled"),
         TransferState::Expired => (Tone::Calm, "Expired"),
+        TransferState::Failed if transfer.direction == Direction::Outgoing => {
+            (Tone::Bad, "Didn't send")
+        }
         TransferState::Failed => (Tone::Bad, "Didn't arrive"),
     };
     (tone, words.to_owned())
 }
 
+/// Never 100% before it's done.
+fn percent(transfer: &Transfer) -> String {
+    format!("{:.0}%", (fraction(transfer) * 100.0).floor())
+}
+
 fn why(transfer: &Transfer) -> Option<String> {
+    if transfer.direction == Direction::Outgoing {
+        return sent_why(transfer);
+    }
     match transfer.state {
         TransferState::Canceled => Some("The sender canceled this.".to_owned()),
         TransferState::Expired => Some("This waited too long. Send it again.".to_owned()),
         TransferState::Failed => Some(failure_words(transfer.reason.as_deref())),
         state if state.is_finished() => None,
         _ => transfer.trouble.as_ref().map(trouble_words),
+    }
+}
+
+fn sent_why(transfer: &Transfer) -> Option<String> {
+    let name = peer_name(transfer);
+    match transfer.state {
+        TransferState::Declined => Some(format!("{name} turned it down.")),
+        TransferState::Expired | TransferState::Failed => Some(unsent_words(transfer)),
+        state if state.is_finished() => None,
+        _ => match transfer.trouble.as_ref()? {
+            Trouble::FileMissing { path } => Some(format!(
+                "{} isn't there any more. Put it back, or cancel this.",
+                file_name(path)
+            )),
+            trouble => Some(trouble_words(trouble)),
+        },
+    }
+}
+
+/// Why something this PC sent never got there.
+pub fn unsent_words(transfer: &Transfer) -> String {
+    let name = peer_name(transfer);
+    if transfer.state == TransferState::Expired {
+        return format!("{name} didn't pick it up in time. Send it again.");
+    }
+    match transfer.reason.as_deref() {
+        Some("destination_revoked") => {
+            format!("{name} was removed from your account before it arrived.")
+        }
+        Some("sender_revoked") => {
+            "This PC was removed from the account before it arrived.".to_owned()
+        }
+        Some("destination_offline") => format!(
+            "{name} was offline, and your server doesn't keep anything for it. Open Plop on it, then send it again."
+        ),
+        Some("file_changed") => {
+            "A file changed while it was being sent. Send it again once it stays the same."
+                .to_owned()
+        }
+        Some("too_large") => {
+            "That's more than your account allows in one send. Send it in parts.".to_owned()
+        }
+        Some("signed_out") => {
+            "This PC was signed out before it was sent. Send it again.".to_owned()
+        }
+        Some("content_lost" | "chunks_lost") => {
+            "The server lost part of this. Send it again.".to_owned()
+        }
+        Some("digest_mismatch" | "bad_content") => {
+            "Part of this was damaged on the way. Send it again.".to_owned()
+        }
+        _ => "This couldn't be sent. Send it again.".to_owned(),
     }
 }
 
@@ -335,13 +478,18 @@ pub fn standing(snapshot: &Snapshot, set_up: bool) -> Standing {
     if snapshot.database_problem.is_some() {
         return attention("can't save what arrives");
     }
-    let stuck = snapshot.transfers.iter().any(|t| {
-        t.direction == Direction::Incoming
-            && !t.state.is_finished()
-            && t.trouble.as_ref().is_some_and(needs_person)
-    });
-    if stuck {
+    let is_stuck = |direction| {
+        snapshot.transfers.iter().any(|t| {
+            t.direction == direction
+                && !t.state.is_finished()
+                && t.trouble.as_ref().is_some_and(needs_person)
+        })
+    };
+    if is_stuck(Direction::Incoming) {
         return attention("something can't arrive");
+    }
+    if is_stuck(Direction::Outgoing) {
+        return attention("something can't be sent");
     }
     match snapshot.connection {
         Connection::Online => Standing::Connected,
@@ -359,6 +507,15 @@ pub fn is_transferring(snapshot: &Snapshot) -> bool {
     })
 }
 
+/// Whether a device can be reached now, in a word or two.
+pub fn presence(device: &Device) -> (Tone, &'static str) {
+    match (device.online, device.push) {
+        (true, _) => (Tone::Good, "Online"),
+        (false, true) => (Tone::Calm, "Asleep"),
+        (false, false) => (Tone::Calm, "Offline"),
+    }
+}
+
 pub fn device_kind(device: &Device) -> &'static str {
     match (device.kind.as_str(), device.platform.as_str()) {
         ("desktop", "windows") => "Windows PC",
@@ -373,12 +530,23 @@ pub fn device_kind(device: &Device) -> &'static str {
 
 /// A device's name, with its short code when another device has the same one.
 pub fn device_name(snapshot: &Snapshot, id: &Id) -> String {
+    name_of(snapshot, id, usize::MAX)
+}
+
+/// The same for a list or a sentence, which a long name would make hard to read.
+pub fn short_device_name(snapshot: &Snapshot, id: &Id) -> String {
+    name_of(snapshot, id, SHORT_NAME)
+}
+
+fn name_of(snapshot: &Snapshot, id: &Id, longest: usize) -> String {
     let Some(device) = snapshot.devices.iter().find(|d| d.id == *id) else {
         return format!("a removed device ({})", id.short());
     };
     let name = plain(&device.name);
     let has_double = |d: &Device| d.id != *id && plain(&d.name) == name;
-    if snapshot.devices.iter().any(has_double) {
+    let has_double = snapshot.devices.iter().any(has_double);
+    let name = shorten(&name, longest);
+    if has_double {
         format!("{name} ({})", id.short())
     } else {
         name
@@ -640,6 +808,88 @@ pub mod tests {
         assert_eq!(shown.state, (Tone::Warning, "Low storage".into()));
         assert!(shown.why.unwrap().contains("10 MB"));
         assert_eq!(shown.offers, [Offer::TryAgain, Offer::Decline]);
+    }
+
+    fn outgoing(number: u8, state: TransferState) -> Transfer {
+        let mut transfer = arrived(number, None, &["a.jpg"]);
+        transfer.direction = Direction::Outgoing;
+        transfer.peer = id(2);
+        transfer.state = state;
+        transfer.folder = None;
+        transfer.files[0].path = Some(r"C:\Pictures\a.jpg".into());
+        transfer
+    }
+
+    #[test]
+    fn what_was_sent_shows_its_true_state() {
+        let shown = |change: &dyn Fn(&mut Transfer)| {
+            let mut transfer = outgoing(1, TransferState::Sending);
+            transfer.done_bytes = 0;
+            change(&mut transfer);
+            let mut snapshot = ready();
+            snapshot.transfers = vec![transfer];
+            let pasted = Path::new(r"C:\Plop\pasted");
+            let mut cards = sent(&snapshot, &HashSet::new(), pasted, 0, &TimeZone::UTC);
+            cards.pop().unwrap()
+        };
+        let preparing = shown(&|_| {});
+        assert_eq!(preparing.peer, "To iPhone");
+        assert_eq!(preparing.state, (Tone::Calm, "Preparing".into()));
+        assert_eq!(preparing.offers, [Offer::Cancel, Offer::OpenFolder]);
+        assert_eq!(shown(&|t| t.done_bytes = 1024).state.1, "50%");
+
+        let waiting = shown(&|t| {
+            t.state = TransferState::Sent;
+            t.expires_at = Some(86_400);
+        });
+        assert_eq!(waiting.state.1, "Waiting");
+        assert_eq!(
+            waiting.why.as_deref(),
+            Some("iPhone hasn't picked it up yet. The server keeps it until tomorrow, 00:00.")
+        );
+        assert_eq!(waiting.progress, None);
+        // The server says it's delivered, but the phone's receipt doesn't.
+        let unproven = shown(&|t| {
+            t.state = TransferState::Sent;
+            t.trouble = Some(Trouble::UnverifiedReceipt);
+        });
+        assert_eq!(unproven.state.1, "Waiting");
+
+        let failed = shown(&|t| {
+            t.state = TransferState::Failed;
+            t.reason = Some("file_changed".into());
+        });
+        assert_eq!(failed.state, (Tone::Bad, "Didn't send".into()));
+        assert!(failed.why.unwrap().contains("changed while"));
+        assert_eq!(failed.offers, [Offer::SendAgain, Offer::OpenFolder]);
+
+        let delivered = |change: &dyn Fn(&mut Transfer)| {
+            shown(&|t| {
+                t.state = TransferState::Delivered;
+                change(t);
+            })
+        };
+        assert_eq!(delivered(&|_| {}).state, (Tone::Good, "Delivered".into()));
+        // Nobody to send it to any more, and nothing to send any more.
+        assert_eq!(delivered(&|t| t.peer = id(77)).offers, [Offer::OpenFolder]);
+        let pasted = |t: &mut Transfer| t.files[0].path = Some(r"C:\Plop\pasted\1.png".into());
+        assert_eq!(delivered(&pasted).offers, []);
+    }
+
+    #[test]
+    fn what_is_under_way_comes_first() {
+        let mut snapshot = ready();
+        snapshot.transfers = vec![
+            outgoing(1, TransferState::Delivered),
+            arrived(2, None, &["b.jpg"]),
+            outgoing(3, TransferState::Sent),
+            outgoing(4, TransferState::Failed),
+            outgoing(5, TransferState::Sending),
+        ];
+        let cards = sent(&snapshot, &HashSet::new(), Path::new(""), 0, &TimeZone::UTC);
+        let ids: Vec<Id> = cards.iter().map(|card| card.id).collect();
+        assert_eq!(ids, [3, 5, 1, 4].map(id));
+        assert_eq!(received(&snapshot, &HashSet::new()).len(), 1);
     }
 
     #[test]

@@ -5,13 +5,16 @@ mod alarms;
 mod app;
 #[cfg(debug_assertions)]
 mod demo;
+mod drafts;
 mod engine;
 mod health;
 mod notices;
+mod outbox;
 mod palette;
 mod preferences;
 mod present;
 mod profile;
+mod quick;
 mod removal;
 mod text;
 mod theme;
@@ -212,6 +215,7 @@ fn run(profile: Rc<Profile>, args: &[String], is_demo: bool) {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             gpui_component::init(cx);
+            ui::bind_keys(cx);
             theme::load_font(cx);
             theme::refresh(cx);
             let (sender, asks) = unbounded();
@@ -225,7 +229,6 @@ fn run(profile: Rc<Profile>, args: &[String], is_demo: bool) {
                 #[cfg(debug_assertions)]
                 if is_demo {
                     crate::demo::start(scene.as_deref(), plop, cx);
-                    plop.open(None, cx);
                     return;
                 }
                 let _ = scene;
@@ -234,6 +237,7 @@ fn run(profile: Rc<Profile>, args: &[String], is_demo: bool) {
                     plop.open(None, cx);
                 }
                 plop.start_engine(cx);
+                plop.follow_shortcut(cx);
                 plop.look_after_itself(cx);
             });
         });

@@ -11,6 +11,7 @@ const OFFLINE: u16 = 2;
 const ATTENTION: u16 = 3;
 
 pub const OPEN: &str = "open";
+pub const QUICK_SEND: &str = "quick-send";
 pub const RECEIVED_FILES: &str = "received-files";
 pub const SETTINGS: &str = "settings";
 pub const INSTALL: &str = "install";
@@ -24,6 +25,7 @@ pub fn look(standing: &Standing, update: &Update) -> Look {
     };
     let mut menu = vec![
         Entry::Command(OPEN, "Open Plop".into()),
+        Entry::Command(QUICK_SEND, "Quick Send".into()),
         Entry::Command(RECEIVED_FILES, "Open received files".into()),
         Entry::Command(SETTINGS, "Settings".into()),
         Entry::Line,
