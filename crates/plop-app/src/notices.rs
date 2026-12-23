@@ -229,18 +229,6 @@ pub fn link(transfer: &Transfer) -> Option<String> {
     shown.pop().filter(|_| shown.is_empty())
 }
 
-/// Said the first time the window is closed while Plop keeps running.
-pub fn still_running() -> Toast {
-    toast(
-        NEWS,
-        "tray".into(),
-        "Plop is still running".into(),
-        "Things keep arriving. To quit, right-click Plop's icon beside the clock.".into(),
-        Click::Received,
-        &[("Change this", Click::Settings)],
-    )
-}
-
 /// The arrivals that share a notification.
 #[derive(Default)]
 pub struct Arrivals {

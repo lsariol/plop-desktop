@@ -732,17 +732,10 @@ impl Plop {
             maximized,
         };
         let quits = self.preferences.on_close == OnClose::Quit;
-        let tell = !quits && !self.preferences.told_about_tray;
-        self.change(cx, |p| {
-            p.window = Some(placement);
-            p.told_about_tray |= tell;
-        });
+        self.change(cx, |p| p.window = Some(placement));
         if quits {
             self.ask_to_quit(cx);
             return false;
-        }
-        if tell {
-            self.show(notices::still_running());
         }
         true
     }
