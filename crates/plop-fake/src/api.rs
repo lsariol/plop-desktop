@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::error::{Refusal, refuse};
-use crate::state::{Account, Device, DeviceState, NewTransfer, Pairing, Session, Tell};
+use crate::state::{Account, Device, DeviceState, NewTransfer, Pairing, Session, State, Tell};
 use crate::{Fake, INVITE, Verdict};
 
 type Answer = Result<Json<Value>, Refusal>;
@@ -347,7 +347,10 @@ async fn change_password(
 }
 
 async fn account(Shared(fake): Shared<Arc<Fake>>, who: Trusted) -> Answer {
-    let mut state = fake.state();
+    describe_account(&mut fake.state(), &who)
+}
+
+fn describe_account(state: &mut State, who: &Trusted) -> Answer {
     let (policy, is_older) = (state.policy.describe(), state.is_older);
     let account = state.account(&who.account);
     let mut answer = json!({
@@ -365,22 +368,27 @@ async fn account(Shared(fake): Shared<Arc<Fake>>, who: Trusted) -> Answer {
 
 #[derive(Deserialize)]
 struct AccountChange {
-    default_destination: Option<Id>,
+    /// None when it's left out, which is refused.
+    #[serde(default, deserialize_with = "even_null")]
+    default_destination: Option<Option<Id>>,
 }
 
 async fn change_account(
     Shared(fake): Shared<Arc<Fake>>,
     who: Trusted,
     Json(change): Json<AccountChange>,
-) -> Result<StatusCode, Refusal> {
+) -> Answer {
     let mut state = fake.state();
     if state.is_older {
         return refuse(405, "invalid_request");
     }
-    state.check_default(&who.account, change.default_destination)?;
-    state.account(&who.account).default_destination = change.default_destination;
+    let Some(to) = change.default_destination else {
+        return refuse(400, "invalid_request");
+    };
+    state.check_default(&who.account, to)?;
+    state.account(&who.account).default_destination = to;
     state.tell_trusted(&who.account, &json!({"type": "account"}));
-    Ok(StatusCode::NO_CONTENT)
+    describe_account(&mut state, &who)
 }
 
 // Devices

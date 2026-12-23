@@ -262,9 +262,10 @@ impl State {
     /// Checks what a device or the account wants as its default.
     pub fn check_default(&mut self, account: &Id, to: Option<Id>) -> Result<(), Refusal> {
         let Some(to) = to else { return Ok(()) };
-        match self.account(account).devices.get(&to) {
-            Some(device) if device.state == DeviceState::Trusted => Ok(()),
-            Some(_) => refuse(400, "invalid_request"),
+        match self.account(account).devices.get(&to).map(|d| d.state) {
+            Some(DeviceState::Trusted) => Ok(()),
+            Some(DeviceState::Pending) => refuse(409, "wrong_state"),
+            Some(DeviceState::Revoked) => refuse(409, "destination_revoked"),
             None => refuse(404, "not_found"),
         }
     }
@@ -395,7 +396,7 @@ impl State {
         };
         match destination.state {
             DeviceState::Trusted => {}
-            DeviceState::Pending => return refuse(403, "not_trusted"),
+            DeviceState::Pending => return refuse(409, "wrong_state"),
             DeviceState::Revoked => return refuse(409, "destination_revoked"),
         }
         if destination.keys.key_no != new.key_no {
