@@ -128,6 +128,9 @@ pub fn obstacle(draft: &Draft, snapshot: &Snapshot) -> Option<String> {
     if let Some(file) = draft.files.iter().find(unusable) {
         let name = shorten(&file_name(&file.path), SHORT_NAME);
         return Some(match file.found {
+            Found::Forbidden => format!(
+                "Windows doesn't let Plop read {name}. Change its permissions in File Explorer, or remove it here."
+            ),
             Found::Unreadable => {
                 format!("Plop can't read {name}. Check that you can open it, or remove it here.")
             }

@@ -133,9 +133,10 @@ fn obstacle(direction: Direction, trouble: &Trouble) -> Option<Kind> {
         Trouble::FolderMissing { .. } => Some(Kind::FolderMissing),
         Trouble::FolderForbidden { .. } => Some(Kind::FolderForbidden),
         Trouble::FileLocked { .. } => Some(Kind::FileLocked),
-        Trouble::FileMissing { .. } | Trouble::UntrustedSender | Trouble::Other { .. } => {
-            Some(Kind::Stuck)
-        }
+        Trouble::FileMissing { .. }
+        | Trouble::FileForbidden { .. }
+        | Trouble::UntrustedSender
+        | Trouble::Other { .. } => Some(Kind::Stuck),
         Trouble::Offline
         | Trouble::ServerBusy
         | Trouble::QuotaFull
@@ -158,9 +159,12 @@ struct Obstacle {
 }
 
 impl Obstacle {
-    /// Another program uses a file, which usually is over soon.
+    /// Another program uses a file, or a virus scanner holds it, which usually is over soon.
     fn may_pass(&self) -> bool {
-        matches!(self.trouble, Trouble::FileLocked { .. })
+        matches!(
+            self.trouble,
+            Trouble::FileLocked { .. } | Trouble::FileForbidden { .. }
+        )
     }
 
     fn alarm(&self) -> Alarm {

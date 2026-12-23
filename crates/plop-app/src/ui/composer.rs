@@ -224,7 +224,9 @@ impl Composer {
         let detail = match file.found {
             Found::File { size } => soft(text::size(size), cx),
             Found::NotLooked => soft("", cx),
-            Found::Unreadable => soft("Can't be read", cx).text_color(color(cx.colors().error)),
+            Found::Forbidden | Found::Unreadable => {
+                soft("Can't be read", cx).text_color(color(cx.colors().error))
+            }
             Found::Gone | Found::Folder => {
                 soft("Not there any more", cx).text_color(color(cx.colors().error))
             }

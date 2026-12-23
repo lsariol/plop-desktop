@@ -50,6 +50,8 @@ pub enum Found {
     },
     Folder,
     Gone,
+    /// Windows doesn't let Plop read it.
+    Forbidden,
     /// Such as a network drive that doesn't answer.
     Unreadable,
 }
@@ -58,14 +60,19 @@ pub enum Found {
 pub fn look(paths: Vec<PathBuf>) -> Vec<Attached> {
     let look_at = |path: PathBuf| {
         let path = std::path::absolute(&path).unwrap_or(path);
-        let found = match std::fs::metadata(&path) {
-            Ok(found) if found.is_file() => Found::File { size: found.len() },
-            Ok(_) => Found::Folder,
-            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                Found::Gone
+        let look = || {
+            let found = std::fs::metadata(&path)?;
+            if !found.is_file() {
+                return Ok(Found::Folder);
             }
-            Err(_) => Found::Unreadable,
+            plop_core::check_readable(&path, &found)?;
+            Ok(Found::File { size: found.len() })
         };
+        let found = look().unwrap_or_else(|e: io::Error| match e.kind() {
+            ErrorKind::NotFound | ErrorKind::NotADirectory => Found::Gone,
+            ErrorKind::PermissionDenied => Found::Forbidden,
+            _ => Found::Unreadable,
+        });
         Attached { path, found }
     };
     paths.into_iter().map(look_at).collect()
@@ -99,6 +106,9 @@ impl Draft {
                 }
                 Found::Folder => "Folders can't be sent. Choose the files in them.".to_owned(),
                 Found::Gone => format!("{name} isn't there any more."),
+                Found::Forbidden => format!(
+                    "Windows doesn't let Plop read {name}. Change its permissions in File Explorer, or choose another file."
+                ),
                 Found::Unreadable => {
                     format!("Plop can't read {name}. Check that you can open it.")
                 }

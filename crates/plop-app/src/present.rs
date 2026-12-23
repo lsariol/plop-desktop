@@ -263,6 +263,7 @@ fn state(transfer: &Transfer) -> (Tone, String) {
             Trouble::FolderMissing { .. } => "Folder missing",
             Trouble::FolderForbidden { .. } => "No access",
             Trouble::FileMissing { .. } => "File missing",
+            Trouble::FileForbidden { .. } => "No access",
             Trouble::UntrustedSender => "Not opened",
             Trouble::Other { .. } => "Stuck",
             _ => return (Tone::Calm, "Waiting".to_owned()),
@@ -382,6 +383,7 @@ pub fn needs_person(trouble: &Trouble) -> bool {
         | Trouble::FolderMissing { .. }
         | Trouble::FolderForbidden { .. }
         | Trouble::FileMissing { .. }
+        | Trouble::FileForbidden { .. }
         | Trouble::UntrustedSender
         | Trouble::Other { .. } => true,
         Trouble::Offline
@@ -416,6 +418,10 @@ pub fn trouble_words(trouble: &Trouble) -> String {
             file_name(path)
         ),
         Trouble::FileMissing { path } => format!("{} isn't there any more.", file_name(path)),
+        Trouble::FileForbidden { path } => format!(
+            "Windows doesn't let Plop read {}. Change its permissions in File Explorer, or cancel this.",
+            file_name(path)
+        ),
         Trouble::UntrustedSender => {
             "This came from a device you haven't approved, so Plop didn't open it.".to_owned()
         }
