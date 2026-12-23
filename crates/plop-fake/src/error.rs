@@ -9,6 +9,7 @@ pub(crate) struct Refusal {
     status: u16,
     code: String,
     retry_after: Option<u64>,
+    keep_received: bool,
 }
 
 impl Refusal {
@@ -17,6 +18,15 @@ impl Refusal {
             status,
             code: code.to_owned(),
             retry_after: None,
+            keep_received: false,
+        }
+    }
+
+    /// What a removed device is told, and whether to keep what it received.
+    pub fn revoked(keep_received: bool) -> Self {
+        Self {
+            keep_received,
+            ..Self::new(403, "device_revoked")
         }
     }
 
@@ -34,7 +44,10 @@ impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).expect("written in this crate");
         let message = format!("The fake server says {}.", self.code);
-        let body = json!({"error": {"code": self.code, "message": message}});
+        let mut body = json!({"error": {"code": self.code, "message": message}});
+        if self.keep_received {
+            body["error"]["keep_received"] = true.into();
+        }
         let mut response = (status, Json(body)).into_response();
         if let Some(seconds) = self.retry_after {
             response.headers_mut().insert("retry-after", seconds.into());

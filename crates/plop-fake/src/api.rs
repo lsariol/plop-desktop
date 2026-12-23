@@ -181,10 +181,12 @@ impl FromRequestParts<Arc<Fake>> for Registered {
         let Some(device) = device else {
             return refuse(403, "not_trusted");
         };
-        let state = fake.state().account(&account).devices[&device].state;
-        if state == DeviceState::Revoked {
-            return refuse(403, "device_revoked");
+        let mut state = fake.state();
+        let known = &state.account(&account).devices[&device];
+        if known.state == DeviceState::Revoked {
+            return Err(Refusal::revoked(known.keep_received));
         }
+        let state = known.state;
         Ok(Self {
             account,
             device,
@@ -323,9 +325,16 @@ async fn challenge(Shared(fake): Shared<Arc<Fake>>, caller: Caller) -> Answer {
     })))
 }
 
-async fn log_out(Shared(fake): Shared<Arc<Fake>>, caller: Caller) -> StatusCode {
-    fake.state().sessions.remove(&caller.token);
-    StatusCode::NO_CONTENT
+async fn log_out(Shared(fake): Shared<Arc<Fake>>, caller: Caller) -> Result<StatusCode, Refusal> {
+    let mut state = fake.state();
+    if let Some(device) = caller.session.device {
+        let known = &state.account(&caller.session.account).devices[&device];
+        if known.state == DeviceState::Revoked {
+            return Err(Refusal::revoked(known.keep_received));
+        }
+    }
+    state.sessions.remove(&caller.token);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -425,7 +434,9 @@ async fn register_device(
     let mut state = fake.state();
     let known = state.account(&account);
     let device_state = match known.devices.get(&id) {
-        Some(known) if known.state == DeviceState::Revoked => return refuse(403, "device_revoked"),
+        Some(known) if known.state == DeviceState::Revoked => {
+            return Err(Refusal::revoked(known.keep_received));
+        }
         Some(known) if known.state == DeviceState::Trusted => DeviceState::Trusted,
         _ if known
             .devices
@@ -451,6 +462,7 @@ async fn register_device(
         last_seen_at: None,
         default_destination,
         push,
+        keep_received: false,
     };
     known.devices.insert(id, device);
     let token = encode_b64(&plop_protocol::random::<32>());
@@ -580,6 +592,8 @@ async fn put_keys(
 #[derive(Deserialize)]
 struct Statements {
     statements: Vec<Statement>,
+    #[serde(default)]
+    keep_received: bool,
 }
 
 async fn post_statements(
@@ -587,7 +601,8 @@ async fn post_statements(
     who: Trusted,
     Json(new): Json<Statements>,
 ) -> Result<StatusCode, Refusal> {
-    fake.state().add_statements(who.account, new.statements)?;
+    fake.state()
+        .add_statements(who.account, new.statements, new.keep_received)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -691,7 +706,7 @@ async fn post_step(
     if !step["approval"].is_null() {
         let approval = serde_json::from_value(step["approval"].clone());
         let approval = approval.map_err(|_| Refusal::new(400, "invalid_request"))?;
-        state.add_statements(who.account, vec![approval])?;
+        state.add_statements(who.account, vec![approval], false)?;
     }
     let event = json!({"type": "pairing", "step": name});
     state.tell(&joining, event.clone());

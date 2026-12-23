@@ -214,6 +214,7 @@ impl FakeServer {
             last_seen_at: None,
             default_destination: None,
             push: false,
+            keep_received: false,
         };
         self.fake
             .state()
@@ -242,7 +243,10 @@ impl FakeServer {
     }
 
     pub fn add_statements(&self, account: &Id, statements: Vec<Statement>) {
-        let added = self.fake.state().add_statements(*account, statements);
+        let added = self
+            .fake
+            .state()
+            .add_statements(*account, statements, false);
         added.expect("the statements are valid");
     }
 

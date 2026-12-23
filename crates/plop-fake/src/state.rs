@@ -33,6 +33,8 @@ pub(crate) struct Device {
     pub default_destination: Option<Id>,
     /// Whether it can be woken while it's offline.
     pub push: bool,
+    /// Whether it's told to keep what it received, once it's removed.
+    pub keep_received: bool,
 }
 
 pub(crate) struct Account {
@@ -297,15 +299,33 @@ impl State {
         was_default
     }
 
-    /// Stores statements, and does what they say.
-    pub fn add_statements(&mut self, account: Id, new: Vec<Statement>) -> Result<(), Refusal> {
+    /// Stores statements, and does what they say. The devices this removes are told to keep what
+    /// they received, or not to.
+    pub fn add_statements(
+        &mut self,
+        account: Id,
+        new: Vec<Statement>,
+        keep_received: bool,
+    ) -> Result<(), Refusal> {
         if new.iter().any(|s| s.verify(&account).is_err()) {
             return refuse(400, "invalid_signature");
         }
+        let keep_received = keep_received && !self.is_older;
         for statement in new {
             let known = self.account(&account);
             let subject = statement.subject;
             let revokes = statement.kind == StatementKind::Revocation;
+            let is_first = !known
+                .statements
+                .iter()
+                .any(|s| s.kind == StatementKind::Revocation && s.subject == subject);
+            if revokes
+                && is_first
+                && statement.by != subject
+                && let Some(device) = known.devices.get_mut(&subject)
+            {
+                device.keep_received = keep_received;
+            }
             if !known.statements.contains(&statement) {
                 known.statements.push(statement);
             }
