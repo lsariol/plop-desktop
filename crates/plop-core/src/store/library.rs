@@ -405,6 +405,19 @@ impl Store {
     /// Removes the records of finished transfers, keeping only what's needed to never receive them
     /// again. Returns those it removed.
     pub fn forget(&self, items: &[Id]) -> Result<Vec<Id>> {
+        self.forget_if_before(items, None)
+    }
+
+    /// The same for what `items_before` found, except what has changed since: a favorite stays.
+    pub fn forget_old(&self, items: &[Id], moment: i64) -> Result<Vec<Id>> {
+        self.forget_if_before(items, Some(moment))
+    }
+
+    fn forget_if_before(&self, items: &[Id], moment: Option<i64>) -> Result<Vec<Id>> {
+        let remember = "INSERT INTO forgotten SELECT id, direction, account, peer, key_no,
+                manifest_hash, state, reason, CASE WHEN NOT settled THEN root END, settled, ?2
+             FROM transfers WHERE id = ?1 AND finished_at IS NOT NULL AND NOT damaged AND (?3 IS NULL
+                OR added_at < ?3 AND finished_at < ?3 AND NOT favorite AND settled)";
         let mut gone = Vec::new();
         for (n, some) in items.chunks(FORGOTTEN_AT_ONCE).enumerate() {
             if n > 0 {
@@ -413,15 +426,10 @@ impl Store {
             let mut db = self.db();
             let change = db.transaction()?;
             for id in some {
-                let kept = change
-                    .prepare_cached(
-                        "INSERT INTO forgotten SELECT id, direction, account, peer, key_no,
-                            manifest_hash, state, reason, CASE WHEN NOT settled THEN root END,
-                            settled, ?2
-                         FROM transfers WHERE id = ?1 AND finished_at IS NOT NULL
-                            AND NOT damaged",
-                    )?
-                    .execute(params![blob(id), now()])?;
+                let kept =
+                    change
+                        .prepare_cached(remember)?
+                        .execute(params![blob(id), now(), moment])?;
                 if kept == 0 {
                     continue;
                 }

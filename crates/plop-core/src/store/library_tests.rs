@@ -549,7 +549,14 @@ fn whats_under_way_or_dear_isnt_forgotten_by_age() {
     set_time(&store, &open, 100);
     let db = "UPDATE transfers SET finished_at = NULL WHERE id = ?1";
     store.db().execute(db, [blob(&open)]).unwrap();
-    assert_eq!(store.items_before(200).unwrap(), [old]);
+    let found = store.items_before(200).unwrap();
+    assert_eq!(found, [old]);
+    // What was done to it since it was looked up counts.
+    store.set_favorite(&found, true).unwrap();
+    assert_eq!(store.forget_old(&found, 200).unwrap(), []);
+    store.set_favorite(&found, false).unwrap();
+    assert_eq!(store.forget_old(&[young], 200).unwrap(), []);
+    assert_eq!(store.forget_old(&found, 200).unwrap(), [old]);
     assert_eq!(store.forget(&[open]).unwrap(), [], "whoever asks");
 }
 

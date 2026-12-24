@@ -362,8 +362,9 @@ fn forget_old(core: &Core) -> Result<()> {
     let Some(days) = core.library_keeps() else {
         return Ok(());
     };
-    let old = core.store.items_before(now() - i64::from(days) * DAY)?;
-    let forgotten = core.store.forget(&old)?;
+    let moment = now() - i64::from(days) * DAY;
+    let old = core.store.items_before(moment)?;
+    let forgotten = core.store.forget_old(&old, moment)?;
     if !forgotten.is_empty() {
         tracing::info!(items = forgotten.len(), "forgot items older than wanted");
         clear_traces(core);
