@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::error::{Refusal, refuse};
+use crate::tags::Tags;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceState {
@@ -45,6 +46,7 @@ pub(crate) struct Account {
     pub devices: BTreeMap<Id, Device>,
     pub statements: Vec<Statement>,
     pub default_destination: Option<Id>,
+    pub tags: Tags,
 }
 
 #[derive(Clone)]
@@ -182,6 +184,7 @@ pub(crate) struct State {
     pub policy: Policy,
     /// Answers as a server did before there were default destinations, waking and kept Inboxes.
     pub is_older: bool,
+    pub has_no_tags: bool,
 }
 
 impl Transfer {
@@ -238,6 +241,18 @@ impl State {
         if let Some((_, socket)) = self.sockets.get(device) {
             let _ = socket.send(Tell::Event(event));
         }
+    }
+
+    /// Changes the tags, and tells every device if that did something.
+    pub fn change_tags(&mut self, account: &Id, changes: &[Value]) -> Option<Value> {
+        let tags = &mut self.account(account).tags;
+        let before = tags.revision;
+        let answer = tags.change(changes)?;
+        let revision = tags.revision;
+        if revision != before {
+            self.tell_trusted(account, &json!({"type": "tags", "revision": revision}));
+        }
+        Some(answer)
     }
 
     pub fn tell_trusted(&self, account: &Id, event: &Value) {

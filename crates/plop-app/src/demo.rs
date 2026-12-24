@@ -614,6 +614,7 @@ fn signed_out(why: Option<SignedOut>) -> Snapshot {
         sending: Sending::default(),
         settings: Settings {
             receive_folder: r"C:\Users\Sam\Documents\Plop".into(),
+            library_keeps: None,
         },
         database_problem: None,
     }

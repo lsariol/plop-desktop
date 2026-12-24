@@ -19,7 +19,13 @@
 //! something new, and `Register`, whose invite may be used up.
 //!
 //! **Idle.** With nothing being transferred there are no events and no timers, only the server's
-//! heartbeat. A transfer nobody has signed for yet is asked about now and then. Times are in seconds since 1970, UTC.
+//! heartbeat. A transfer nobody has signed for yet is asked about now and then, and the library is
+//! looked at every few hours if it has a limit. Times are in seconds since 1970, UTC.
+//!
+//! **The library** isn't in the snapshot: an interface reads it page by page with the engine's own
+//! functions, and again when [`Event::Library`] or [`Event::Tags`] says so.
+
+mod library;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -28,6 +34,8 @@ use plop_protocol::limits::DEFAULT_CHUNK_SIZE;
 use plop_protocol::{Id, SEAL_OVERHEAD};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
+
+pub use library::*;
 
 /// Finished transfers of each direction kept in a snapshot. The database keeps them all.
 pub const RECENT_TRANSFERS: usize = 50;
@@ -160,6 +168,67 @@ pub enum Command {
     SetReceiveFolder {
         folder: PathBuf,
     },
+
+    /// Puts tags on items and takes others off them.
+    SetTags {
+        items: Vec<Id>,
+        add: Vec<Id>,
+        remove: Vec<Id>,
+    },
+    SetFavorite {
+        items: Vec<Id>,
+        on: bool,
+    },
+    /// Says that someone looked at items, or marks them to be looked at. A send is always read.
+    SetRead {
+        items: Vec<Id>,
+        on: bool,
+    },
+    /// Removes items from the library, and leaves their files where they are. Answers with those
+    /// still under way, which stay.
+    Forget {
+        items: Vec<Id>,
+    },
+    /// Moves the files Plop saved to the Recycle Bin, then forgets the items. The files of a send
+    /// are the person's own and stay. Answers with what couldn't be moved, whose items stay.
+    DeleteFiles {
+        items: Vec<Id>,
+    },
+    /// Says where a file is that was moved or renamed.
+    Locate {
+        item: Id,
+        position: u32,
+        path: PathBuf,
+    },
+    /// Makes a tag. Answers with the one that has the name already, if there is one.
+    CreateTag {
+        name: String,
+        color: Option<TagColor>,
+    },
+    /// Changes a tag on every device. A name that another tag has is refused with
+    /// `ProblemKind::TagExists`, to be offered as merging instead.
+    ChangeTag {
+        tag: Id,
+        change: TagChange,
+    },
+    /// Puts `into` on everything that has `tag`, which is then gone. It can't be undone.
+    MergeTags {
+        tag: Id,
+        into: Id,
+    },
+    /// Takes a tag off everything, on every device. It can't be undone.
+    DeleteTag {
+        tag: Id,
+    },
+    /// Writes every record of the library to a file as JSON. The files themselves aren't in it.
+    ExportLibrary {
+        path: PathBuf,
+    },
+    /// Forgets items older than so many days, now and from then on. Favorites and all files stay.
+    /// None keeps everything.
+    SetLibraryKeeps {
+        days: Option<u32>,
+    },
 }
 
 /// Why a command failed, for the interface to show or act on.
@@ -182,6 +251,8 @@ pub enum ProblemKind {
     TooOld,
     /// The request itself can't be done, as the message says.
     Refused,
+    /// Another tag has that name: this one. Offer to merge them.
+    TagExists(Id),
     /// Something on this PC failed: the disk, the database or Credential Manager.
     Local,
 }
@@ -194,6 +265,13 @@ pub enum Reply {
     /// The transfer is recorded and will be sent, even if Plop restarts.
     Sending(Id),
     WouldLose(Vec<LostDevice>),
+    /// What `Forget` and `DeleteFiles` didn't touch. Empty when everything went.
+    LeftAlone(Vec<LeftAlone>),
+    /// The tag that was made, or had the name already.
+    Tag(Id),
+    Exported {
+        items: u64,
+    },
 }
 
 /// A device that would no longer be trusted, and who approved it.
@@ -247,7 +325,7 @@ pub struct Snapshot {
     pub database_problem: Option<String>,
 }
 
-/// A change. All but the last three replace the snapshot's field of the same name.
+/// A change. All but the last five replace the snapshot's field of the same name.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
@@ -276,6 +354,10 @@ pub enum Event {
         transfer: Id,
         done_bytes: u64,
     },
+    /// Items of the library changed. Those that are gone leave the snapshot's transfers too.
+    Library(LibraryChange),
+    /// The tags changed, or how many items have them.
+    Tags,
     /// Something to tell the person. It changes nothing in the snapshot.
     Notice(Notice),
 }
@@ -329,6 +411,17 @@ pub enum Notice {
         name: Option<String>,
         /// Seconds since 1970.
         at: i64,
+    },
+    /// Another device gave the name to its own tag first, so this one has its old name again.
+    /// Offer to merge `tag` into `existing`.
+    TagNotRenamed {
+        tag: Id,
+        name: String,
+        existing: Id,
+    },
+    /// The account has no room for a new tag. It stays on this PC until there is.
+    TagsFull {
+        name: String,
     },
 }
 
@@ -484,6 +577,8 @@ pub struct Comparison {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     pub receive_folder: PathBuf,
+    /// How many days the library keeps an item. None means forever.
+    pub library_keeps: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -626,7 +721,8 @@ impl Snapshot {
                     known.done_bytes = *done_bytes;
                 }
             }
-            Event::Notice(_) => {}
+            Event::Library(change) => self.transfers.retain(|t| !change.gone.contains(&t.id)),
+            Event::Tags | Event::Notice(_) => {}
         }
     }
 
@@ -699,6 +795,7 @@ mod tests {
             sending: Sending::default(),
             settings: Settings {
                 receive_folder: "C:\\Plop".into(),
+                library_keeps: None,
             },
             database_problem: None,
         }

@@ -11,6 +11,7 @@ plop-protocol.workspace = true
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+icu_normalizer = "2"
 jiff = { version = "1.1", features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true

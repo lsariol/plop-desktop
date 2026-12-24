@@ -26,7 +26,7 @@ use crate::view::{Notice, TransferState, Trouble};
 
 /// Holds a folder for each Plop, with one in it for each transfer that isn't complete.
 const PARTIAL: &str = ".plop-partial";
-const MESSAGE: &str = "message.txt";
+pub(crate) const MESSAGE: &str = "message.txt";
 /// Left free on the drive, so receiving never fills it to the last byte.
 const SPARE_SPACE: u64 = 32 << 20;
 
@@ -542,11 +542,33 @@ fn saved(core: &Core, id: &Id) -> Result<(), Stop> {
 /// A folder of its own for each delivery, by the day and time it arrived here.
 fn delivery_folder(root: &Path, id: &Id) -> PathBuf {
     let now = jiff::ZonedDateTime::now();
-    let name = format!("{}-{}", now.strftime("%H%M%S"), hex(&id.0[..3]));
+    let name = format!("{}-{}", now.strftime("%H%M%S"), short_name(id));
     root.join(now.strftime("%Y").to_string())
         .join(now.strftime("%m").to_string())
         .join(now.strftime("%d").to_string())
         .join(name)
+}
+
+fn short_name(id: &Id) -> String {
+    hex(&id.0[..3])
+}
+
+/// Whether a folder's name is the one `delivery_folder` gave this transfer.
+pub(crate) fn is_delivery_folder(name: &str, id: &Id) -> bool {
+    let name = without_number(name);
+    let Some((time, rest)) = name.split_once('-') else {
+        return false;
+    };
+    time.len() == 6 && time.bytes().all(|b| b.is_ascii_digit()) && rest == short_name(id)
+}
+
+/// The name without the " (n)" that `free_folder` may have added.
+pub(crate) fn without_number(name: &str) -> &str {
+    let number = |rest: &str| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    match name.strip_suffix(')').and_then(|n| n.rsplit_once(" (")) {
+        Some((name, n)) if number(n) => name,
+        _ => name,
+    }
 }
 
 /// The folder, or "folder (2)" and so on if there is one already.

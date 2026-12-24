@@ -1,6 +1,7 @@
 //! Signing in and out, and the session in between.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,7 +26,7 @@ use crate::transfers::Transfers;
 use crate::view::{
     Account, Connection, Event, LostDevice, Notice, Private, Sending, SignedIn, SignedOut,
 };
-use crate::{devices, pairing, partial};
+use crate::{devices, library, pairing, partial};
 
 const ACCOUNT: &str = "account";
 const SIGNED_OUT: &str = "signed_out";
@@ -77,6 +78,7 @@ pub(crate) struct Session {
     pub refreshing: tokio::sync::Mutex<()>,
     /// The same for what the server says about the account.
     refreshing_account: tokio::sync::Mutex<()>,
+    has_tags: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -126,6 +128,11 @@ impl Session {
     /// Whether the server lets this device do more than wait.
     pub fn is_trusted(&self) -> bool {
         *lock(&self.trusted)
+    }
+
+    /// Whether the server said it keeps the account's tags.
+    pub fn has_tags(&self) -> bool {
+        self.has_tags.load(Ordering::Relaxed)
     }
 
     pub fn set_online(&self, core: &Core, device: Id, online: bool) {
@@ -274,6 +281,7 @@ fn start_session(
         upload_slots: Arc::new(Semaphore::new(UPLOADS)),
         refreshing: tokio::sync::Mutex::default(),
         refreshing_account: tokio::sync::Mutex::default(),
+        has_tags: AtomicBool::new(false),
         tasks: Mutex::default(),
     });
     devices::recompute(core, &session)?;
@@ -282,6 +290,7 @@ fn start_session(
     core.emit(Event::Account(session.view()));
     *lock(&session.tasks) = vec![
         tokio::spawn(events::work(core.clone(), session.clone())),
+        tokio::spawn(events::keep_tags(core.clone(), session.clone())),
         tokio::spawn(events::stay_connected(core.clone(), session.clone())),
     ];
     Ok(session)
@@ -350,6 +359,11 @@ pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
     let _refreshing = session.refreshing_account.lock().await;
     let found = session.api.account().await?;
     let features = session.api.features().await?;
+    let has_tags = features.iter().any(|f| f == "tags");
+    session.has_tags.store(has_tags, Ordering::Relaxed);
+    if has_tags {
+        session.work.tags();
+    }
     let sending = Sending {
         needs_online: found.policy.is_relay(),
         most_bytes: found.policy.most_bytes(),
@@ -670,6 +684,7 @@ fn end(core: &Arc<Core>, why: Option<SignedOut>) -> Result<()> {
 fn forget_keys(core: &Arc<Core>) -> Result<()> {
     core.vault.forget_keys()?;
     core.store.forget_account()?;
+    library::clear_traces(core);
     partial::sweep(core);
     core.store.unset(PASSWORD_SEEN)?;
     core.store.unset(SENDING)?;

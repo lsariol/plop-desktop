@@ -4,12 +4,16 @@
 mod api;
 mod error;
 mod state;
+mod tags;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::Bytes as Body;
+use axum::http::HeaderValue;
+use jiff::fmt::rfc2822::DateTimePrinter;
+use jiff::{SignedDuration, Timestamp};
 use plop_protocol::{Bytes, Id, Identity, KeyStatement, Signature, Statement, StatementKind};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -17,6 +21,7 @@ use tokio::task::JoinHandle;
 
 use state::{Device, State, Tell};
 pub use state::{DeviceState, NewTransfer, Policy};
+pub use tags::Tag;
 
 /// The invite code that makes a new account.
 pub const INVITE: &str = "invite";
@@ -57,6 +62,7 @@ pub(crate) struct Fake {
     uploads: AtomicUsize,
     number: AtomicU64,
     heartbeat: Duration,
+    clock: Mutex<Option<i64>>,
 }
 
 impl FakeServer {
@@ -80,6 +86,7 @@ impl FakeServer {
             uploads: AtomicUsize::new(0),
             number: AtomicU64::new(0),
             heartbeat: Duration::from_secs(30),
+            clock: Mutex::new(Some(0)),
         });
         let router = api::router(fake.clone());
         let task = tokio::spawn(async move {
@@ -103,7 +110,52 @@ impl FakeServer {
 
     /// Answers as a server did before there were default destinations, waking and kept Inboxes.
     pub fn be_older(&self) {
-        self.fake.state().is_older = true;
+        let mut state = self.fake.state();
+        (state.is_older, state.has_no_tags) = (true, true);
+    }
+
+    /// Whether it keeps the accounts' tags, as servers do since protocol revision 3.
+    pub fn keep_tags(&self, on: bool) {
+        self.fake.state().has_no_tags = !on;
+    }
+
+    /// Every tag of an account, also those that are gone, in the order of their last change.
+    pub fn tags(&self, account: &Id) -> Vec<Tag> {
+        self.fake.state().account(account).tags.list.clone()
+    }
+
+    /// Changes tags as another device would. Returns the results.
+    pub fn change_tags(&self, account: &Id, changes: &[Value]) -> Vec<Value> {
+        let answer = self.fake.state().change_tags(account, changes);
+        let mut answer = answer.expect("between 1 and 100 changes");
+        let results = answer["results"].take();
+        results.as_array().expect("a list").clone()
+    }
+
+    pub fn allow_tags(&self, account: &Id, most: usize) {
+        self.fake.state().account(account).tags.most = most;
+    }
+
+    /// Forgets the tags that are gone, as the server does after 180 days.
+    pub fn forget_gone_tags(&self, account: &Id) {
+        self.fake.state().account(account).tags.forget_gone();
+    }
+
+    /// Forgets what changed when, so every device is given the whole list next.
+    pub fn forget_changes(&self, account: &Id) {
+        self.fake.state().account(account).tags.forget_changes();
+    }
+
+    /// Loses every tag, as when an old backup is restored.
+    pub fn lose_tags(&self, account: &Id) {
+        self.fake.state().account(account).tags = Default::default();
+    }
+
+    /// Makes a backup of the tags. Call what it returns to go back to it.
+    pub fn back_up_tags(&self, account: &Id) -> impl FnOnce() + use<> {
+        let (fake, account) = (self.fake.clone(), *account);
+        let backup = fake.state().account(&account).tags.clone();
+        move || fake.state().account(&account).tags = backup
     }
 
     /// Lets a device be woken while it's offline.
@@ -136,6 +188,12 @@ impl FakeServer {
     /// Changes each step of an introduction as it's handed out.
     pub fn alter_steps(&self, alter: impl FnMut(&mut Value) + Send + 'static) {
         *self.fake.alter_steps.lock().unwrap() = Some(Box::new(alter));
+    }
+
+    /// Makes the server's clock differ from this PC's by so many seconds. Without, its answers have
+    /// no date that can be read.
+    pub fn set_clock(&self, ahead: Option<i64>) {
+        *self.fake.clock.lock().unwrap() = ahead;
     }
 
     /// Every request so far.
@@ -337,6 +395,18 @@ impl Drop for FakeServer {
 }
 
 impl Fake {
+    /// What the server says the time is.
+    fn date(&self) -> HeaderValue {
+        let ahead = *self.clock.lock().unwrap();
+        let date = ahead.map(|ahead| {
+            let at = Timestamp::now() + SignedDuration::from_secs(ahead);
+            DateTimePrinter::new().timestamp_to_rfc9110_string(&at)
+        });
+        let date = date.map(|date| date.expect("a year with four digits"));
+        let date = date.unwrap_or("no date".into());
+        HeaderValue::from_str(&date).expect("a date is plain text")
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.expire_overdue();

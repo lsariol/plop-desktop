@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use plop_protocol::Id;
+use plop_protocol::limits::MAX_TAGS;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -17,7 +18,7 @@ use crate::engine::{Backoff, Core, lock};
 use crate::error::{Error, Result, disk_words};
 use crate::events::retry_after;
 use crate::view::{Direction, Event, Notice, TransferState, Trouble};
-use crate::{receive, send};
+use crate::{receive, send, tags};
 
 /// How often a transfer may be looked at again at once, before waiting in between.
 const LOOKS_AT_ONCE: u32 = 5;
@@ -392,12 +393,22 @@ pub(crate) fn changed(
     id: Id,
     state: ServerState,
 ) -> Result<()> {
-    if session.transfers.is_running(&id) {
+    if session.transfers.is_running(&id) || core.store.is_damaged(&id)? {
         return Ok(());
     }
     let direction = match core.store.transfer(&id)? {
-        None if state.is_final() => return Ok(()),
-        None => Direction::Incoming,
+        None => match core.store.forgotten(&id)? {
+            // It's never received again, but the server may still have to hear how it ended.
+            Some(known)
+                if known.settled
+                    && (known.direction == Direction::Outgoing || state.is_final()) =>
+            {
+                return Ok(());
+            }
+            Some(known) => known.direction,
+            None if state.is_final() => return Ok(()),
+            None => Direction::Incoming,
+        },
         Some(known) => {
             let undelivered = known.view.state != TransferState::Delivered;
             let more_to_do = match known.view.direction {
@@ -436,6 +447,8 @@ pub(crate) async fn send(
         .await
         .expect("preparing a transfer doesn't panic")?;
     core.show(&id)?;
+    core.show_tags()?;
+    tags::hand_in(core);
     Transfers::start(core, &session, id, Direction::Outgoing);
     Ok(id)
 }
@@ -447,7 +460,7 @@ pub(crate) async fn send_again(core: &Arc<Core>, transfer: Id) -> Result<Id> {
         core,
         known.view.peer,
         known.view.text,
-        known.view.tags,
+        known.view.tags.into_iter().take(MAX_TAGS).collect(),
         files.collect(),
     )
     .await

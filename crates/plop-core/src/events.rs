@@ -20,7 +20,7 @@ use crate::engine::{Backoff, Core, lock};
 use crate::error::{Error, Result};
 use crate::store::now;
 use crate::view::{Connection, Event, SignedOut};
-use crate::{devices, pairing, transfers};
+use crate::{devices, pairing, tags, transfers};
 
 /// Far more than any event needs.
 const MAX_MESSAGE: usize = 256 << 10;
@@ -32,6 +32,9 @@ pub(crate) struct Work {
     wake: Notify,
     /// The server can be reached again, so there's no use in waiting before the next try.
     connected: Notify,
+    /// The same two for the tags, which nothing else waits for.
+    tags: Notify,
+    tags_connected: Notify,
 }
 
 #[derive(Default)]
@@ -55,6 +58,7 @@ impl Work {
             (p.devices, p.pairing, p.account, p.all_transfers) = (true, true, true, true);
         });
         self.connected.notify_one();
+        self.tags_connected.notify_one();
     }
 
     pub fn devices(&self) {
@@ -63,6 +67,10 @@ impl Work {
 
     pub fn transfer(&self, id: Id, state: ServerState) {
         self.add(|p| p.transfers.push((id, state)));
+    }
+
+    pub fn tags(&self) {
+        self.tags.notify_one();
     }
 
     pub fn pairing(&self) {
@@ -85,6 +93,33 @@ pub(crate) async fn work(core: Arc<Core>, session: Arc<Session>) {
             tokio::select! {
                 () = tokio::time::sleep(backoff.next()) => {}
                 () = session.work.connected.notified() => {}
+            }
+        }
+        backoff.reset();
+    }
+}
+
+/// Lines up the tags with the server whenever either has news, for as long as the session lasts.
+/// It's on its own, so that no trouble with them holds up a transfer.
+pub(crate) async fn keep_tags(core: Arc<Core>, session: Arc<Session>) {
+    let mut backoff = Backoff::new(&core.options.timing);
+    loop {
+        session.work.tags.notified().await;
+        // Asking about the account says whether the server keeps any, and then leads here again.
+        if !session.has_tags() {
+            continue;
+        }
+        while let Err(error) = tags::sync(&core, &session).await {
+            if session.ended_by(&core, &error) {
+                return;
+            }
+            tracing::warn!(err = %error.for_log(), "couldn't line up the tags");
+            core.heed(&error);
+            // What the server asked for counts even when it was reached anew.
+            tokio::time::sleep(retry_after(&error).unwrap_or_default()).await;
+            tokio::select! {
+                () = tokio::time::sleep(backoff.next()) => {}
+                () = session.work.tags_connected.notified() => {}
             }
         }
         backoff.reset();
@@ -287,6 +322,9 @@ enum ServerEvent {
     Pairing,
     PairingRequest,
     Account,
+    Tags {
+        revision: i64,
+    },
     Closing,
     #[serde(other)]
     Other,
@@ -294,7 +332,10 @@ enum ServerEvent {
 
 fn heed(core: &Core, session: &Session, event: ServerEvent) {
     match event {
-        ServerEvent::Hello => session.work.everything(),
+        ServerEvent::Hello => {
+            session.work.everything();
+            core.connected.notify_one();
+        }
         ServerEvent::Transfer { id, state } => {
             // A running transfer hears at once; the rest is looked up.
             if !session.transfers.hint(&id, Some(state)) {
@@ -307,6 +348,12 @@ fn heed(core: &Core, session: &Session, event: ServerEvent) {
         }
         ServerEvent::Pairing | ServerEvent::PairingRequest => session.work.pairing(),
         ServerEvent::Account => session.work.add(|p| p.account = true),
+        ServerEvent::Tags { revision } => {
+            // This device's own changes come back as events too.
+            if tags::is_news(core, revision) {
+                session.work.tags();
+            }
+        }
         ServerEvent::Closing | ServerEvent::Other => {}
     }
 }

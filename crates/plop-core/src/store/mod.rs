@@ -1,7 +1,18 @@
-//! The database: devices, statements, transfers and settings.
+//! The database: devices, statements, transfers, settings, and what the library adds to them.
 
+mod copies;
+mod library;
+#[cfg(test)]
+mod library_tests;
+mod tags;
+#[cfg(test)]
+mod upgrade_tests;
+
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use plop_protocol::{ContentKey, Fixed, Hash, Id, KeyStatement, Manifest, Signature, Statement};
 use rusqlite::types::Type;
@@ -11,15 +22,35 @@ use serde::de::DeserializeOwned;
 
 use crate::api::{Capabilities, DeviceRecord, DeviceState};
 use crate::error::{Error, Result};
+use crate::kinds;
 use crate::view::{Direction, RECENT_TRANSFERS, Transfer, TransferFile, TransferState, Trouble};
 
+pub(crate) use library::{Ended, Saved};
+
+/// What SQL can't work out of a migration. It follows in the same transaction.
+type Rest = fn(&Connection) -> Result<()>;
+
 /// Applied in order, once each. One that was released never changes.
-const MIGRATIONS: [&str; 2] = [
-    include_str!("001_initial.sql"),
-    include_str!("002_sending.sql"),
+const MIGRATIONS: [(&str, Rest); 3] = [
+    (include_str!("001_initial.sql"), nothing_more),
+    (include_str!("002_sending.sql"), nothing_more),
+    (include_str!("003_library.sql"), library::upgrade),
 ];
 
-pub(crate) struct Store(Mutex<Connection>);
+fn nothing_more(_: &Connection) -> Result<()> {
+    Ok(())
+}
+
+/// How long a change waits for another program that uses the database.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+pub(crate) struct Store {
+    db: Mutex<Connection>,
+    /// None only for a database in memory.
+    file: Option<PathBuf>,
+    /// Something was forgotten that copies from before an upgrade still have.
+    copies_must_go: AtomicBool,
+}
 
 /// A device as this one knows it.
 #[derive(Clone, Debug)]
@@ -48,6 +79,23 @@ pub(crate) struct StoredTransfer {
     pub root: Option<PathBuf>,
     pub key_no: u64,
     pub manifest_hash: Hash,
+}
+
+impl StoredTransfer {
+    pub fn ended(&self) -> Ended {
+        Ended {
+            id: self.view.id,
+            direction: self.view.direction,
+            account: self.account,
+            peer: self.view.peer,
+            key_no: self.key_no,
+            manifest_hash: self.manifest_hash,
+            state: self.view.state,
+            reason: self.view.reason.clone(),
+            root: self.root.clone(),
+            settled: self.settled,
+        }
+    }
 }
 
 /// A transfer to be sent, sealed once so that asking the server again repeats the same bytes.
@@ -80,20 +128,56 @@ pub(crate) struct Unreadable<'a> {
     pub manifest_hash: Hash,
 }
 
+/// Removes every copy of a database that was made before an upgrade.
+pub(crate) fn remove_copies(database: &Path) -> Result<()> {
+    copies::remove_all(database)
+}
+
 pub(crate) fn now() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
 impl Store {
-    /// Opens the database, refusing one made by a newer version without touching it.
-    pub fn open(file: &Path) -> Result<Self> {
+    /// Opens the database, refusing one made by a newer version without touching it. One made by an
+    /// older version is copied before it's brought up to this one.
+    pub fn open(file: &Path, free_space: fn(&Path) -> io::Result<u64>) -> Result<Self> {
         if let Some(folder) = file.parent() {
             std::fs::create_dir_all(folder).map_err(Error::disk(folder))?;
         }
-        Self::prepare(Connection::open(file)?)
+        let mut db = Connection::open(file)?;
+        let version = Self::check(&db)?;
+        if version > 0 && version < MIGRATIONS.len() as i64 {
+            // The upgrade is one transaction, so it's safe without a copy too.
+            if let Err(error) = copies::make(&db, file, version, free_space) {
+                tracing::warn!(err = %error.for_log(), "upgrading the database without a copy");
+            }
+        }
+        Self::upgrade(&mut db, version)?;
+        let last = "SELECT max(forgotten_at) FROM forgotten";
+        let last: Option<i64> = db.query_row(last, [], |row| row.get(0))?;
+        let newest = copies::newest(file).unwrap_or_default();
+        // Plop was closed before it could remove them.
+        let must_go = last.is_some_and(|last| newest.is_some_and(|n| last > n.cast_signed()));
+        Ok(Self {
+            db: Mutex::new(db),
+            file: Some(file.to_owned()),
+            copies_must_go: must_go.into(),
+        })
     }
 
+    #[cfg(test)]
     fn prepare(mut db: Connection) -> Result<Self> {
+        let version = Self::check(&db)?;
+        Self::upgrade(&mut db, version)?;
+        Ok(Self {
+            db: Mutex::new(db),
+            file: None,
+            copies_must_go: false.into(),
+        })
+    }
+
+    /// Sets a database up for use, and returns its version.
+    fn check(db: &Connection) -> Result<i64> {
         let found: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let known = MIGRATIONS.len() as i64;
         if found > known {
@@ -104,21 +188,26 @@ impl Store {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
-             PRAGMA secure_delete = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA secure_delete = ON;",
         )?;
-        for (at, migration) in MIGRATIONS.iter().enumerate().skip(found as usize) {
+        db.busy_timeout(PATIENCE)?;
+        Ok(found)
+    }
+
+    fn upgrade(db: &mut Connection, found: i64) -> Result<()> {
+        for (at, (sql, rest)) in MIGRATIONS.iter().enumerate().skip(found as usize) {
             let change = db.transaction()?;
-            change.execute_batch(migration)?;
+            change.execute_batch(sql)?;
+            rest(&change)?;
             change.pragma_update(None, "user_version", at as i64 + 1)?;
             change.commit()?;
         }
-        Ok(Self(Mutex::new(db)))
+        Ok(())
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
         // A panic while holding the lock can't leave a transaction half done: it's rolled back.
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
@@ -274,10 +363,15 @@ impl Store {
     }
 
     /// Forgets whom to trust, when this device's place in the account is gone. Transfers that
-    /// weren't finished can't be any more; the history stays.
+    /// weren't finished can't be any more; the history and its tags stay.
     pub fn forget_account(&self) -> Result<()> {
         let mut db = self.db();
         let change = db.transaction()?;
+        tags::forget_list(&change)?;
+        change.execute(
+            "UPDATE forgotten SET settled = 1, root = NULL WHERE settled = 0",
+            [],
+        )?;
         change.execute_batch("DELETE FROM statements; DELETE FROM devices; DELETE FROM pieces;")?;
         change.execute(
             "UPDATE transfers SET settled = 1, trouble = NULL, content_key = NULL, sealed_key = NULL,
@@ -299,7 +393,21 @@ impl Store {
             [now()],
         )?;
         change.commit()?;
+        self.copies_must_go.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    // Copies from before an upgrade
+
+    pub fn has_copies(&self) -> bool {
+        let newest = self.file.as_deref().map(copies::newest);
+        newest.is_some_and(|newest| newest.is_ok_and(|newest| newest.is_some()))
+    }
+
+    /// Removes the copies nobody needs any more. The clock has to be right.
+    pub fn remove_old_copies(&self) -> Result<()> {
+        let file = self.file.as_deref();
+        file.map_or(Ok(()), |file| copies::remove_old(file, now()))
     }
 
     // Transfers
@@ -307,7 +415,11 @@ impl Store {
     pub fn add_transfer(&self, new: &NewTransfer<'_>) -> Result<()> {
         let mut db = self.db();
         let change = db.transaction()?;
-        insert_transfer(&change, new, now())?;
+        let at = now();
+        insert_transfer(&change, new, at)?;
+        let mut naming = tags::Naming::new(&change)?;
+        naming.put(&new.id, &new.manifest.tags, at)?;
+        naming.finish()?;
         change.commit()?;
         Ok(())
     }
@@ -319,8 +431,8 @@ impl Store {
         Ok(starts.cast_unsigned())
     }
 
-    /// Puts a new transfer in the place of an unfinished one. False if the person canceled that
-    /// one meanwhile.
+    /// Puts a new transfer in the place of an unfinished one, with what the person did to that one.
+    /// False if they canceled it meanwhile.
     pub fn replace_transfer(&self, old: &Id, new: &NewTransfer<'_>) -> Result<bool> {
         let mut db = self.db();
         let change = db.transaction()?;
@@ -338,6 +450,15 @@ impl Store {
         insert_transfer(&change, new, added_at)?;
         change.execute(
             "UPDATE history SET transfer = ?2 WHERE transfer = ?1",
+            params![blob(old), blob(&new.id)],
+        )?;
+        change.execute(
+            "UPDATE item_tags SET item = ?2 WHERE item = ?1",
+            params![blob(old), blob(&new.id)],
+        )?;
+        change.execute(
+            "UPDATE transfers SET favorite = (SELECT favorite FROM transfers WHERE id = ?1)
+             WHERE id = ?2",
             params![blob(old), blob(&new.id)],
         )?;
         for table in ["pieces", "files"] {
@@ -383,6 +504,7 @@ impl Store {
             return Ok(None);
         };
         found.view.files = files_of(&db, id)?;
+        found.view.tags = tags::names_of(&db, id)?;
         Ok(Some(found))
     }
 
@@ -390,11 +512,11 @@ impl Store {
     pub fn recent_transfers(&self) -> Result<Vec<Transfer>> {
         let db = self.db();
         let mut query = db.prepare(&format!(
-            "{SELECT_TRANSFER} WHERE finished_at IS NULL OR id IN
+            "{SELECT_TRANSFER} WHERE finished_at IS NULL AND NOT damaged OR id IN
                 (SELECT id FROM transfers WHERE finished_at IS NOT NULL AND direction = 'incoming'
-                 ORDER BY added_at DESC, rowid DESC LIMIT ?1) OR id IN
+                 AND NOT damaged ORDER BY added_at DESC, rowid DESC LIMIT ?1) OR id IN
                 (SELECT id FROM transfers WHERE finished_at IS NOT NULL AND direction = 'outgoing'
-                 ORDER BY added_at DESC, rowid DESC LIMIT ?1)
+                 AND NOT damaged ORDER BY added_at DESC, rowid DESC LIMIT ?1)
              ORDER BY added_at DESC, rowid DESC"
         ))?;
         let found: Vec<_> = query
@@ -403,16 +525,19 @@ impl Store {
         let mut transfers = Vec::with_capacity(found.len());
         for StoredTransfer { mut view, .. } in found {
             view.files = files_of(&db, &view.id)?;
+            view.tags = tags::names_of(&db, &view.id)?;
             transfers.push(view);
         }
         Ok(transfers)
     }
 
-    /// Transfers with something left to do, oldest first.
+    /// Transfers with something left to do, oldest first, then the forgotten ones among them.
     pub fn unsettled_transfers(&self) -> Result<Vec<(Id, Direction)>> {
         let db = self.db();
         let mut query = db.prepare(
-            "SELECT id, direction FROM transfers WHERE settled = 0 ORDER BY added_at, rowid",
+            "SELECT * FROM (SELECT id, direction FROM transfers
+                WHERE settled = 0 AND NOT damaged ORDER BY added_at, rowid)
+             UNION ALL SELECT id, direction FROM forgotten WHERE settled = 0",
         )?;
         let found = query
             .query_map([], |row| Ok((fixed(row, 0)?, text(row, 1)?)))?
@@ -481,7 +606,8 @@ impl Store {
         let change = db.transaction()?;
         let finished_at = to.is_finished().then(now);
         let changed = change.execute(
-            "UPDATE transfers SET state = ?2, reason = ?3, finished_at = ?4, trouble = NULL
+            "UPDATE transfers SET state = ?2, reason = ?3, finished_at = ?4, trouble = NULL,
+                unread = direction = 'incoming' AND ?2 = 'delivered'
              WHERE id = ?1 AND finished_at IS NULL AND (?5 IS NULL OR state = ?5)",
             params![
                 blob(id),
@@ -499,25 +625,40 @@ impl Store {
         Ok(true)
     }
 
-    /// A canceled, expired or failed transfer that was delivered after all.
+    /// A canceled, expired or failed transfer that was delivered after all. Nothing happens to one
+    /// that was forgotten.
     pub fn deliver_late(&self, id: &Id) -> Result<()> {
         let mut db = self.db();
         let change = db.transaction()?;
-        change.execute(
+        let changed = change.execute(
             "UPDATE transfers SET state = 'delivered', reason = NULL, trouble = NULL,
                 done_bytes = total_bytes, finished_at = ?2
              WHERE id = ?1",
             params![blob(id), now()],
         )?;
+        if changed == 0 {
+            return Ok(());
+        }
         add_history(&change, id, TransferState::Delivered, None)?;
         change.commit()?;
         Ok(())
     }
 
+    /// Whether something of a transfer from an earlier version can't be read. Nothing can be done
+    /// with it.
+    pub fn is_damaged(&self, id: &Id) -> Result<bool> {
+        let db = self.db();
+        let mut query = db.prepare_cached("SELECT 1 FROM transfers WHERE id = ?1 AND damaged")?;
+        Ok(query.exists([blob(id)])?)
+    }
+
     /// Every folder transfers were received in.
     pub fn roots(&self) -> Result<Vec<PathBuf>> {
         let db = self.db();
-        let mut query = db.prepare("SELECT DISTINCT root FROM transfers WHERE root IS NOT NULL")?;
+        let mut query = db.prepare(
+            "SELECT root FROM transfers WHERE root IS NOT NULL AND NOT damaged
+             UNION SELECT root FROM forgotten WHERE root IS NOT NULL",
+        )?;
         let found = query
             .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
             .collect::<Result<_, _>>()?;
@@ -532,6 +673,10 @@ impl Store {
             "UPDATE transfers SET settled = 1, trouble = NULL, content_key = NULL, sealed_key = NULL,
                 sealed_manifest = NULL, signature = NULL
              WHERE id = ?1",
+            [blob(id)],
+        )?;
+        change.execute(
+            "UPDATE forgotten SET settled = 1, root = NULL WHERE id = ?1",
             [blob(id)],
         )?;
         change.execute("DELETE FROM pieces WHERE transfer = ?1", [blob(id)])?;
@@ -580,10 +725,11 @@ impl Store {
         let change = db.transaction()?;
         for (position, name) in names.iter().enumerate() {
             change.execute(
-                "UPDATE files SET name = ?3 WHERE transfer = ?1 AND position = ?2",
-                params![blob(id), position as i64, name],
+                "UPDATE files SET name = ?3, format = ?4 WHERE transfer = ?1 AND position = ?2",
+                params![blob(id), position as i64, name, kinds::format(name)],
             )?;
         }
+        library::work_out_kinds(&change, id)?;
         change.commit()?;
         Ok(())
     }
@@ -674,8 +820,8 @@ impl Store {
 }
 
 const SELECT_TRANSFER: &str = "SELECT id, direction, account, peer, peer_name, state, reason,
-    trouble, settled, text, tags, total_bytes, done_bytes, added_at, finished_at, root, folder,
-    key_no, manifest_hash, expires_at FROM transfers";
+    trouble, settled, text, total_bytes, done_bytes, added_at, finished_at, root, folder, key_no,
+    manifest_hash, expires_at FROM transfers";
 
 fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
     let path = |at| {
@@ -694,21 +840,21 @@ fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
             reason: row.get(6)?,
             trouble: trouble.and_then(|t| serde_json::from_str(&t).ok()),
             text: row.get(9)?,
-            tags: json(row, 10)?,
+            tags: vec![],
             files: vec![],
-            total_bytes: row.get::<_, i64>(11)?.cast_unsigned(),
-            done_bytes: row.get::<_, i64>(12)?.cast_unsigned(),
+            total_bytes: row.get::<_, i64>(10)?.cast_unsigned(),
+            done_bytes: row.get::<_, i64>(11)?.cast_unsigned(),
             // Chosen before the files are there, so only a saved transfer shows it.
-            folder: path(16)?.filter(|_| state == TransferState::Delivered),
-            added_at: row.get(13)?,
-            finished_at: row.get(14)?,
-            expires_at: row.get(19)?,
+            folder: path(15)?.filter(|_| state == TransferState::Delivered),
+            added_at: row.get(12)?,
+            finished_at: row.get(13)?,
+            expires_at: row.get(18)?,
         },
         account: fixed(row, 2)?,
         settled: row.get(8)?,
-        root: path(15)?,
-        key_no: row.get::<_, i64>(17)?.cast_unsigned(),
-        manifest_hash: fixed(row, 18)?,
+        root: path(14)?,
+        key_no: row.get::<_, i64>(16)?.cast_unsigned(),
+        manifest_hash: fixed(row, 17)?,
     })
 }
 
@@ -768,8 +914,8 @@ fn insert_transfer(db: &Connection, new: &NewTransfer<'_>, added_at: i64) -> Res
     for (position, file) in new.manifest.files.iter().enumerate() {
         let path = new.outgoing.map(|(_, paths)| to_path(&paths[position]));
         db.execute(
-            "INSERT INTO files (transfer, position, name, size, media_type, modified_at, path)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO files (transfer, position, name, size, media_type, modified_at, path, format)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 blob(&new.id),
                 position as i64,
@@ -777,12 +923,13 @@ fn insert_transfer(db: &Connection, new: &NewTransfer<'_>, added_at: i64) -> Res
                 file.size.cast_signed(),
                 file.media_type,
                 file.modified_at,
-                path
+                path,
+                kinds::format(&file.name)
             ],
         )?;
     }
-    add_history(db, &new.id, state, None)?;
-    Ok(())
+    library::work_out_kinds(db, &new.id)?;
+    add_history(db, &new.id, state, None)
 }
 
 fn add_history(db: &Connection, id: &Id, state: TransferState, detail: Option<&str>) -> Result<()> {
@@ -853,10 +1000,10 @@ mod tests {
         drop(db);
         let before = std::fs::read(&file).unwrap();
         assert!(matches!(
-            Store::open(&file),
+            Store::open(&file, |_| Ok(u64::MAX)),
             Err(Error::NewerDatabase {
                 found: 99,
-                known: 2
+                known: 3
             })
         ));
         assert_eq!(std::fs::read(&file).unwrap(), before);
@@ -866,7 +1013,7 @@ mod tests {
     #[test]
     fn a_database_from_the_first_version_keeps_what_it_has() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(MIGRATIONS[0]).unwrap();
+        db.execute_batch(MIGRATIONS[0].0).unwrap();
         db.pragma_update(None, "user_version", 1).unwrap();
         db.execute(
             "INSERT INTO transfers (id, direction, account, peer, peer_name, state, tags,

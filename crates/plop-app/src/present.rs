@@ -766,6 +766,7 @@ pub mod tests {
             sending: Sending::default(),
             settings: Settings {
                 receive_folder: r"C:\Plop".into(),
+                library_keeps: None,
             },
             database_problem: None,
         }
