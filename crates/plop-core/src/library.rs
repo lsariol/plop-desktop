@@ -268,7 +268,7 @@ pub(crate) fn forget(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> {
 
 /// Moves what Plop saved to the Recycle Bin. An item is forgotten only once all of it is there.
 pub(crate) fn delete_files(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> {
-    let in_use = InUse::new(core.store.files_being_sent()?);
+    let mut in_use = InUse::default();
     let (mut left, mut has_traces) = (Vec::new(), false);
     for some in items.chunks(AT_ONCE) {
         let mut done = Vec::new();
@@ -276,6 +276,8 @@ pub(crate) fn delete_files(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> 
             let Some(saved) = core.store.saved(id)? else {
                 continue;
             };
+            // Anew for each, since a send may have been started meanwhile.
+            in_use.set(core.store.files_being_sent()?);
             let moved = match saved.is_finished {
                 true => move_to_bin(core, id, &saved, &in_use),
                 false => Err((None, NOT_OVER.to_owned())),

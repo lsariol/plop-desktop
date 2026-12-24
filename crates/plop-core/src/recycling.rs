@@ -25,16 +25,19 @@ const SOMETHING_ELSE: &str =
 const OLD_NOTE: &str = "An earlier version of Plop saved it, and its file isn't known. If you don't want to keep it, delete it in File Explorer, then remove the item.";
 
 /// The files that sends under way still have to read.
+#[derive(Default)]
 pub(crate) struct InUse {
     paths: Vec<PathBuf>,
     real: OnceCell<HashSet<PathBuf>>,
 }
 
 impl InUse {
-    pub fn new(paths: Vec<PathBuf>) -> Self {
-        Self {
-            paths,
-            real: OnceCell::new(),
+    pub fn set(&mut self, paths: Vec<PathBuf>) {
+        if paths != self.paths {
+            *self = Self {
+                paths,
+                real: OnceCell::new(),
+            };
         }
     }
 

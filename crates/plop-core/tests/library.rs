@@ -6,6 +6,8 @@ use std::fs;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use common::{CHUNK, Desk, Phone, noise, until};
 use plop_core::{
@@ -108,7 +110,7 @@ fn link(link: &Path, to: &Path) {
 fn record(desk: &mut Desk, sql: &str, values: &[&dyn rusqlite::ToSql]) {
     desk.stop();
     let db = rusqlite::Connection::open(desk.options.data_folder.join("plop.db")).unwrap();
-    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
     // As Plop itself does.
     db.execute_batch("PRAGMA secure_delete = ON").unwrap();
     db.execute(sql, values).unwrap();
@@ -569,6 +571,51 @@ async fn a_file_thats_being_sent_on_waits() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_file_waits_too_when_its_sent_on_while_others_are_deleted() {
+    static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
+    static MAY_GO_ON: AtomicBool = AtomicBool::new(false);
+    fn slow_bin(files: &[PathBuf]) -> Vec<io::Result<PathBuf>> {
+        HAS_BEGUN.store(true, Ordering::SeqCst);
+        while !MAY_GO_ON.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        bin(files)
+    }
+    let server = FakeServer::start().await;
+    let mut desk = Desk::with(|options| options.recycle = slow_bin);
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let (first, _) = receive(&phone, &mut desk, None, &[("a.txt", b"a")]).await;
+    let (second, folder) = receive(&phone, &mut desk, None, &[("b.txt", b"b")]).await;
+    server.judge(|request| match request.starts_with("PUT transfers/") {
+        true => Verdict::Refuse(503, "unavailable"),
+        false => Verdict::Pass,
+    });
+    let items = vec![first, second];
+    let deleting = desk.run(Command::DeleteFiles { items });
+    let sending = async {
+        until(|| HAS_BEGUN.load(Ordering::SeqCst)).await;
+        let (to, files) = (phone.id, vec![folder.join("b.txt")]);
+        let send = Command::Send {
+            to,
+            text: None,
+            tags: vec![],
+            files,
+        };
+        desk.run(send).await;
+        MAY_GO_ON.store(true, Ordering::SeqCst);
+    };
+    let (left, ()) = tokio::join!(deleting, sending);
+    let Reply::LeftAlone(left) = left else {
+        panic!("{left:?}")
+    };
+    assert_eq!(left.iter().map(|l| l.item).collect::<Vec<_>>(), [second]);
+    assert!(left[0].why.contains("still sending it"), "{}", left[0].why);
+    assert!(folder.join("b.txt").exists());
+    assert_eq!(recycled(&desk), ["a.txt"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_moved_file_can_be_shown_where_it_is_now() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
@@ -639,7 +686,7 @@ async fn old_items_are_forgotten_if_the_person_wants_that() {
         if all(&desk).await.len() == 1 {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(all(&desk).await[0].id, dear);
     desk.run(keeps(None)).await;
@@ -730,7 +777,7 @@ async fn nothing_is_forgotten_by_age_while_the_clock_may_be_wrong() {
     desk.stop();
     desk.start();
     desk.run(Command::SetLibraryKeeps { days: Some(8) }).await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(is_all_there(&desk).await, "offline");
     // Then it's done without being asked.
     server.stop_judging();
@@ -738,7 +785,7 @@ async fn nothing_is_forgotten_by_age_while_the_clock_may_be_wrong() {
         if all(&desk).await.is_empty() && !copy.exists() {
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     panic!("it's still there");
 }
@@ -777,7 +824,7 @@ async fn a_copy_from_before_an_upgrade_goes_once_something_is_forgotten() {
 
     // Also if Plop was closed before that.
     desk.stop();
-    let hour = std::time::Duration::from_secs(3600);
+    let hour = Duration::from_secs(3600);
     let made = |ago| {
         let file = fs::File::create(&copy).unwrap();
         file.set_modified(std::time::SystemTime::now() - ago)
