@@ -447,10 +447,14 @@ impl Plop {
         };
         let first = present::peer_name(sent);
         let name = present::short_device_name(snapshot, &to);
+        let is_paused = present::is_paused(sent);
         let work = move |plop: &Self, _: &App| {
             let answer = plop.run(Command::Redirect { transfer, to });
             async move {
                 match answer.await {
+                    Ok(_) if is_paused => {
+                        Ok((Tone::Calm, format!("It goes to {name} once you resume it.")))
+                    }
                     Ok(Reply::Sending(_)) => Ok((Tone::Good, format!("It goes to {name} now."))),
                     Ok(_) => {
                         let words = format!("It goes to {name} once this PC is connected again.");
@@ -530,7 +534,10 @@ impl Plop {
             _ => true,
         };
         match event {
-            Event::Everything(_) => self.spread(News::Everything, cx),
+            Event::Everything(_) => {
+                self.forget_removed_destination();
+                self.spread(News::Everything, cx);
+            }
             Event::Library(change) => self.spread(News::Library(change), cx),
             Event::Replaced { old, new } => {
                 let new = new.id;
@@ -542,6 +549,7 @@ impl Plop {
                 cx.emit(News::Replaced { old, new });
             }
             Event::Tags => self.spread(News::Tags, cx),
+            Event::Devices(_) => self.forget_removed_destination(),
             Event::Notice(notice) => self.notice(&notice, cx),
             Event::Invite(None) if ran_out => self.renew_invite(cx),
             Event::Connection(Connection::TooOld) if !matches!(self.update, Update::Ready(_)) => {
@@ -555,6 +563,17 @@ impl Plop {
         // Numbers that move twice a second would draw a page again that doesn't show them.
         if is_in_sight {
             cx.notify();
+        }
+    }
+
+    /// Nothing is sent to a device that was removed after it was chosen.
+    fn forget_removed_destination(&mut self) {
+        if let Some(Asking::Redirect { transfer, to }) = &self.asking
+            && let Some((sent, snapshot)) = self.on_way(transfer)
+            && !present::other_devices(sent, snapshot).any(|device| Some(device.id) == *to)
+        {
+            let transfer = *transfer;
+            self.asking = Some(Asking::Redirect { transfer, to: None });
         }
     }
 
@@ -1878,6 +1897,17 @@ pub(crate) mod tests {
             let told = trial.plop.read_with(cx, |plop, _| plop.message.clone());
             assert_eq!(told.unwrap().1, words);
         }
+        // It stays paused, wherever it goes.
+        trial.plop.update(cx, |plop, cx| {
+            let transfers = &mut plop.snapshot.as_mut().unwrap().transfers;
+            transfers[0].state = plop_core::TransferState::Sending;
+            transfers[0].stage = Some(plop_core::Stage::Paused);
+            plop.engine = Some(Rc::new(Answers(Ok(Reply::Sending(id(9))))));
+            plop.redirect(id(1), id(3), cx);
+        });
+        cx.run_until_parked();
+        let told = trial.plop.read_with(cx, |plop, _| plop.message.clone());
+        assert_eq!(told.unwrap().1, "It goes to Tablet once you resume it.");
     }
 
     #[gpui::test]

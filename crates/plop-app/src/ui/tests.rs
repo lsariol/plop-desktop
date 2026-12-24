@@ -1,6 +1,7 @@
 //! Draws every scene of the demo in windows that exist only in memory, or into picture files.
 
 mod library;
+mod way;
 
 use std::path::Path;
 use std::rc::Rc;
@@ -1089,7 +1090,8 @@ fn a_transfer_is_paused_and_goes_on_with_the_same_button(cx: &mut TestAppContext
 fn what_is_open_stays_open_when_it_goes_to_another_device(cx: &mut TestAppContext) {
     draw("details-waiting", USUAL, cx, |plop, cx| {
         let before = sending(plop, "Kitchen laptop", cx).unwrap();
-        press("tab tab tab tab enter", cx);
+        // Past "Back", the arrows and "Cancel".
+        press("tab tab tab tab tab enter", cx);
         let asking = plop.read_with(cx, |plop, _| plop.asking.clone());
         let transfer = before.id;
         assert_eq!(asking, Some(Asking::Redirect { transfer, to: None }));

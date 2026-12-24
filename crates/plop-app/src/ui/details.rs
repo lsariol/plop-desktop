@@ -15,8 +15,8 @@ use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use plop_core::{Command, Direction, Id, ItemDetails, ItemFile, Kind, Transfer, TransferState};
 
-use super::items::menu::{offer_words, take};
-use super::items::{card_of, number};
+use super::items::card_of;
+use super::items::menu::{offer_name, offer_words, take};
 use super::scroll::{reach, scroll};
 use super::shelf::MARGIN;
 use super::tagging::{Tagging, worn_by};
@@ -24,7 +24,7 @@ use super::widgets::{
     self, big, icon, main_button, plain_button, soft, state, steady_digits, strong,
     symbol_and_words, symbol_button, symbol_switch, text_button,
 };
-use crate::app::{Asking, News, Plop};
+use crate::app::{Asking, InSight, News, Plop};
 use crate::dates;
 use crate::library::{self, Face, details_of, transfer_of};
 use crate::pace;
@@ -141,6 +141,13 @@ impl Details {
                 News::Tags => {}
             }),
             cx.observe(&thumbnails, |_, _, cx| cx.notify()),
+            // What had the keyboard is gone, such as "Cancel" once it's over.
+            cx.on_focus_lost(window, |this, window, cx| {
+                let plop = this.plop.read(cx);
+                if plop.asking.is_none() && plop.in_sight == InSight::Thing(this.id) {
+                    this.focus.focus(window, cx);
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.look_for_files(cx);
@@ -496,28 +503,37 @@ impl Details {
             [file] if is_one => self.file_buttons(file, true, cx),
             _ => vec![],
         };
-        let offers = card.offers.iter().enumerate();
-        let offers = offers.filter(|(_, offer)| match offer {
+        let offers = card.offers.iter().filter(|offer| match offer {
             // A single file's own buttons know whether it's still there.
             Offer::ShowInFolder => !is_one,
             Offer::Copy(Part::Photos) => self.missing.is_empty(),
             _ => true,
         });
         let copied = self.plop.read(cx).copied;
-        buttons.extend(offers.map(|(n, offer)| {
+        buttons.extend(offers.map(|offer| {
             let words = match offer {
                 Offer::Copy(part) if copied == Some((id, *part)) => "Copied",
                 offer => offer_words(offer, card, files.len()),
             };
             let offer = offer.clone();
-            plain_button(("offer", n), words, cx)
-                .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
-                    // Pausing and going on share a button, so a double-click would do both.
-                    if click.click_count() > 1 && matches!(offer, Offer::Pause | Offer::Resume) {
-                        return;
-                    }
-                    this.plop.update(cx, |plop, cx| take(plop, id, &offer, cx));
-                }))
+            let name = offer_name(&offer);
+            let why_not = card.why_not_pause.filter(|_| offer == Offer::Pause);
+            let button = plain_button(name, words, cx).unless(why_not, words);
+            // Room for "Resume" too, so what's next to it stays where it is.
+            let button = match name {
+                "pause" => button.min_width(em(100.)),
+                _ => button,
+            };
+            let button = button.on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
+                // Pausing and going on share a button, so a double-click would do both.
+                if click.click_count() > 1 && matches!(offer, Offer::Pause | Offer::Resume) {
+                    return;
+                }
+                this.plop.update(cx, |plop, cx| take(plop, id, &offer, cx));
+            }));
+            div()
+                .debug_selector(|| name.into())
+                .child(button)
                 .into_any_element()
         }));
         let row = h_flex().flex_wrap().gap(px(8.)).children(buttons);
@@ -982,7 +998,6 @@ fn progress(direction: Direction, done: f32, cx: &App) -> impl IntoElement + use
 impl Render for Details {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
-        let id = number(&self.id);
         let content = container_query(move |room, window, cx| {
             this.update(cx, |this, cx| {
                 let width = f32::from(room.width) - 2. * MARGIN;
@@ -991,7 +1006,7 @@ impl Render for Details {
                     .pt(px(8.))
                     .pb(px(32.))
                     .child(this.content(width, window, cx));
-                scroll(("details", id), content).handle(this.scroll.clone())
+                scroll("all of it", content).handle(this.scroll.clone())
             })
         });
         v_flex()

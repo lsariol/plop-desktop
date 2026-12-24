@@ -7,9 +7,9 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ClickEvent, DismissEvent, Div, ElementId, Entity, Focusable as _,
-    FontFeatures, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, img, px,
-    svg,
+    FontFeatures, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Rems,
+    RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, img, px, svg,
 };
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
@@ -190,6 +190,10 @@ impl Push {
 
     pub fn accessibility_label(self, words: impl Into<SharedString>) -> Self {
         self.look(|button| button.accessibility_label(words))
+    }
+
+    pub fn min_width(self, width: Rems) -> Self {
+        self.look(|button| button.min_w(width))
     }
 
     /// Can't be pressed while there's a reason, which shows when the mouse rests on it.

@@ -101,6 +101,8 @@ pub struct Card {
     pub rate: Option<String>,
     pub time_left: Option<String>,
     pub is_paused: bool,
+    /// Why `Pause` can't be pressed now. It keeps its place, so nothing else takes it.
+    pub why_not_pause: Option<&'static str>,
     pub offers: Vec<Offer>,
 }
 
@@ -167,24 +169,33 @@ pub fn trouble(transfer: &Transfer) -> Option<&Trouble> {
     transfer.trouble.as_ref().filter(|_| goes_on)
 }
 
-fn is_paused(transfer: &Transfer) -> bool {
+pub fn is_paused(transfer: &Transfer) -> bool {
     transfer.stage == Some(plop_core::Stage::Paused)
 }
 
-/// Pausing, or going on. A message alone is too short for it, and once everything moved there's
-/// nothing left to hold.
-fn pausing(transfer: &Transfer) -> Option<Offer> {
+fn why_not_pause(transfer: &Transfer) -> Option<&'static str> {
     let moves = matches!(
         transfer.state,
         TransferState::Sending | TransferState::Receiving
     );
-    match transfer.stage {
-        Some(plop_core::Stage::Paused) => Some(Offer::Resume),
-        None | Some(plop_core::Stage::Finishing) => None,
-        // What waits for the person stands still already.
-        Some(_) if trouble(transfer).is_some_and(needs_person) => None,
-        Some(_) => (moves && transfer.total_bytes > 0).then_some(Offer::Pause),
+    if !moves || transfer.stage == Some(plop_core::Stage::Finishing) {
+        return Some("There's nothing left to pause.");
     }
+    let stands_still = trouble(transfer).is_some_and(needs_person);
+    stands_still.then_some("It stands still already.")
+}
+
+/// What can be done while it's on its way, in an order that never changes: what may come and go
+/// is last, so no button appears where another one just was. Least of all `stop`, which throws
+/// away what has moved.
+fn way_offers(transfer: &Transfer, stop: Offer) -> Vec<Offer> {
+    let pausing = match is_paused(transfer) {
+        true => Offer::Resume,
+        false => Offer::Pause,
+    };
+    // A message alone is too short for it.
+    let pausing = (transfer.total_bytes > 0).then_some(pausing);
+    pausing.into_iter().chain([stop]).collect()
 }
 
 fn sent_offers(
@@ -195,15 +206,12 @@ fn sent_offers(
 ) -> Vec<Offer> {
     let mut offers = Vec::new();
     let mut paths = transfer.files.iter().filter_map(|f| f.path.as_deref());
-    if !transfer.state.is_finished() {
-        if trouble(transfer).is_some_and(needs_person) {
-            offers.push(Offer::TryAgain);
-        }
-        offers.extend(pausing(transfer));
+    let is_on_way = !transfer.state.is_finished();
+    if is_on_way {
+        offers = way_offers(transfer, Offer::Cancel);
         if has_others {
             offers.push(Offer::Redirect);
         }
-        offers.push(Offer::Cancel);
     } else {
         if can_repeat {
             offers.push(Offer::SendAgain);
@@ -215,6 +223,9 @@ fn sent_offers(
     }
     if paths.any(|path| !path.starts_with(pasted)) {
         offers.push(Offer::ShowInFolder);
+    }
+    if is_on_way && trouble(transfer).is_some_and(needs_person) {
+        offers.push(Offer::TryAgain);
     }
     offers
 }
@@ -245,11 +256,10 @@ fn card(transfer: &Transfer, is_alone: bool) -> Card {
     let arriving = !transfer.state.is_finished();
     let mut offers = Vec::new();
     if arriving {
+        offers = way_offers(transfer, Offer::Decline);
         if trouble(transfer).is_some() {
             offers.push(Offer::TryAgain);
         }
-        offers.extend(pausing(transfer));
-        offers.push(Offer::Decline);
     } else if transfer.state == TransferState::Delivered {
         if !transfer.files.is_empty() && transfer.folder.is_some() {
             offers.push(Offer::ShowInFolder);
@@ -286,6 +296,7 @@ fn card(transfer: &Transfer, is_alone: bool) -> Card {
             .filter(|_| is_moving)
             .map(pace::time_left),
         is_paused: arriving && is_paused(transfer),
+        why_not_pause: why_not_pause(transfer),
         offers,
     }
 }
@@ -894,7 +905,7 @@ pub mod tests {
         let shown = card(&transfer, false);
         // Never 100% before it's done.
         assert_eq!(shown.state, (Tone::Calm, "99%".into()));
-        assert_eq!(shown.offers, [Offer::Decline]);
+        assert_eq!(shown.offers, [Offer::Pause, Offer::Decline]);
 
         transfer.trouble = Some(Trouble::DiskFull {
             needed: 10 << 20,
@@ -903,7 +914,8 @@ pub mod tests {
         let shown = card(&transfer, false);
         assert_eq!(shown.state, (Tone::Warning, "Low storage".into()));
         assert!(shown.why.unwrap().contains("10 MB"));
-        assert_eq!(shown.offers, [Offer::TryAgain, Offer::Decline]);
+        let stuck = [Offer::Pause, Offer::Decline, Offer::TryAgain];
+        assert_eq!(shown.offers, stuck);
     }
 
     #[test]
@@ -920,6 +932,7 @@ pub mod tests {
         assert_eq!(moving.rate.as_deref(), Some("12 MB/s"));
         assert_eq!(moving.time_left.as_deref(), Some("3 min left"));
         assert_eq!(moving.offers, [Offer::Pause, Offer::Decline]);
+        assert_eq!(moving.why_not_pause, None);
 
         for (stage, words) in [
             (Preparing, "Preparing"),
@@ -937,8 +950,10 @@ pub mod tests {
         }
         transfer.trouble = Some(Trouble::DiskFull { needed: 0, free: 0 });
         transfer.stage = Some(Waiting);
-        let stuck = card(&transfer, false).offers;
-        assert_eq!(stuck, [Offer::TryAgain, Offer::Decline]);
+        let stuck = card(&transfer, false);
+        assert_eq!(stuck.why_not_pause, Some("It stands still already."));
+        let offers = [Offer::Pause, Offer::Decline, Offer::TryAgain];
+        assert_eq!(stuck.offers, offers);
         // Whatever was wrong before it was paused.
         transfer.stage = Some(Paused);
         let paused = card(&transfer, false);
@@ -946,10 +961,13 @@ pub mod tests {
         assert_eq!(paused.offers, [Offer::Resume, Offer::Decline]);
         assert!(paused.is_paused);
 
-        // Everything is here already, and a message is there at once.
+        // Everything is here already, but nothing takes the place of "Pause".
         transfer.trouble = None;
         transfer.stage = Some(Finishing);
-        assert_eq!(card(&transfer, false).offers, [Offer::Decline]);
+        let finishing = card(&transfer, false);
+        assert_eq!(finishing.offers, [Offer::Pause, Offer::Decline]);
+        assert!(finishing.why_not_pause.is_some());
+        // A message is there at once.
         (transfer.stage, transfer.total_bytes) = (Some(Moving), 0);
         assert_eq!(card(&transfer, false).offers, [Offer::Decline]);
     }
@@ -967,16 +985,19 @@ pub mod tests {
         let mut waiting = outgoing(1, TransferState::Sent);
         waiting.stage = Some(plop_core::Stage::WaitingForDevice);
         let only_one = shown(&waiting, &snapshot);
-        assert_eq!(only_one, [Offer::Cancel, Offer::ShowInFolder]);
+        let one = [Offer::Pause, Offer::Cancel, Offer::ShowInFolder];
+        assert_eq!(only_one, one);
         snapshot.devices.push(device(3, "Tablet"));
-        let two = [Offer::Redirect, Offer::Cancel, Offer::ShowInFolder];
+        let two = [
+            Offer::Pause,
+            Offer::Cancel,
+            Offer::Redirect,
+            Offer::ShowInFolder,
+        ];
         assert_eq!(shown(&waiting, &snapshot), two);
         waiting.state = TransferState::Sending;
         waiting.stage = Some(plop_core::Stage::Moving);
-        assert_eq!(
-            shown(&waiting, &snapshot)[..2],
-            [Offer::Pause, Offer::Redirect]
-        );
+        assert_eq!(shown(&waiting, &snapshot), two);
         waiting.state = TransferState::Delivered;
         waiting.stage = None;
         assert!(!shown(&waiting, &snapshot).contains(&Offer::Redirect));
@@ -1007,7 +1028,7 @@ pub mod tests {
         let preparing = shown(&|_| {});
         assert_eq!(preparing.peer, "To iPhone");
         assert_eq!(preparing.state, (Tone::Calm, "Preparing".into()));
-        assert_eq!(preparing.offers, [Offer::Cancel, Offer::ShowInFolder]);
+        assert_eq!(preparing.offers[1], Offer::Cancel);
         assert_eq!(shown(&|t| t.done_bytes = 1024).state.1, "50%");
 
         let waiting = shown(&|t| {

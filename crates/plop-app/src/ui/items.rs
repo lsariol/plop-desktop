@@ -305,12 +305,16 @@ impl Items {
                 self.read_again(cx);
             }
             News::Replaced { old, new } => {
-                self.selected.remove(old);
-                let is_here = |place: &Place| place.thing.id == *old;
-                if let Some(place) = self.current.filter(is_here)
-                    && let Some(thing) = self.transfer(new, cx).map(place_of)
-                {
-                    self.current = Some(Place { thing, ..place });
+                self.close_menu_of(old, cx);
+                let Some(new) = self.transfer(new, cx).map(place_of) else {
+                    return;
+                };
+                self.selected.replace(old, new);
+                if let Some(anchor) = self.anchor.as_mut().filter(|thing| thing.id == *old) {
+                    *anchor = new;
+                }
+                if let Some(place) = self.current.as_mut().filter(|p| p.thing.id == *old) {
+                    place.thing = new;
                 }
             }
             News::Tags => {
@@ -1447,6 +1451,7 @@ impl Render for Items {
                 .border_1()
                 .border_color(color(cx.colors().border))
                 .rounded(px(13.))
+                .debug_selector(|| "menu".into())
                 .child(open.menu.clone());
             deferred(
                 anchored()
@@ -1894,6 +1899,37 @@ mod tests {
 
     fn asks(items: &Entity<Items>, cx: &mut VisualTestContext) -> bool {
         items.read_with(cx, |items, cx| items.plop.read(cx).asking.is_some())
+    }
+
+    #[gpui::test]
+    fn what_starts_over_stays_selected(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("details-moving", cx);
+        let cx = &mut cx;
+        items.update_in(cx, |items, window, cx| items.go_back(window, cx));
+        wait(cx);
+        press("home space", cx);
+        let old = items.read_with(cx, |items, cx| {
+            let transfers = &items.plop.read(cx).snapshot.as_ref().unwrap().transfers;
+            transfers[0].clone()
+        });
+        assert_eq!(state_of(&items, cx), (Some(0), vec![0]));
+        let mut new = old.clone();
+        new.id = crate::present::tests::id(200);
+        let (tell, events) = futures::channel::mpsc::unbounded();
+        items.update(cx, |items, cx| {
+            items.plop.update(cx, |plop, cx| {
+                let engine = Rc::new(crate::app::tests::Taking::default());
+                plop.use_engine(engine, events, cx);
+            });
+        });
+        let new = Box::new(new);
+        let replaced = plop_core::Event::Replaced { old: old.id, new };
+        tell.unbounded_send(replaced).unwrap();
+        cx.run_until_parked();
+        assert_eq!(state_of(&items, cx), (Some(0), vec![0]));
+        // Selecting goes on from it.
+        press("shift-right shift-right", cx);
+        assert_eq!(state_of(&items, cx), (Some(2), vec![0, 1, 2]));
     }
 
     #[gpui::test]

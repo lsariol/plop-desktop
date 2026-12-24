@@ -10,12 +10,14 @@ use plop_core::{Command, Direction, Id};
 
 use super::{Items, Panel, Placed, Row};
 use crate::app::{Asking, Plop};
-use crate::present::{self, Card, Offer};
+use crate::present::{self, Card, Offer, Part};
 use crate::removing::{self, DELETE, FORGET, Question};
 
 pub(super) struct Menu {
     pub menu: Entity<PopupMenu>,
     pub at: Point<Pixels>,
+    /// None for everything that's selected.
+    about: Option<Id>,
     _closed: Subscription,
 }
 
@@ -76,9 +78,17 @@ impl Items {
         self.menu = Some(Menu {
             menu,
             at,
+            about: (!is_one_of_many).then_some(id),
             _closed: closed,
         });
         cx.notify();
+    }
+
+    /// Closes the menu if it's about this, since what it says can't be done with it any more.
+    pub(super) fn close_menu_of(&self, id: &Id, cx: &mut Context<Self>) {
+        if let Some(open) = self.menu.as_ref().filter(|m| m.about.as_ref() == Some(id)) {
+            open.menu.update(cx, |_, cx| cx.emit(DismissEvent));
+        }
     }
 
     pub(super) fn entries_for(&self, id: Id, index: usize, cx: &Context<Self>) -> Vec<Entry> {
@@ -99,7 +109,9 @@ impl Items {
                     .update(cx, |plop, cx| plop.open_file(id, path, cx));
             }));
         }
-        entries.extend(card.offers.iter().map(|offer| {
+        let offers = card.offers.iter();
+        let offers = offers.filter(|o| **o != Offer::Pause || card.why_not_pause.is_none());
+        entries.extend(offers.map(|offer| {
             let words = offer_words(offer, &card, item.file_count as usize);
             let offer = offer.clone();
             entry(words, move |this, _, cx| {
@@ -260,6 +272,22 @@ pub fn take(plop: &mut Plop, id: Id, offer: &Offer, cx: &mut Context<Plop>) {
         Offer::Decline => plop.run_and_tell(Command::Decline { transfer: id }, cx),
         Offer::Cancel => plop.run_and_tell(Command::Cancel { transfer: id }, cx),
         Offer::SendAgain => plop.send_again(id, cx),
+    }
+}
+
+/// The same button for as long as it does the same, whatever else comes and goes.
+pub fn offer_name(offer: &Offer) -> &'static str {
+    match offer {
+        Offer::OpenLink(_) => "open link",
+        Offer::Copy(Part::Text) => "copy text",
+        Offer::Copy(Part::Photos) => "copy photos",
+        Offer::ShowInFolder => "show in folder",
+        Offer::TryAgain => "try again",
+        Offer::Pause | Offer::Resume => "pause",
+        Offer::Redirect => "redirect",
+        Offer::Decline => "decline",
+        Offer::Cancel => "cancel",
+        Offer::SendAgain => "send again",
     }
 }
 

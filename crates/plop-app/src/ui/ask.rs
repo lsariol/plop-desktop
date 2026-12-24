@@ -12,7 +12,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::radio::RadioGroup;
 use gpui_component::{FocusableExt as _, WindowExt as _, h_flex, v_flex};
-use plop_core::{Command, Connection, Id, Private, Problem, ProblemKind, TagChange};
+use plop_core::{Command, Connection, Id, Private, Problem, ProblemKind, TagChange, TransferState};
 
 use super::scroll::{reach, scroll, scroll_by_key};
 use super::widgets::{
@@ -29,6 +29,8 @@ use crate::theme::{Colors as _, color, em};
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new("enter", NoAction {}, Some("Ask"))]);
 }
+
+type Act = fn(&mut Ask, &mut Context<Ask>);
 
 pub struct Ask {
     plop: Entity<Plop>,
@@ -116,7 +118,15 @@ impl Ask {
             }
             cx.notify();
         });
-        let mut subscriptions = vec![follow];
+        let mut subscriptions = vec![
+            follow,
+            // A button may go while it has the keyboard, once there's nothing left to do.
+            cx.on_focus_lost(window, |this, window, cx| {
+                if this.plop.read(cx).asking.is_some() {
+                    this.focus.focus(window, cx);
+                }
+            }),
+        ];
         for field in [&password, &again, &name] {
             subscriptions.push(cx.subscribe(field, |this, field, event: &InputEvent, cx| {
                 if !matches!(event, InputEvent::PressEnter { .. }) {
@@ -328,10 +338,23 @@ impl Ask {
             .update(cx, |plop, cx| plop.redirect(transfer, to, cx));
     }
 
-    /// The devices something could go to instead.
-    fn other_devices(&self, transfer: Id, chosen: Option<Id>, cx: &mut Context<Self>) -> Div {
-        let Some((sent, snapshot)) = self.plop.read(cx).on_way(&transfer) else {
-            return question("Send to another device", "This isn't on its way any more.");
+    /// The devices something could go to instead. Or why there's none, and false.
+    fn other_devices(
+        &self,
+        transfer: Id,
+        chosen: Option<Id>,
+        cx: &mut Context<Self>,
+    ) -> (Div, bool) {
+        const TITLE: &str = "Send to another device";
+        let plop = self.plop.read(cx);
+        let Some((sent, snapshot)) = plop.on_way(&transfer) else {
+            let transfers = plop.snapshot.iter().flat_map(|s| &s.transfers);
+            let mut transfers = transfers.filter(|t| t.state == TransferState::Delivered);
+            let words = match transfers.find(|t| t.id == transfer) {
+                Some(sent) => format!("{} received it already.", present::peer_name(sent)),
+                None => "This isn't on its way any more.".to_owned(),
+            };
+            return (question(TITLE, words), false);
         };
         let words = format!(
             "{} hasn't received this yet. It's canceled there, and goes to the device you choose.",
@@ -343,6 +366,10 @@ impl Ask {
                 (device.id, name, present::presence(device).1)
             })
             .collect();
+        if others.is_empty() {
+            let words = "There's no other device it could go to.";
+            return (question(TITLE, words), false);
+        }
         let ids: Vec<Id> = others.iter().map(|(id, ..)| *id).collect();
         let place = |id| ids.iter().position(|known| *known == id);
         let group = RadioGroup::vertical("other devices")
@@ -362,7 +389,8 @@ impl Ask {
                     cx.notify();
                 });
             }));
-        question("Send to another device", words).child(reach("other devices", group))
+        let content = question(TITLE, words).child(reach("other devices", group));
+        (content, true)
     }
 
     /// The question about the library or a tag: its title, what happens, and the word to agree.
@@ -447,7 +475,16 @@ impl Ask {
         &self,
         stay: &'static str,
         go: &'static str,
-        act: fn(&mut Self, &mut Context<Self>),
+        act: Act,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        self.buttons_or_only_one(stay, Some((go, act)), cx)
+    }
+
+    fn buttons_or_only_one(
+        &self,
+        stay: &'static str,
+        go: Option<(&'static str, Act)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         // While something arrives, staying is the better answer.
@@ -480,15 +517,17 @@ impl Ask {
                         }
                         .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
                     )
-                    .child(
-                        if safest {
-                            plain_button("go", go, cx)
-                        } else {
-                            main_button("go", go)
-                        }
-                        .loading(self.busy)
-                        .on_click(cx.listener(move |this, _, _, cx| act(this, cx))),
-                    ),
+                    .children(go.map(|(go, act)| {
+                        div().debug_selector(|| "go".into()).child(
+                            if safest {
+                                plain_button("go", go, cx)
+                            } else {
+                                main_button("go", go)
+                            }
+                            .loading(self.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| act(this, cx))),
+                        )
+                    })),
             )
     }
 
@@ -689,8 +728,12 @@ impl Render for Ask {
             return self.whole(question(title, words), buttons, window, cx);
         }
         if let Some(Asking::Redirect { transfer, to }) = self.plop.read(cx).asking {
-            let content = self.other_devices(transfer, to, cx);
-            let buttons = self.buttons("Cancel", "Send there", Self::redirect, cx);
+            let (content, can_go) = self.other_devices(transfer, to, cx);
+            let (stay, go): (_, Option<(_, Act)>) = match can_go {
+                true => ("Cancel", Some(("Send there", Self::redirect))),
+                false => ("Close", None),
+            };
+            let buttons = self.buttons_or_only_one(stay, go, cx);
             return self.whole(content, buttons, window, cx);
         }
         let (content, buttons) = match &self.plop.read(cx).asking {
