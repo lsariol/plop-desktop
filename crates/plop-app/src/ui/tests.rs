@@ -217,6 +217,21 @@ fn every_scene_can_be_drawn(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_slow_start_says_what_it_is_doing(cx: &mut TestAppContext) {
+    draw("received", USUAL, cx, |plop, cx| {
+        plop.update(cx, |plop, cx| {
+            plop.snapshot = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("getting-ready"), None);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("getting-ready").is_some());
+    });
+}
+
+#[gpui::test]
 fn a_question_never_hides_its_buttons(cx: &mut TestAppContext) {
     let sizes = QUESTIONS.map(|scene| [(scene, 1.), (scene, 1.5), (scene, 2.25)]);
     for (scene, text) in sizes.concat() {

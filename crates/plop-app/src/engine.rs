@@ -1,6 +1,5 @@
 //! The engine as the windows see it: commands go in, events come out. The demo has its own.
 
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -74,19 +73,28 @@ struct Live {
     runtime: Option<Runtime>,
 }
 
-pub fn start(profile: &Profile) -> Result<(Rc<dyn Engine>, Events), Problem> {
+pub type Started = Result<(Box<dyn Engine + Send>, Events), Problem>;
+
+/// Starts the engine wherever it's called. The database is opened then, which can take a while
+/// after an update.
+pub fn starter(profile: &Profile) -> impl FnOnce() -> Started + Send + 'static {
+    let options = options(profile);
+    move || start(options)
+}
+
+fn start(options: Options) -> Started {
     let local = |message: String| Problem {
         kind: ProblemKind::Local,
         message,
     };
     let runtime =
         threads().map_err(|e| local(format!("Windows: Plop's threads couldn't start ({e}).")))?;
-    std::fs::create_dir_all(&profile.data)
-        .map_err(|e| local(format!("Disk: {}: {e}", profile.data.display())))?;
+    std::fs::create_dir_all(&options.data_folder)
+        .map_err(|e| local(format!("Disk: {}: {e}", options.data_folder.display())))?;
 
     let engine = {
         let _inside = runtime.enter();
-        Arc::new(plop_core::Engine::start(options(profile))?)
+        Arc::new(plop_core::Engine::start(options)?)
     };
     let (sender, events) = unbounded();
     let mut following = engine.events();
@@ -101,7 +109,7 @@ pub fn start(profile: &Profile) -> Result<(Rc<dyn Engine>, Events), Problem> {
         engine: Some(engine),
         runtime: Some(runtime),
     };
-    Ok((Rc::new(live), events))
+    Ok((Box::new(live), events))
 }
 
 fn threads() -> std::io::Result<Runtime> {
@@ -197,5 +205,12 @@ pub fn closing() -> Problem {
     Problem {
         kind: ProblemKind::Local,
         message: "Plop is closing.".into(),
+    }
+}
+
+pub fn getting_ready() -> Problem {
+    Problem {
+        kind: ProblemKind::Local,
+        message: "Plop is still getting ready. Try again in a moment.".into(),
     }
 }

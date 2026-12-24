@@ -9,7 +9,7 @@ use gpui::{ClipboardItem, Context, PathPromptOptions};
 use plop_core::{Command, Direction, Id, Reply, Tag, Transfer};
 
 use crate::app::{News, Page, Plop};
-use crate::engine::{self, Engine, Found};
+use crate::engine::{Engine, Found};
 use crate::library;
 use crate::present::{self, Part, Tone};
 use crate::text::count;
@@ -44,7 +44,10 @@ impl Plop {
     pub fn read<T: Send + 'static>(&self, ask: impl FnOnce(&dyn Engine) -> Found<T>) -> Found<T> {
         match &self.engine {
             Some(engine) => ask(&**engine),
-            None => async { Err(engine::closing()) }.boxed(),
+            None => {
+                let why = self.no_engine();
+                async { Err(why) }.boxed()
+            }
         }
     }
 

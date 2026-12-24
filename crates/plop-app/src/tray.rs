@@ -21,6 +21,7 @@ pub fn look(standing: &Standing, update: &Update) -> Look {
     let (icon, words) = match standing {
         Standing::Connected => (CONNECTED, "connected"),
         Standing::Offline => (OFFLINE, "offline"),
+        Standing::GettingReady => (OFFLINE, "getting ready"),
         Standing::Attention(words) => (ATTENTION, words.as_str()),
     };
     let mut menu = vec![

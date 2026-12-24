@@ -19,8 +19,8 @@ use gpui::{
 use gpui_component::Root;
 use jiff::Timestamp;
 use plop_core::{
-    Account, Command, Connection, Direction, Event, Id, LibraryChange, Notice, Reply, Snapshot,
-    Tag, Transfer,
+    Account, Command, Connection, Direction, Event, Id, LibraryChange, Notice, Problem, Reply,
+    Snapshot, Tag, Transfer,
 };
 use plop_os::hotkey::Hotkey;
 use plop_os::startup::Startup;
@@ -29,7 +29,7 @@ use plop_os::tray::Tray;
 
 use crate::alarms::{self, Alarms};
 use crate::drafts::{Drafts, Place};
-use crate::engine::{self, Answer, Engine, Events};
+use crate::engine::{self, Answer, Engine, Events, Started};
 use crate::notices::{self, Arrivals, Click};
 use crate::outbox::Outbox;
 use crate::preferences::{OnClose, Placement, Preferences, folder_problem};
@@ -144,6 +144,10 @@ pub struct Plop {
     /// Asked once the open question is closed.
     more_questions: VecDeque<Asking>,
     pub(crate) engine: Option<Rc<dyn Engine>>,
+    /// The engine is being started, away from the window's thread.
+    pub is_starting: bool,
+    /// False once Plop let go of the engine, even while it's still being started.
+    wants_engine: bool,
     arrivals: Arrivals,
     /// Transfers that ended without arriving and weren't told yet.
     lost: Vec<Transfer>,
@@ -201,6 +205,8 @@ impl Plop {
             asking: None,
             more_questions: VecDeque::new(),
             engine: None,
+            is_starting: false,
+            wants_engine: false,
             arrivals: Arrivals::default(),
             lost: Vec::new(),
             gathering: false,
@@ -266,9 +272,41 @@ impl Plop {
     // The engine
 
     pub fn start_engine(&mut self, cx: &mut Context<Self>) {
-        match engine::start(&self.profile) {
+        let start = engine::starter(&self.profile);
+        self.start_engine_with(start, cx);
+    }
+
+    fn start_engine_with(
+        &mut self,
+        start: impl FnOnce() -> Started + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.wants_engine = true;
+        // Two would open the same database.
+        if self.is_starting {
+            return;
+        }
+        self.is_starting = true;
+        let starting = cx.background_executor().spawn(async move { start() });
+        cx.spawn(async move |this, cx| {
+            let started = starting.await;
+            let _ = this.update(cx, |this, cx| {
+                this.is_starting = false;
+                if this.wants_engine {
+                    this.engine_started(started, cx);
+                }
+            });
+        })
+        .detach();
+        self.refresh_tray();
+        cx.notify();
+    }
+
+    fn engine_started(&mut self, started: Started, cx: &mut Context<Self>) {
+        match started {
             Ok((engine, events)) => {
                 self.broken = None;
+                let engine: Rc<dyn Engine + Send> = engine.into();
                 self.use_engine(engine, events, cx);
             }
             Err(problem) => {
@@ -306,7 +344,17 @@ impl Plop {
     pub fn run(&self, command: Command) -> Answer {
         match &self.engine {
             Some(engine) => engine.run(command),
-            None => async { Err(engine::closing()) }.boxed(),
+            None => {
+                let why = self.no_engine();
+                async { Err(why) }.boxed()
+            }
+        }
+    }
+
+    pub fn no_engine(&self) -> Problem {
+        match self.is_starting {
+            true => engine::getting_ready(),
+            false => engine::closing(),
         }
     }
 
@@ -927,7 +975,7 @@ impl Plop {
                 }
                 standing => standing,
             },
-            (None, None) => Standing::Offline,
+            (None, None) => Standing::GettingReady,
         }
     }
 
@@ -1019,6 +1067,7 @@ impl Plop {
             self.outbox.save(&self.profile.data);
         }
         self.engine = None;
+        self.wants_engine = false;
         self.tray = None;
         self.hotkey = None;
     }
@@ -1053,6 +1102,10 @@ impl Plop {
         self.follow_shortcut(cx);
         if self.update_checks.is_due(&self.update, Instant::now()) {
             self.check_for_update(cx);
+        }
+        // An update of the database shouldn't have to begin again.
+        if self.is_starting {
+            return;
         }
         let transferring = self.is_transferring();
         if matches!(self.update, Update::Ready(_))
@@ -1210,6 +1263,8 @@ pub fn handle(window: &Window) -> isize {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::{Cell, RefCell};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     use futures::channel::mpsc::{UnboundedSender, unbounded};
     use futures::channel::oneshot;
@@ -1394,6 +1449,74 @@ pub(crate) mod tests {
             // Nothing waits that would surprise the person much later.
             assert!(plop.clicks.is_empty());
         });
+    }
+
+    /// Starts an engine that does nothing, and counts it.
+    fn start_silent(plop: &mut Plop, starts: &Arc<AtomicU8>, cx: &mut Context<Plop>) {
+        let starts = starts.clone();
+        let start = move || {
+            starts.fetch_add(1, Ordering::Relaxed);
+            let (tell, events) = unbounded();
+            tell.unbounded_send(everything(vec![])).unwrap();
+            Ok((Box::new(Silent) as Box<dyn Engine + Send>, events))
+        };
+        plop.start_engine_with(start, cx);
+    }
+
+    fn starting(cx: &mut TestAppContext) -> (Entity<Plop>, Arc<AtomicU8>) {
+        let (plop, ..) = started(cx);
+        let starts = Arc::default();
+        plop.update(cx, |plop, cx| {
+            plop.preferences.set_up = true;
+            plop.engine = None;
+            start_silent(plop, &starts, cx);
+        });
+        (plop, starts)
+    }
+
+    #[gpui::test]
+    fn the_engine_starts_away_from_the_window(cx: &mut TestAppContext) {
+        let (plop, starts) = starting(cx);
+        let answer = plop.update(cx, |plop, cx| {
+            assert_eq!(
+                starts.load(Ordering::Relaxed),
+                0,
+                "it would hold up the window"
+            );
+            assert_eq!(plop.stage(), Stage::Starting);
+            assert_eq!(plop.standing(), Standing::GettingReady);
+            // Whoever is in a hurry doesn't start a second one beside it.
+            start_silent(plop, &starts, cx);
+            plop.run(Command::Connect)
+        });
+        let refused = answer.now_or_never().unwrap().unwrap_err();
+        assert!(refused.message.contains("getting ready"), "{refused:?}");
+        cx.run_until_parked();
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
+        plop.update(cx, |plop, _| {
+            assert_eq!(plop.stage(), Stage::Main);
+            assert!(plop.engine.is_some() && !plop.is_starting);
+        });
+    }
+
+    #[gpui::test]
+    fn an_engine_nobody_waits_for_any_more_ends(cx: &mut TestAppContext) {
+        let (plop, _) = starting(cx);
+        plop.update(cx, |plop, _| plop.let_go());
+        cx.run_until_parked();
+        plop.update(cx, |plop, _| {
+            assert!(plop.engine.is_none() && !plop.is_starting);
+        });
+
+        // Unless Plop goes on after all.
+        let (plop, starts) = starting(cx);
+        plop.update(cx, |plop, cx| {
+            plop.let_go();
+            start_silent(plop, &starts, cx);
+        });
+        cx.run_until_parked();
+        plop.update(cx, |plop, _| assert!(plop.engine.is_some()));
+        assert_eq!(starts.load(Ordering::Relaxed), 1);
     }
 
     /// An engine that takes everything it's given to send, or refuses it.

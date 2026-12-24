@@ -445,6 +445,8 @@ pub fn connection(connection: &Connection) -> (Tone, &'static str, Option<&'stat
 /// What the tray icon tells.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Standing {
+    /// The engine is still being started.
+    GettingReady,
     Connected,
     Offline,
     /// Plop needs the person. The words say what for.

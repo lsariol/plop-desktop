@@ -20,6 +20,7 @@ mod welcome;
 mod widgets;
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -76,6 +77,9 @@ pub fn bind_keys(cx: &mut gpui::App) {
     quick::bind_keys(cx);
 }
 
+/// Words that show for less only flicker.
+const SHORT_WAIT: Duration = Duration::from_millis(400);
+
 pub struct Shell {
     plop: Entity<Plop>,
     welcome: Entity<Welcome>,
@@ -88,6 +92,8 @@ pub struct Shell {
     page: Page,
     first_click: FirstClick,
     was_signed_in: bool,
+    /// The window is open long enough to say what it's waiting for. Usually it never waits.
+    has_waited: bool,
     /// Without a focus somewhere in the window, the Tab key does nothing.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -149,10 +155,19 @@ impl Shell {
             page: Page::default(),
             first_click: FirstClick::default(),
             was_signed_in: false,
+            has_waited: false,
             focus,
             _subscriptions: subscriptions,
         };
         shell.follow_question(window, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SHORT_WAIT).await;
+            let _ = this.update(cx, |this, cx| {
+                this.has_waited = true;
+                cx.notify();
+            });
+        })
+        .detach();
         shell
     }
 
@@ -347,7 +362,9 @@ impl Shell {
 
     fn broken(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.colors();
-        let why = self.plop.read(cx).broken.clone().unwrap_or_default();
+        let plop = self.plop.read(cx);
+        let why = plop.broken.clone().unwrap_or_default();
+        let is_trying = plop.is_starting;
         v_flex()
             .size_full()
             .items_center()
@@ -365,11 +382,13 @@ impl Shell {
             .child(
                 h_flex()
                     .gap(px(10.))
-                    .child(main_button("again", "Try again").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.plop.update(cx, Plop::start_engine);
-                        },
-                    )))
+                    .child(
+                        main_button("again", "Try again")
+                            .loading(is_trying)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.plop.update(cx, Plop::start_engine);
+                            })),
+                    )
                     .child(plain_button("quit", "Quit Plop", cx).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.plop.update(cx, Plop::quit);
@@ -389,7 +408,14 @@ impl Render for Shell {
                 .size_full()
                 .items_center()
                 .justify_center()
+                .gap(px(18.))
                 .child(logo(120, cx))
+                .children(self.has_waited.then(|| {
+                    div()
+                        .debug_selector(|| "getting-ready".into())
+                        .text_color(color(p.muted))
+                        .child("Plop is getting ready…")
+                }))
                 .into_any_element(),
             Stage::SignedOut | Stage::Waiting | Stage::Done => {
                 self.welcome.clone().into_any_element()
