@@ -143,6 +143,10 @@ impl Session {
             known.online.remove(&device);
         }
         devices::show(core, self, &known);
+        drop(known);
+        if self.refreshing.try_lock().is_err() {
+            self.work.devices(); // the list that's on its way may be older than this
+        }
     }
 
     /// Signs a statement about another device.

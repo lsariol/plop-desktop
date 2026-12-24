@@ -38,6 +38,8 @@ pub enum Verdict {
     /// Loses the connection in the middle of the answer, without doing anything.
     Cut,
     Delay(Duration),
+    /// Does it at once, and answers after this time.
+    AnswerLate(Duration),
 }
 
 type Judge = Box<dyn FnMut(&str) -> Verdict + Send>;

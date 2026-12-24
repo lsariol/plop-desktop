@@ -35,6 +35,7 @@ long.
 ### Fixed
 
 - The installer opens on a PC without Microsoft's Visual C++ runtime.
+- A device that went offline while the list of devices was loading no longer stays "Online".
 
 ## v0.2.0 (2026-12-23)
 

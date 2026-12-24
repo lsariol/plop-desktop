@@ -120,6 +120,11 @@ async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next
             tokio::time::sleep(time).await;
             next.run(request).await
         }
+        Verdict::AnswerLate(time) => {
+            let answer = next.run(request).await;
+            tokio::time::sleep(time).await;
+            answer
+        }
     };
     response.headers_mut().insert("date", date);
     response
