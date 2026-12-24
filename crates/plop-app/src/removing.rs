@@ -92,7 +92,7 @@ impl Chosen {
         const OTHERS: &str = "Your other devices keep theirs.";
         let Some(only) = &self.only else {
             let title = format!("Delete {} and their files?", self.name());
-            let words = "The files go to the Recycle Bin, and they leave the list on this PC.";
+            let words = "Their files and messages go to the Recycle Bin, and they leave the list on this PC.";
             return (title, format!("{words} {OTHERS}"));
         };
         let goes = match (&only.folder, only.files, only.has_message) {
@@ -388,6 +388,12 @@ pub mod tests {
         );
         let several = several(Direction::Incoming);
         assert_eq!(title(&several), "Delete 3 things and their files?");
+        assert!(
+            several
+                .delete_question()
+                .1
+                .starts_with("Their files and messages go")
+        );
         assert_eq!(
             several.forget_question().0,
             "Remove 3 things from the list?"
