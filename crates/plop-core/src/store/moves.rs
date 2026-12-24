@@ -36,7 +36,8 @@ impl Tally {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Moves {
     pub paused: bool,
-    /// The device it goes to instead, once the server gave it back.
+    /// The device it goes to instead, once the server gave it back. Its own one if the person
+    /// changed their mind, until it's known that the server still has it.
     pub redirect_to: Option<Id>,
     pub tally: Tally,
 }
@@ -123,9 +124,10 @@ impl Store {
         Ok(changed > 0)
     }
 
-    pub fn forget_redirect(&self, id: &Id) -> Result<()> {
-        let sql = "UPDATE moves SET redirect_to = NULL WHERE transfer = ?1";
-        self.db().execute(sql, [blob(id)])?;
+    /// Nothing happens if the person chose yet another device meanwhile.
+    pub fn forget_redirect(&self, id: &Id, to: &Id) -> Result<()> {
+        let sql = "UPDATE moves SET redirect_to = NULL WHERE transfer = ?1 AND redirect_to = ?2";
+        self.db().execute(sql, params![blob(id), blob(to)])?;
         Ok(())
     }
 
@@ -166,7 +168,7 @@ impl Store {
     }
 
     /// Puts a new transfer in the place of an unfinished one, with what the person did to that one.
-    /// False if they canceled it meanwhile.
+    /// False if they canceled it meanwhile, or chose another device than the new one goes to.
     pub fn replace_transfer(
         &self,
         old: &Id,
@@ -186,6 +188,9 @@ impl Store {
         let Some(added_at) = added_at else {
             return Ok(false);
         };
+        if why == Replacing::Redirected && read(&change, old)?.redirect_to != Some(new.peer) {
+            return Ok(false);
+        }
         insert_transfer(&change, new, added_at)?;
         let both = params![blob(old), blob(&new.id)];
         change.execute("UPDATE item_tags SET item = ?2 WHERE item = ?1", both)?;
@@ -346,10 +351,21 @@ mod tests {
         };
         store.set_progress(&old, 15, &tally).unwrap();
         store.pause(&old).unwrap();
-        let other = Fixed([9; 16]);
+        let (peer, other) = (Fixed([2; 16]), Fixed([9; 16]));
         assert!(store.redirect(&old, &other).unwrap());
         let found = store.transfer(&old).unwrap().unwrap();
         assert_eq!(found.redirect_to, Some(other));
+        assert_eq!(found.view.redirect_to, Some(other));
+        // It was about to go to one device when the person chose another.
+        assert_eq!(replace(&store, &old, Replacing::Redirected), None);
+        store.forget_redirect(&old, &peer).unwrap();
+        assert!(store.is_asked(&old).unwrap());
+        store.redirect(&old, &peer).unwrap();
+        let found = store.transfer(&old).unwrap().unwrap();
+        assert_eq!(
+            (found.redirect_to, found.view.redirect_to),
+            (Some(peer), None)
+        );
         assert_eq!((found.tally, found.view.saved_bytes), (tally, 5));
         assert_eq!(found.view.route, Some(TransferRoute::Server));
         let done: Vec<_> = found.view.files.iter().map(|f| f.done_bytes).collect();

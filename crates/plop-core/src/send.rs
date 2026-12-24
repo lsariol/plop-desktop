@@ -203,6 +203,9 @@ pub(crate) fn check_redirect(
     }
     let destination = destination(session, to)?;
     let going_to = known.redirect_to.unwrap_or(known.view.peer);
+    if destination.id == known.view.peer && destination.id != going_to {
+        return Ok(());
+    }
     if destination.id == going_to {
         return Err(Error::refused(format!(
             "It's on its way to {} already.",
@@ -579,6 +582,9 @@ impl Sending<'_> {
             // It's tried all the same, but nobody should have to wait for that.
             self.tell(Redirected::Later);
         }
+        if to == self.destination && self.is_still_there(to).await? {
+            return Err(Stop::Asked);
+        }
         let sealed = self.core.store.outgoing(&self.id)?;
         let sealed = sealed.ok_or(Stop::Failed("signed_out"))?;
         let sealer = Sealer::new(self.id, &sealed.key);
@@ -598,7 +604,7 @@ impl Sending<'_> {
         };
         match taken_back.await {
             Ok(record) if record.state == ServerState::Delivered => {
-                self.core.store.forget_redirect(&self.id)?;
+                self.core.store.forget_redirect(&self.id, &to)?;
                 self.tell(Redirected::Delivered);
                 return self.conclude(&record);
             }
@@ -617,12 +623,39 @@ impl Sending<'_> {
             }
         }
         let Ok(destination) = destination(self.session, &to) else {
+            if self
+                .core
+                .store
+                .transfer(&self.id)?
+                .and_then(|t| t.redirect_to)
+                != Some(to)
+            {
+                return Err(Stop::Changed);
+            }
             // It must not go to the first one instead.
             return self.end(TransferState::Failed, Some("destination_revoked"));
         };
         let new = self.replace(&destination, &manifest, Replacing::Redirected)?;
         self.tell(Redirected::To(new));
         Ok(())
+    }
+
+    /// Whether nothing was taken back yet, after the person changed their mind about another
+    /// device. Then it just goes on.
+    async fn is_still_there(&self, to: Id) -> Result<bool, Stop> {
+        match self.session.api.transfer(&self.id).await {
+            Ok(record) if record.state == ServerState::Canceled => return Ok(false),
+            // However else it ended, that's found out as usual.
+            Ok(_) => {}
+            Err(error) if error.is(Code::NotFound) => {}
+            Err(error) => {
+                self.tell(Redirected::Later);
+                return Err(error.into());
+            }
+        }
+        self.core.store.forget_redirect(&self.id, &to)?;
+        self.tell(Redirected::Kept);
+        Ok(true)
     }
 
     fn tell(&self, how: Redirected) {

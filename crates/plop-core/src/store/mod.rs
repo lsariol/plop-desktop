@@ -850,6 +850,7 @@ fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
             saved_bytes: 0,
             retries: 0,
             route: None,
+            redirect_to: None,
             // Chosen before the files are there, so only a saved transfer shows it.
             folder: path(15)?.filter(|_| state == TransferState::Delivered),
             added_at: row.get(12)?,
@@ -885,6 +886,8 @@ fn complete(db: &Connection, found: &mut StoredTransfer) -> Result<()> {
     if moves.paused {
         view.stage = Some(Stage::Paused);
     }
+    // Going back to the first device is no other device.
+    view.redirect_to = moves.redirect_to.filter(|to| *to != view.peer);
     found.paused = moves.paused;
     found.redirect_to = moves.redirect_to;
     found.tally = moves.tally;

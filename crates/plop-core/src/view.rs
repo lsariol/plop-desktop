@@ -650,6 +650,8 @@ pub struct Transfer {
     pub retries: u32,
     /// None before anything moved. A message alone never does.
     pub route: Option<TransferRoute>,
+    /// The device it goes to instead of `peer`: in a moment, or once this PC is connected again.
+    pub redirect_to: Option<Id>,
     /// Where a received transfer was saved.
     pub folder: Option<PathBuf>,
     /// Seconds since 1970, like `finished_at`.
@@ -909,6 +911,7 @@ mod tests {
             saved_bytes: 0,
             retries: 0,
             route: None,
+            redirect_to: None,
             folder: None,
             added_at: 1,
             finished_at: None,

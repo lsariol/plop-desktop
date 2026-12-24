@@ -2,11 +2,13 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{CHUNK, Desk, Phone, noise, until};
-use plop_core::{Command, Id, ProblemKind, Reply, Stage, TransferRoute, TransferState, Trouble};
+use plop_core::{
+    Command, Connection, Id, ProblemKind, Reply, Stage, TransferRoute, TransferState, Trouble,
+};
 use plop_fake::{FakeServer, Verdict};
 use plop_protocol::Outcome;
 use serde_json::json;
@@ -378,6 +380,176 @@ async fn a_redirect_without_a_connection_happens_later() {
     let moved = done.transfers.iter().find(|t| t.peer == second.id).unwrap();
     assert_eq!(moved.text.as_deref(), Some("hello"));
     assert_eq!(state_on(&server, &id), "canceled");
+}
+
+fn going_to(desk: &Desk, id: &Id) -> Option<Id> {
+    let snapshot = desk.snapshot();
+    let transfer = snapshot.transfers.iter().find(|t| t.id == *id);
+    transfer.expect("it's there").redirect_to
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_last_choice_made_without_a_connection_counts() {
+    let (server, mut desk) = start().await;
+    let first = Phone::new(&server, &mut desk).await;
+    let second = Phone::new(&server, &mut desk).await;
+    let third = Phone::new(&server, &mut desk).await;
+    let moved = desk.send(first.id, Some("moved"), vec![]).await;
+    let kept = desk.send(first.id, Some("kept"), vec![]).await;
+    for id in [moved, kept] {
+        desk.until_state(&id, TransferState::Sent).await;
+        assert_eq!(going_to(&desk, &id), None);
+    }
+    cut_off(&server);
+    desk.until("being offline", |s| s.connection != Connection::Online)
+        .await;
+    for id in [moved, kept] {
+        assert_eq!(redirect(&desk, id, second.id).await, Ok(Reply::Done));
+        assert_eq!(going_to(&desk, &id), Some(second.id));
+    }
+    assert_eq!(redirect(&desk, moved, third.id).await, Ok(Reply::Done));
+    assert_eq!(redirect(&desk, kept, first.id).await, Ok(Reply::Done));
+    desk.stop();
+    desk.start();
+    desk.until("the transfers", |s| s.transfers.len() == 2)
+        .await;
+    assert_eq!(going_to(&desk, &moved), Some(third.id));
+    assert_eq!(going_to(&desk, &kept), None);
+    // It's still the same send, so choosing its device again changes nothing.
+    assert_eq!(
+        redirect(&desk, kept, first.id).await,
+        Err(ProblemKind::Refused)
+    );
+
+    server.stop_judging();
+    let done = desk
+        .until("the third device", |s| {
+            s.transfers
+                .iter()
+                .any(|t| t.peer == third.id && t.state == TransferState::Sent)
+        })
+        .await;
+    assert!(done.transfers.iter().all(|t| t.peer != second.id));
+    assert!(done.transfers.iter().all(|t| t.redirect_to.is_none()));
+    assert_eq!(state_on(&server, &moved), "canceled");
+    first.sign_for(&kept, Outcome::Delivered);
+    desk.until_state(&kept, TransferState::Delivered).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_of_mind_while_its_taken_back_counts() {
+    let (server, mut desk) = start().await;
+    let first = Phone::new(&server, &mut desk).await;
+    let second = Phone::new(&server, &mut desk).await;
+    let third = Phone::new(&server, &mut desk).await;
+    for wanted in [&third, &first] {
+        let id = desk.send(first.id, Some("hello"), vec![]).await;
+        desk.until_state(&id, TransferState::Sent).await;
+        // The server took it back, but its answer is late.
+        let line = format!("POST transfers/{id}/cancel");
+        let late = line.clone();
+        let mut is_first = true;
+        server.judge(move |request| match request == late && is_first {
+            true => {
+                is_first = false;
+                Verdict::AnswerLate(Duration::from_millis(500))
+            }
+            false => Verdict::Pass,
+        });
+        let choosing_again = async {
+            until(|| state_on(&server, &id) == "canceled").await;
+            redirect(&desk, id, wanted.id).await
+        };
+        let (_, answer) = tokio::join!(redirect(&desk, id, second.id), choosing_again);
+        let Ok(Reply::Sending(new)) = answer else {
+            panic!("{answer:?}");
+        };
+        let sent = desk.until_state(&new, TransferState::Sent).await;
+        assert_eq!((sent.peer, sent.redirect_to), (wanted.id, None));
+        assert_eq!(wanted.unpack(&new).0.text.as_deref(), Some("hello"));
+        let all = desk.snapshot().transfers;
+        assert!(all.iter().all(|t| t.id != id && t.peer != second.id));
+    }
+}
+
+/// How many folders there are this many levels down.
+fn folders_below(folder: &Path, levels: u32) -> usize {
+    let inside = std::fs::read_dir(folder).into_iter().flatten();
+    let folders = inside.map(|f| f.unwrap().path()).filter(|f| f.is_dir());
+    match levels {
+        1 => folders.count(),
+        _ => folders.map(|f| folders_below(&f, levels - 1)).sum(),
+    }
+}
+
+/// Whatever moment it's declined at, the server hears what's true of this PC's disk.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_arrived_is_saved_whole_or_declined_and_gone() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let content = noise(3000, 9);
+    let (mut declined, mut delivered) = (0, 0);
+    for round in 0..40 {
+        let parcel = phone.pack(
+            &desk,
+            Some("look"),
+            &[("a.bin", &content), ("b.bin", &content)],
+        );
+        phone.create(&parcel);
+        phone.upload(&parcel, 0..2);
+        desk.until_transfer(&parcel.id, "all of it", |t| t.done_bytes == t.total_bytes)
+            .await;
+        phone.complete(&parcel);
+        // From just before the end until after it, in turn. A sleep would take much longer.
+        let at = Instant::now() + Duration::from_micros(1500) * round;
+        while Instant::now() < at {
+            tokio::task::yield_now().await;
+        }
+        let command = Command::Decline {
+            transfer: parcel.id,
+        };
+        match desk.engine().run(command).await {
+            Ok(_) => {
+                declined += 1;
+                until(|| state_on(&server, &parcel.id) == "canceled").await;
+                let known = desk.until_state(&parcel.id, TransferState::Declined).await;
+                assert_eq!(known.folder, None);
+            }
+            Err(problem) => {
+                assert_eq!(problem.kind, ProblemKind::Refused);
+                delivered += 1;
+                let known = desk.until_state(&parcel.id, TransferState::Delivered).await;
+                for file in &known.files {
+                    let saved = std::fs::read(file.path.as_ref().unwrap()).unwrap();
+                    assert_eq!(saved, content);
+                }
+                until(|| state_on(&server, &parcel.id) == "delivered").await;
+            }
+        }
+        assert!(desk.has_no_leftovers());
+        let saved = folders_below(desk.received(), 4);
+        assert_eq!(saved, delivered, "{declined} were declined");
+    }
+    println!("{declined} declined, {delivered} delivered");
+
+    // Everything is here and in order, and the last look at who is trusted takes a while.
+    let parcel = phone.pack(&desk, None, &[("a.bin", &content)]);
+    phone.create(&parcel);
+    phone.upload(&parcel, 0..1);
+    server.judge(|request| match request == "GET devices" {
+        true => Verdict::Delay(Duration::from_millis(300)),
+        false => Verdict::Pass,
+    });
+    phone.complete(&parcel);
+    desk.until_transfer(&parcel.id, "the end", |t| t.stage == Some(Stage::Finishing))
+        .await;
+    desk.run(Command::Decline {
+        transfer: parcel.id,
+    })
+    .await;
+    until(|| state_on(&server, &parcel.id) == "canceled").await;
+    assert!(desk.has_no_leftovers());
+    assert_eq!(folders_below(desk.received(), 4), delivered);
 }
 
 #[tokio::test(flavor = "multi_thread")]

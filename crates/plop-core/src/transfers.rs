@@ -121,6 +121,8 @@ pub(crate) struct Transfers {
 /// What came of sending a transfer to another device.
 pub(crate) enum Redirected {
     To(Id),
+    /// It goes to its first device after all, and never left the server.
+    Kept,
     /// The first device had it already.
     Delivered,
     /// It ended some other way before.
@@ -551,7 +553,8 @@ pub(crate) fn resume(core: &Arc<Core>, transfer: Id) -> Result<()> {
 }
 
 /// Sends to another device what nobody received yet. The new transfer's ID, or none if the server
-/// can't be reached: it's recorded then, and happens once it can.
+/// can't be reached: it's recorded then, and happens once it can. Until it happened, the person can
+/// choose yet another device, or the first one again.
 pub(crate) async fn redirect(core: &Arc<Core>, transfer: Id, to: Id) -> Result<Option<Id>> {
     let session = core.session()?;
     let known = find(core, &transfer, Direction::Outgoing)?;
@@ -566,6 +569,7 @@ pub(crate) async fn redirect(core: &Arc<Core>, transfer: Id, to: Id) -> Result<O
         lock(&session.transfers.redirects).remove(&transfer);
         return Err(too_late());
     }
+    core.show(&transfer)?;
     if !session.transfers.hint(&transfer, None) {
         Transfers::start(core, &session, transfer, Direction::Outgoing);
     }
@@ -574,7 +578,7 @@ pub(crate) async fn redirect(core: &Arc<Core>, transfer: Id, to: Id) -> Result<O
         Ok(Redirected::Delivered) => Err(Error::Delivered),
         Ok(Redirected::Over) => Err(too_late()),
         // Signing out or closing Plop ends the wait too.
-        Ok(Redirected::Later) | Err(_) => Ok(None),
+        Ok(Redirected::Kept | Redirected::Later) | Err(_) => Ok(None),
     }
 }
 
