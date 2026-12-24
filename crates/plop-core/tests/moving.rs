@@ -47,18 +47,30 @@ fn chunk_requests(server: &FakeServer, id: &Id) -> usize {
     server.log().iter().filter(is_one).count()
 }
 
-async fn pause(desk: &mut Desk, id: &Id) {
+/// How often the desk or a phone asked how a transfer is.
+fn asked(server: &FakeServer, id: &Id) -> usize {
+    let line = format!("GET transfers/{id}");
+    server
+        .log()
+        .iter()
+        .filter(|request| **request == line)
+        .count()
+}
+
+/// Pauses a transfer and waits until its work stopped: only then the desk asks how it is.
+async fn pause(server: &FakeServer, desk: &mut Desk, id: &Id) {
+    let before = asked(server, id);
     desk.run(Command::Pause { transfer: *id }).await;
     desk.until_transfer(id, "a pause", |t| t.stage == Some(Stage::Paused))
         .await;
+    until(|| asked(server, id) > before).await;
 }
 
 /// Asks the server about a paused transfer again, and waits until that was answered.
 async fn reconnect(server: &FakeServer, desk: &mut Desk, id: &Id) {
-    let asked = || server.count(&format!("GET transfers/{id}"));
-    let before = asked();
+    let before = asked(server, id);
     server.cut_events();
-    until(|| asked() > before).await;
+    until(|| asked(server, id) > before).await;
     desk.until_online().await;
 }
 
@@ -84,7 +96,7 @@ async fn a_paused_send_rests_also_over_a_restart_and_then_goes_on() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
     let (id, content) = send_some(&server, &mut desk, phone.id).await;
-    pause(&mut desk, &id).await;
+    pause(&server, &mut desk, &id).await;
     let before = chunk_requests(&server, &id);
     desk.stop();
     desk.start();
@@ -125,7 +137,7 @@ async fn a_paused_receive_keeps_what_it_has_and_appears_only_once_resumed() {
         t.stage == Some(Stage::WaitingForDevice)
     })
     .await;
-    pause(&mut desk, &parcel.id).await;
+    pause(&server, &mut desk, &parcel.id).await;
     // The sender isn't held up.
     phone.upload(&parcel, 4..8);
     phone.complete(&parcel);
@@ -159,7 +171,7 @@ async fn whats_paused_can_still_end() {
     phone.create(&parcel);
     desk.until_state(&parcel.id, TransferState::Receiving).await;
     for id in [sent, parcel.id] {
-        pause(&mut desk, &id).await;
+        pause(&server, &mut desk, &id).await;
         server.end_transfer(&id, "canceled", None);
         let ended = desk.until_state(&id, TransferState::Canceled).await;
         assert_eq!(ended.stage, None);
@@ -169,13 +181,13 @@ async fn whats_paused_can_still_end() {
 
     // The person can cancel and decline it too.
     let (sent, _) = send_some(&server, &mut desk, phone.id).await;
-    pause(&mut desk, &sent).await;
+    pause(&server, &mut desk, &sent).await;
     desk.run(Command::Cancel { transfer: sent }).await;
     until(|| state_on(&server, &sent) == "canceled").await;
     let parcel = phone.pack(&desk, None, &[("c.bin", &noise(1000, 1))]);
     phone.create(&parcel);
     desk.until_state(&parcel.id, TransferState::Receiving).await;
-    pause(&mut desk, &parcel.id).await;
+    pause(&server, &mut desk, &parcel.id).await;
     desk.run(Command::Decline {
         transfer: parcel.id,
     })
@@ -189,7 +201,7 @@ async fn a_paused_send_that_ran_out_of_time_starts_over_only_when_resumed() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
     let (old, content) = send_some(&server, &mut desk, phone.id).await;
-    pause(&mut desk, &old).await;
+    pause(&server, &mut desk, &old).await;
     server.end_transfer(&old, "expired", None);
     reconnect(&server, &mut desk, &old).await;
     let paused = desk.until_transfer(&old, "it", |_| true).await;
@@ -240,7 +252,7 @@ async fn a_pause_that_comes_as_the_last_byte_arrives_changes_nothing() {
     let id = desk.send(phone.id, None, vec![file]).await;
     desk.until_transfer(&id, "trouble", |t| t.trouble.is_some())
         .await;
-    pause(&mut desk, &id).await;
+    pause(&server, &mut desk, &id).await;
     server.stop_judging();
     reconnect(&server, &mut desk, &id).await;
     let sent = desk.until_state(&id, TransferState::Sent).await;
@@ -374,7 +386,7 @@ async fn a_paused_send_stays_paused_for_its_new_device() {
     let first = Phone::new(&server, &mut desk).await;
     let second = Phone::new(&server, &mut desk).await;
     let (old, content) = send_some(&server, &mut desk, first.id).await;
-    pause(&mut desk, &old).await;
+    pause(&server, &mut desk, &old).await;
     let answer = redirect(&desk, old, second.id).await.unwrap();
     let Reply::Sending(new) = answer else {
         panic!("{answer:?}");
@@ -527,11 +539,7 @@ async fn each_file_says_how_far_it_is_and_what_compression_saved() {
     assert_eq!(moving.saved_bytes, size + 29 - stored[0].1.len() as u64);
 
     // What Plop knew of it is still there after a restart, and once it's over.
-    desk.run(Command::Pause { transfer: id }).await;
-    desk.until_transfer(&id, "a record of it", |t| {
-        t.stage == Some(Stage::Paused) && t.saved_bytes == moving.saved_bytes
-    })
-    .await;
+    pause(&server, &mut desk, &id).await;
     server.stop_judging();
     desk.stop();
     desk.start();
