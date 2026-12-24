@@ -223,7 +223,8 @@ impl Plop {
 
     pub fn open_receive_folder(&mut self, cx: &mut Context<Self>) {
         let Some(snapshot) = &self.snapshot else {
-            return;
+            // It says what Plop is still doing, or why it can't start.
+            return self.open(None, cx);
         };
         let folder = snapshot.settings.receive_folder.clone();
         self.show_in_explorer(cx, move || {

@@ -175,6 +175,9 @@ pub struct Plop {
     pub is_demo: bool,
     #[cfg(test)]
     pub(crate) shown: Vec<Toast>,
+    /// How often the window was asked for.
+    #[cfg(test)]
+    opened: usize,
     started: Instant,
     update_checks: Schedule,
     /// How often a code for a phone that ran out is still replaced without asking.
@@ -227,6 +230,8 @@ impl Plop {
             is_demo: false,
             #[cfg(test)]
             shown: Vec::new(),
+            #[cfg(test)]
+            opened: 0,
             started,
             update_checks: Schedule::new(started),
             invites_left: 0,
@@ -316,6 +321,10 @@ impl Plop {
                     tracing::error!(why = ?problem.kind, "the engine couldn't start");
                 }
                 self.broken = words;
+                // Done much later, what was clicked would only surprise.
+                if !std::mem::take(&mut self.clicks).is_empty() {
+                    self.open(None, cx);
+                }
             }
         }
         self.look_for_alarms(cx);
@@ -855,6 +864,10 @@ impl Plop {
 
     /// Opens the window, or brings it to the front.
     pub fn open(&mut self, page: Option<Page>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.opened += 1;
+        }
         if let Some(page) = page {
             self.go_to(page, cx);
         }
@@ -1509,6 +1522,35 @@ pub(crate) mod tests {
         plop.update(cx, |plop, _| {
             assert_eq!(plop.stage(), Stage::Main);
             assert!(plop.engine.is_some() && !plop.is_starting);
+        });
+    }
+
+    #[gpui::test]
+    fn a_click_is_not_kept_when_the_start_fails(cx: &mut TestAppContext) {
+        for clicks in [0, 1] {
+            let (plop, asks, _) = started(cx);
+            plop.update(cx, |plop, cx| {
+                plop.engine = None;
+                plop.start_engine_with(|| Err(engine::closing()), cx);
+            });
+            for _ in 0..clicks {
+                let link = Click::OpenLink(id(1));
+                asks.unbounded_send(Ask::Click(link)).unwrap();
+            }
+            cx.run_until_parked();
+            plop.update(cx, |plop, _| {
+                assert!(plop.broken.is_some() && plop.clicks.is_empty());
+                assert_eq!(plop.opened, clicks, "the window says why");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn received_files_lead_to_the_window_until_plop_is_ready(cx: &mut TestAppContext) {
+        let (plop, ..) = started(cx);
+        plop.update(cx, |plop, cx| {
+            plop.open_receive_folder(cx);
+            assert_eq!(plop.opened, 1);
         });
     }
 
