@@ -1,10 +1,18 @@
 //! This process: what may enter it, how much memory it has, and what happens when it crashes.
 
 use std::io;
+use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
+use std::process::Child;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::Debug::{EXCEPTION_POINTERS, SetUnhandledExceptionFilter};
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, SetInformationJobObject,
+};
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -80,6 +88,35 @@ pub fn tell_plainly(title: &str, words: &str) {
     }
 }
 
+/// Ends the process it holds when it's dropped, or when this process ends in any way.
+pub struct Leash {
+    _job: OwnedHandle,
+}
+
+impl Leash {
+    /// Asking for more memory than `most` bytes fails in the held process.
+    pub fn hold(child: &Child, most: usize) -> io::Result<Self> {
+        // SAFETY: a new job without a name, which `OwnedHandle` closes.
+        let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, None)?.0) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_JOB_MEMORY;
+        limits.JobMemoryLimit = most;
+        let handle = HANDLE(job.as_raw_handle());
+        // SAFETY: both handles are open, and the limits have the size they're said to have.
+        unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size_of_val(&limits) as u32,
+            )?;
+            AssignProcessToJobObject(handle, HANDLE(child.as_raw_handle()))?;
+        }
+        Ok(Self { _job: job })
+    }
+}
+
 static ON_CRASH: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// Runs `then` when the process crashes outside Rust's own checks, such as in a graphics driver.
@@ -115,6 +152,19 @@ mod tests {
     fn measures_itself() {
         assert!(private_bytes().unwrap() > 100_000);
         assert!(idle_time() < Duration::from_secs(50 * 24 * 3600));
+    }
+
+    #[test]
+    fn a_held_process_ends_with_its_leash() {
+        let mut child = std::process::Command::new("cmd")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let leash = Leash::hold(&child, 200 << 20).unwrap();
+        assert!(child.try_wait().unwrap().is_none());
+        drop(leash);
+        child.wait().unwrap();
     }
 
     /// Starts this same test in a second process, which crashes the way a driver would.
