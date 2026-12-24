@@ -14,8 +14,8 @@ use windows::Win32::UI::Shell::{
     COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND,
     COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_PATH_TOO_LONG,
     COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, COPYENGINE_E_SHARING_VIOLATION_SRC, FOF_ALLOWUNDO,
-    FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation, IFileOperation,
-    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
+    FOF_NO_CONNECTED_ELEMENTS, FOF_NO_UI, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE, FileOperation,
+    IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
     SHCreateItemFromParsingName, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
@@ -56,8 +56,13 @@ fn recycle_one(file: &Path) -> io::Result<PathBuf> {
     let done = unsafe {
         let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(file.as_os_str()), None)?;
         let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        // Windows would take the folder "page_files" along with "page.htm".
         operation.SetOperationFlags(
-            FOF_ALLOWUNDO | FOF_NO_UI | FOFX_RECYCLEONDELETE | FOFX_EARLYFAILURE,
+            FOF_ALLOWUNDO
+                | FOF_NO_CONNECTED_ELEMENTS
+                | FOF_NO_UI
+                | FOFX_RECYCLEONDELETE
+                | FOFX_EARLYFAILURE,
         )?;
         let watcher: IFileOperationProgressSink = Watcher(outcome.clone()).into();
         operation.DeleteItem(&item, &watcher)?;
@@ -274,6 +279,23 @@ mod tests {
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         assert!(recycled[3].is_err(), "only files, never a folder");
         assert!(folder.0.is_dir());
+    }
+
+    #[test]
+    fn the_folder_beside_a_web_page_stays() {
+        let folder = Folder::new("page");
+        let names = ["page_files", "page.files", "page-Dateien"];
+        for (at, name) in names.iter().enumerate() {
+            let beside = folder.0.join(name);
+            std::fs::create_dir(&beside).unwrap();
+            std::fs::write(beside.join("mine.txt"), name).unwrap();
+            let page = folder.file(["page.htm", "page.html", "page.htm"][at]);
+            let recycled = recycle(std::slice::from_ref(&page)).remove(0).unwrap();
+            assert!(!page.exists());
+            let stayed = beside.join("mine.txt").exists();
+            remove_from_bin(&recycled);
+            assert!(stayed, "{name}");
+        }
     }
 
     #[test]
