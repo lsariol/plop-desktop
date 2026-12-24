@@ -26,7 +26,7 @@ function Step([string]$Name, [scriptblock]$Command) {
 
 Step 'rustfmt' { cargo fmt --all --check }
 Step 'clippy' { cargo clippy --workspace --all-targets -- -D warnings }
-Step 'tests' { cargo test --workspace }
+Step 'tests' { cargo test --workspace --no-fail-fast }
 Step 'cargo-deny' {
     $folder = & "$PSScriptRoot\get-tool.ps1" cargo-deny
     if ($LASTEXITCODE -eq 0) { & "$folder\cargo-deny.exe" check }
