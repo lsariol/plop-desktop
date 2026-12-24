@@ -1,7 +1,11 @@
 //! The database: devices, statements, transfers, settings, and what the library adds to them.
 
 mod library;
+#[cfg(test)]
+mod library_tests;
 mod tags;
+#[cfg(test)]
+mod upgrade_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};

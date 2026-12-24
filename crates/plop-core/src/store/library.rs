@@ -1,6 +1,7 @@
 //! Finding, reading and changing the library's items.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use plop_protocol::{Hash, Id};
 use rusqlite::types::Value;
@@ -20,8 +21,11 @@ const MOST_WORDS: usize = 12;
 const LONGEST_WORD: usize = 64;
 /// How many formats are offered to filter by.
 const MOST_FORMATS: i64 = 200;
-/// How many items are changed in one step, so that others get their turn at the database.
-const AT_ONCE: usize = 500;
+/// How many items are changed in one step, and what others get in between for their turn at the
+/// database. Taking an item's words out of the index takes some milliseconds.
+const MARKED_AT_ONCE: usize = 500;
+const FORGOTTEN_AT_ONCE: usize = 20;
+const TURN: Duration = Duration::from_millis(1);
 
 /// What a transfer has to be to count as an item.
 const IS_ITEM: &str = "(t.direction = 'outgoing' OR t.finished_at IS NOT NULL)";
@@ -361,7 +365,7 @@ impl Store {
 
     fn mark(&self, sql: &str, items: &[Id], on: bool) -> Result<Vec<Id>> {
         let mut changed = Vec::new();
-        for some in items.chunks(AT_ONCE) {
+        for some in items.chunks(MARKED_AT_ONCE) {
             let mut db = self.db();
             let change = db.transaction()?;
             {
@@ -407,7 +411,10 @@ impl Store {
     /// again. Returns those it removed.
     pub fn forget(&self, items: &[Id]) -> Result<Vec<Id>> {
         let mut gone = Vec::new();
-        for some in items.chunks(AT_ONCE) {
+        for (n, some) in items.chunks(FORGOTTEN_AT_ONCE).enumerate() {
+            if n > 0 {
+                std::thread::sleep(TURN);
+            }
             let mut db = self.db();
             let change = db.transaction()?;
             for id in some {
@@ -661,7 +668,14 @@ pub(super) fn upgrade(db: &Connection) -> Result<()> {
     let mut query =
         db.prepare("SELECT id, tags, added_at FROM transfers ORDER BY added_at, rowid")?;
     let transfers: Vec<(Id, Vec<String>, i64)> = query
-        .query_map([], |row| Ok((fixed(row, 0)?, json(row, 1)?, row.get(2)?)))?
+        // Tags that can't be read aren't worth not starting for. They stay where they are.
+        .query_map([], |row| {
+            Ok((
+                fixed(row, 0)?,
+                json(row, 1).unwrap_or_default(),
+                row.get(2)?,
+            ))
+        })?
         .collect::<Result<_, _>>()?;
     let mut naming = tags::Naming::new(db)?;
     for (id, names, at) in transfers {

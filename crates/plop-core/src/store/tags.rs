@@ -199,20 +199,20 @@ impl Store {
         let mut db = self.db();
         let change = db.transaction()?;
         let before = read_list(&change)?;
-        if complete {
-            let mut query = change.prepare("SELECT id FROM server_tags")?;
-            let known: Vec<Id> = query
-                .query_map([], |row| fixed(row, 0))?
-                .collect::<Result<_, _>>()?;
-            for id in known.iter().filter(|id| !tags.iter().any(|t| t.id == **id)) {
-                be_gone(&change, id, None)?;
-            }
-        }
         // In the order they happened, so a tag merged twice takes its items all the way.
         let mut tags: Vec<&TagRecord> = tags.iter().collect();
         tags.sort_by_key(|tag| tag.revision);
-        for tag in tags {
+        for tag in &tags {
             learn(&change, tag)?;
+        }
+        if complete {
+            // After the merges, so nothing is lost that has another tag to go to.
+            for id in handed_in(&change)? {
+                let is_it = |tag: &&TagRecord| tag.id == id && tag.state == TagState::Live;
+                if !tags.iter().any(is_it) {
+                    be_gone(&change, &id, None)?;
+                }
+            }
         }
         lay_over(&change)?;
         set(&change, REVISION, &revision.to_string())?;
@@ -263,6 +263,22 @@ fn be_gone(db: &Connection, tag: &Id, merged_into: Option<&Id>) -> Result<()> {
     }
     db.execute("DELETE FROM server_tags WHERE id = ?1", [blob(tag)])?;
     Ok(())
+}
+
+/// Every tag that's known or on an item here, except new ones the server doesn't have yet.
+fn handed_in(db: &Connection) -> Result<Vec<Id>> {
+    let mut query =
+        db.prepare_cached("SELECT id FROM server_tags UNION SELECT tag FROM item_tags")?;
+    let mut tags: Vec<Id> = query
+        .query_map([], |row| fixed(row, 0))?
+        .collect::<Result<_, _>>()?;
+    let changes = unheard(db)?;
+    let is_new = |tag: &Id| {
+        let mut changes = changes.iter();
+        changes.any(|(_, change)| matches!(change, Change::Create { id, .. } if id == tag))
+    };
+    tags.retain(|tag| !is_new(tag));
+    Ok(tags)
 }
 
 fn move_items(db: &Connection, old: &Id, new: &Id) -> Result<()> {

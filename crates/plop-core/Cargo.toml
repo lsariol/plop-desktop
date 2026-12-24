@@ -26,6 +26,7 @@ zeroize.workspace = true
 [dev-dependencies]
 plop-fake.workspace = true
 futures-executor = { version = "0.3", default-features = false, features = ["std"] }
+rusqlite = { version = "0.44", features = ["hooks"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
