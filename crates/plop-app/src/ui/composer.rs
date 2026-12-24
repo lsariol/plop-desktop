@@ -21,7 +21,7 @@ use crate::drafts::{Attached, Found, Place};
 use crate::outbox;
 use crate::present::{self, Tone};
 use crate::text::{self, count};
-use crate::theme::{Colors as _, color};
+use crate::theme::{Colors as _, color, em};
 
 actions!(composer, [SendNow, PasteHere, NextField, FieldBefore]);
 
@@ -331,7 +331,7 @@ impl Composer {
                 Input::new(&self.tag)
                     .aria_label("Add a tag")
                     .disabled(composing.is_sending)
-                    .min_h(px(42.))
+                    .min_h(em(42.))
                     .bg(color(cx.colors().surface))
                     .rounded(px(12.))
                     .focus_ring(false),
@@ -405,7 +405,7 @@ impl Composer {
                     v_flex()
                         .gap(px(6.))
                         .child(label("Message", cx))
-                        .child(ringed("message", 12., self.message(cx).h(px(150.)))),
+                        .child(ringed("message", 12., self.message(cx).h(em(150.)))),
                 ))
                 .child(
                     v_flex()
@@ -458,7 +458,7 @@ impl Composer {
                     .child(div().flex_1().min_w_0().child(self.to(snapshot, cx)))
                     .child(self.pin(cx)),
             )
-            .child(div().flex_1().min_h(px(64.)).child(
+            .child(div().flex_1().min_h(em(64.)).child(
                 ringed("message", 12., self.message(cx).h(gpui::relative(1.))).full_height(),
             ))
             .child(self.files(Some(room), cx).flex_none())
@@ -508,7 +508,7 @@ impl Composer {
                     "Add your phone, or sign in to Plop on another PC. Then you can send to it from here.",
                     cx,
                 )
-                .max_w(px(380.))
+                .max_w(em(380.))
                 .text_center(),
             )
             .child(main_button("add", "Add a phone").on_click(cx.listener(
@@ -525,7 +525,7 @@ impl Composer {
 
 fn presence(device: &Device, cx: &App) -> Div {
     let (tone, words) = present::presence(device);
-    widgets::state(tone, words, cx).text_size(px(14.))
+    widgets::state(tone, words, cx).text_size(em(14.))
 }
 
 /// Takes files dropped anywhere on `content`, and shows where they would go meanwhile.

@@ -15,6 +15,17 @@ pub enum OnClose {
     Quit,
 }
 
+/// How the library shows its things.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    #[default]
+    Tiles,
+    List,
+    /// Photos and videos only.
+    Gallery,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -31,6 +42,8 @@ pub struct Preferences {
     pub shortcut: Option<String>,
     /// Quick Send stays in front of other windows.
     pub quick_on_top: bool,
+    /// For Received and Sent alike.
+    pub view: View,
 }
 
 /// The first of these that's free opens Quick Send until the person chooses another. Ctrl+Alt+P
@@ -48,6 +61,7 @@ impl Default for Preferences {
             use_shortcut: true,
             shortcut: None,
             quick_on_top: true,
+            view: View::default(),
         }
     }
 }
@@ -142,6 +156,7 @@ mod tests {
             on_close: OnClose::Quit,
             notifications: false,
             server: Some("https://plop.example".into()),
+            view: View::List,
             ..Preferences::default()
         };
         changed.save(&folder).unwrap();

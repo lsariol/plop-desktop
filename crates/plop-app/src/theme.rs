@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use gpui::{App, Global, Hsla, WindowAppearance, px, rgb};
+use gpui::{App, Global, Hsla, Rems, WindowAppearance, px, rems, rgb};
 use gpui_component::{Theme, ThemeMode};
 use plop_os::window::ContrastTheme;
 
@@ -12,30 +12,43 @@ const FONT: &str = "Figtree";
 /// Windows' own, if Plop's can't be used. It also shows the letters that Plop's doesn't have.
 const PLAIN_FONT: &str = "Segoe UI";
 
-struct Current(Palette);
+/// The colors, and how much larger than usual the text is.
+#[derive(PartialEq)]
+struct Current(Palette, f32);
 impl Global for Current {}
 
 struct Font(&'static str);
 impl Global for Font {}
 
-/// Colors a test asks for, whatever Windows is set to.
+/// Colors and a text size that a test asks for, whatever Windows is set to.
 #[cfg(test)]
-pub struct Forced(pub Palette);
+pub struct Forced(pub Palette, pub f32);
 #[cfg(test)]
 impl Global for Forced {}
 
 pub trait Colors {
     fn colors(&self) -> Palette;
+    /// How much larger than usual the text is, 1 for Windows' usual size.
+    fn text_scale(&self) -> f32;
 }
 
 impl Colors for App {
     fn colors(&self) -> Palette {
         self.global::<Current>().0
     }
+
+    fn text_scale(&self) -> f32 {
+        self.global::<Current>().1
+    }
 }
 
 pub fn color(value: u32) -> Hsla {
     rgb(value).into()
+}
+
+/// A length that grows with the text, for 16 pixels at Windows' usual text size.
+pub fn em(pixels: f32) -> Rems {
+    rems(pixels / 16.)
 }
 
 pub fn faint(value: u32, alpha: f32) -> Hsla {
@@ -54,12 +67,19 @@ pub fn load_font(cx: &mut App) {
     cx.set_global(Font(font));
 }
 
+/// What Windows is set to: its app theme and how large the text is.
+fn in_windows(cx: &App) -> Current {
+    #[cfg(test)]
+    return match cx.try_global::<Forced>() {
+        Some(forced) => Current(forced.0, forced.1),
+        None => Current(palette(cx), 1.),
+    };
+    #[cfg(not(test))]
+    Current(palette(cx), plop_os::window::text_scale())
+}
+
 /// Windows' app theme, except that a contrast theme always counts.
 fn palette(cx: &App) -> Palette {
-    #[cfg(test)]
-    if let Some(forced) = cx.try_global::<Forced>() {
-        return forced.0;
-    }
     if let Some(theme) = plop_os::window::contrast_theme() {
         return in_contrast(theme);
     }
@@ -90,21 +110,24 @@ pub fn in_contrast(theme: ContrastTheme) -> Palette {
         success: theme.text,
         warning: theme.text,
         error: theme.text,
+        // Contrast themes have no more colors, and a tag's name is what counts.
+        tags: [theme.text; 8],
     }
 }
 
-/// Reads Windows' theme again, and answers whether the colors changed.
+/// Reads Windows' theme and text size again, and answers whether either changed.
 pub fn refresh(cx: &mut App) -> bool {
-    let palette = palette(cx);
-    if cx.try_global::<Current>().is_some_and(|c| c.0 == palette) {
+    let current = in_windows(cx);
+    if cx.try_global::<Current>() == Some(&current) {
         return false;
     }
-    cx.set_global(Current(palette));
-    apply(palette, cx);
+    let Current(palette, scale) = current;
+    cx.set_global(current);
+    apply(palette, scale, cx);
     true
 }
 
-fn apply(p: Palette, cx: &mut App) {
+fn apply(p: Palette, scale: f32, cx: &mut App) {
     let mode = if p.is_dark {
         ThemeMode::Dark
     } else {
@@ -114,6 +137,7 @@ fn apply(p: Palette, cx: &mut App) {
     Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
         theme.font_family = font.into();
+        theme.font_size = px(16. * scale);
         theme.radius = px(12.);
         theme.radius_lg = px(16.);
         theme.shadow = false;
@@ -187,7 +211,7 @@ mod tests {
                 for text in [p.text, p.muted, p.success, p.warning, p.error] {
                     assert!(contrast(text, on) >= 4.5, "{text:06X} on {on:06X}");
                 }
-                for shape in [p.accent, p.muted, p.primary] {
+                for shape in [p.accent, p.muted, p.primary].into_iter().chain(p.tags) {
                     assert!(contrast(shape, on) >= 3.0, "{shape:06X} on {on:06X}");
                 }
             }
@@ -200,6 +224,33 @@ mod tests {
                 (p.primary, p.track),
             ] {
                 assert!(contrast(text, on) >= 4.5, "{text:06X} on {on:06X}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_dot_of_a_tag_can_be_seen_wherever_it_is() {
+        // The colors of Windows' own dark and light contrast themes.
+        let contrasts = [
+            [0x202020, 0xFFFFFF, 0x75E9FC, 0x8EE3F0, 0x263B50],
+            [0xFFFAEF, 0x3D3D3D, 0x1C5E75, 0x903909, 0xFFF5E3],
+        ];
+        let contrasts = contrasts.map(|[window, text, link, highlight, on_highlight]| {
+            in_contrast(ContrastTheme {
+                window,
+                text,
+                link,
+                highlight,
+                on_highlight,
+            })
+        });
+        let colors = crate::ui::TAG_COLORS.map(|(tint, _)| tint);
+        for p in [LIGHT, DARK].into_iter().chain(contrasts) {
+            for tint in colors {
+                for (ground, is_selected) in [(p.surface, false), (p.selected, true)] {
+                    let dot = p.tag(tint, is_selected);
+                    assert!(contrast(dot, ground) >= 3.0, "{dot:06X} on {ground:06X}");
+                }
             }
         }
     }

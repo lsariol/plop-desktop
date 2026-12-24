@@ -1,5 +1,7 @@
 //! Draws every scene of the demo in windows that exist only in memory, or into picture files.
 
+mod library;
+
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
@@ -22,6 +24,7 @@ use crate::drafts::{Draft, Place};
 use crate::engine::{Answer, Engine};
 use crate::palette::{DARK, LIGHT, Palette};
 use crate::profile::Profile;
+use crate::thumbnails::{Starting, helper};
 use crate::{demo, quick, theme};
 
 const SMALLEST: Size<Pixels> = Size {
@@ -44,7 +47,7 @@ const TALL: [&str; 6] = [
     "sent-long",
 ];
 
-const PAGES: [&str; 43] = [
+const PAGES: [&str; 64] = [
     "welcome",
     "expired",
     "removed",
@@ -56,6 +59,9 @@ const PAGES: [&str; 43] = [
     "done",
     "empty",
     "received",
+    "received-list",
+    "many",
+    "many-list",
     "receiving",
     "trouble",
     "database",
@@ -85,9 +91,27 @@ const PAGES: [&str; 43] = [
     "send-alone",
     "send-long",
     "sent",
+    "sent-list",
     "sent-over",
     "sent-long",
+    "sent-long-list",
     "sent-empty",
+    "received-gallery",
+    "details-photos",
+    "details-photo",
+    "details-video",
+    "details-both",
+    "details-message",
+    "details-link",
+    "details-papers",
+    "details-missing",
+    "details-program",
+    "details-failed",
+    "details-moving",
+    "details-sent",
+    "details-stuck",
+    "tags",
+    "tags-none",
 ];
 
 /// In Quick Send's window.
@@ -103,7 +127,7 @@ const QUICK: [&str; 9] = [
     "quick-long",
 ];
 
-const QUESTIONS: [&str; 11] = [
+const QUESTIONS: [&str; 23] = [
     "remove",
     "remove-phone",
     "remove-both",
@@ -115,15 +139,31 @@ const QUESTIONS: [&str; 11] = [
     "quit",
     "install",
     "sign-out",
+    "forget",
+    "forget-many",
+    "forget-sent",
+    "delete",
+    "delete-both",
+    "delete-message",
+    "delete-many",
+    "keeps",
+    "tag-new",
+    "tag-rename",
+    "tag-merge",
+    "tag-delete",
 ];
 
-fn start(cx: &mut App) -> Entity<Plop> {
+pub(super) fn start(cx: &mut App) -> Entity<Plop> {
     let mut profile = Profile::find().unwrap();
     profile.settings = std::env::temp_dir().join("plop-test-no-settings");
     profile.data = std::env::temp_dir().join("plop-test-no-data");
     let (_, asks) = unbounded();
     let plop = Plop::start(Rc::new(profile), asks, cx);
-    plop.update(cx, |plop, _| plop.is_demo = true);
+    plop.update(cx, |plop, cx| {
+        plop.is_demo = true;
+        let (demo, events) = demo::Demo::new(cx.background_executor());
+        plop.use_engine(Rc::new(demo), events, cx);
+    });
     plop
 }
 
@@ -177,8 +217,25 @@ fn every_scene_can_be_drawn(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_slow_start_says_what_it_is_doing(cx: &mut TestAppContext) {
+    draw("received", USUAL, cx, |plop, cx| {
+        plop.update(cx, |plop, cx| {
+            plop.snapshot = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("getting-ready"), None);
+        cx.executor().advance_clock(Duration::from_millis(500));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("getting-ready").is_some());
+    });
+}
+
+#[gpui::test]
 fn a_question_never_hides_its_buttons(cx: &mut TestAppContext) {
-    for scene in QUESTIONS {
+    let sizes = QUESTIONS.map(|scene| [(scene, 1.), (scene, 1.5), (scene, 2.25)]);
+    for (scene, text) in sizes.concat() {
+        cx.update(|cx| cx.set_global(theme::Forced(LIGHT, text)));
         draw(scene, SMALLEST, cx, |_, cx| {
             let buttons = cx.debug_bounds("buttons").expect("a question has buttons");
             let dialog = cx.debug_bounds("dialog-0").expect("a question is a dialog");
@@ -194,6 +251,22 @@ fn a_question_never_hides_its_buttons(cx: &mut TestAppContext) {
             assert!(dialog.bottom() <= SMALLEST.height, "{scene}: {dialog:?}");
         });
     }
+}
+
+#[gpui::test]
+fn a_long_question_can_be_read_with_the_keyboard(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(theme::Forced(LIGHT, 2.25)));
+    draw("delete-many", SMALLEST, cx, |_, cx| {
+        let hidden = |cx: &mut VisualTestContext| {
+            let words = cx.debug_bounds("question").expect("there's a question");
+            words.bottom() - cx.debug_bounds("buttons").unwrap().top()
+        };
+        assert!(hidden(cx) > px(0.), "it should be too long for this window");
+        press("pagedown pagedown pagedown pagedown", cx);
+        assert!(hidden(cx) <= px(0.), "{:?}", hidden(cx));
+        press("home", cx);
+        assert!(hidden(cx) > px(0.));
+    });
 }
 
 #[gpui::test]
@@ -231,7 +304,7 @@ fn a_list_of_devices_shows_that_it_goes_on(cx: &mut TestAppContext) {
 }
 
 /// Presses and lets go of each key, as buttons wait for the second.
-fn press(keys: &str, cx: &mut VisualTestContext) {
+pub(super) fn press(keys: &str, cx: &mut VisualTestContext) {
     for key in keys.split(' ') {
         cx.simulate_keystrokes(key);
         let keystroke = gpui::Keystroke::parse(key).unwrap();
@@ -415,6 +488,7 @@ fn the_send_button_is_always_in_sight(cx: &mut TestAppContext) {
 
 /// Writes every scene in every theme to `.dev/shots`. Its windows are never shown:
 /// cargo test -p plop-app pictures -- --ignored
+/// With PLOP_PICTURES=library, only those with that in their name.
 #[test]
 #[ignore = "makes pictures to look at"]
 fn pictures() {
@@ -425,6 +499,8 @@ fn pictures() {
             gpui_component::init(cx);
             super::bind_keys(cx);
             theme::load_font(cx);
+            demo::pictures::make().unwrap();
+            cx.set_global(Starting(helper::beside));
             cx.spawn(async |cx| {
                 let night = theme::in_contrast(ContrastTheme {
                     window: 0x000000,
@@ -435,10 +511,24 @@ fn pictures() {
                 });
                 for (name, palette) in [("light", LIGHT), ("dark", DARK), ("contrast", night)] {
                     for scene in PAGES.into_iter().chain(QUESTIONS).chain(QUICK) {
-                        take(scene, None, name, palette, cx).await.unwrap();
+                        let shot = Shot::of(scene, name);
+                        shot.take(palette, cx).await.unwrap();
                     }
                     for (scene, act) in ACTS {
-                        take(scene, Some(act), name, palette, cx).await.unwrap();
+                        let shot = Shot::of(scene, name).after(act);
+                        shot.take(palette, cx).await.unwrap();
+                    }
+                    let usual =
+                        LIBRARY.map(|(scene, size, keys, file)| (scene, size, keys, 1., file));
+                    for (scene, size, keys, text, file) in usual.into_iter().chain(ENLARGED) {
+                        let shot = Shot {
+                            scene,
+                            act: (!keys.is_empty()).then_some(Act::Keys(keys)),
+                            size: gpui::size(px(size.0), px(size.1)),
+                            text,
+                            file: format!("library/{file}-{name}"),
+                        };
+                        shot.take(palette, cx).await.unwrap();
                     }
                 }
                 cx.update(|cx| cx.quit());
@@ -456,7 +546,153 @@ enum Act {
     Open(u16, u16),
     /// Changes Quick Send's shortcut.
     Record,
+    /// Presses keys one after the other: `tab*3` three times, and `wait` lets things settle.
+    Keys(&'static str),
 }
+
+/// A scene, the window's size, the keys pressed in it and the picture's name.
+type InLibrary = (&'static str, (f32, f32), &'static str, &'static str);
+
+const LIBRARY: [InLibrary; 54] = [
+    ("received", (900., 1000.), "", "received-tiles"),
+    ("received", (900., 1000.), "end", "received-tiles-end"),
+    ("received", (640., 900.), "", "received-tiles-narrow"),
+    ("received", (1500., 950.), "", "received-tiles-wide"),
+    ("received-list", (900., 1000.), "", "received-list"),
+    ("received-list", (640., 700.), "", "received-list-narrow"),
+    ("received-gallery", (900., 800.), "", "received-gallery"),
+    (
+        "received-gallery",
+        (640., 600.),
+        "",
+        "received-gallery-narrow",
+    ),
+    ("empty", (900., 660.), "", "received-empty"),
+    ("empty-gallery", (900., 660.), "", "received-gallery-empty"),
+    ("receiving", (900., 660.), "", "received-under-way"),
+    ("sent", (900., 1000.), "", "sent-tiles"),
+    ("sent-list", (900., 800.), "", "sent-list"),
+    ("sent-over", (900., 660.), "", "sent-went-wrong"),
+    (
+        "received",
+        (900., 660.),
+        "right shift-right shift-down",
+        "received-selected",
+    ),
+    (
+        "received-list",
+        (900., 660.),
+        "down shift-down shift-down",
+        "received-list-selected",
+    ),
+    ("received", (900., 760.), "right menu", "received-menu"),
+    (
+        "received",
+        (900., 660.),
+        "ctrl-a menu",
+        "received-menu-of-several",
+    ),
+    (
+        "received",
+        (900., 660.),
+        "ctrl-f p a n c a k e",
+        "search-found",
+    ),
+    (
+        "received",
+        (900., 660.),
+        "ctrl-f z e b r a",
+        "search-nothing",
+    ),
+    ("received", (900., 900.), "ctrl-f tab enter wait", "filters"),
+    (
+        "received",
+        (640., 560.),
+        "ctrl-f tab enter wait",
+        "filters-narrow",
+    ),
+    (
+        "received",
+        (900., 900.),
+        "ctrl-f tab enter wait tab*2 enter tab enter wait escape wait",
+        "filters-active",
+    ),
+    ("many", (900., 800.), "ctrl-f tab*2 enter wait", "calendar"),
+    (
+        "many",
+        (640., 660.),
+        "ctrl-f tab*2 enter wait",
+        "calendar-narrow",
+    ),
+    (
+        "many",
+        (900., 800.),
+        "ctrl-f tab*2 enter wait tab*3 left*2 up",
+        "calendar-keyboard",
+    ),
+    (
+        "received",
+        (900., 760.),
+        "right shift-right shift-tab*8 enter wait",
+        "tags-of-several",
+    ),
+    ("details-photos", (900., 1100.), "", "details-photos"),
+    ("details-photos", (1300., 900.), "", "details-photos-wide"),
+    ("details-photo", (1300., 900.), "", "details-photo-wide"),
+    ("details-photo", (640., 700.), "", "details-photo-narrow"),
+    ("details-video", (900., 800.), "", "details-video"),
+    ("details-both", (1300., 900.), "", "details-both"),
+    ("details-message", (900., 800.), "", "details-message"),
+    ("details-link", (900., 800.), "", "details-link"),
+    ("details-papers", (900., 900.), "", "details-papers"),
+    ("details-missing", (900., 800.), "", "details-missing"),
+    ("details-program", (900., 800.), "", "details-program"),
+    ("details-failed", (900., 800.), "", "details-failed"),
+    ("details-moving", (900., 800.), "", "details-moving"),
+    ("details-sent", (1300., 900.), "", "details-sent"),
+    ("details-stuck", (900., 800.), "", "details-stuck"),
+    ("tags", (900., 660.), "", "tags"),
+    ("tags", (900., 760.), "tab*8 enter", "tags-open"),
+    ("tags-none", (900., 660.), "", "tags-none"),
+    ("forget", (900., 660.), "", "ask-forget"),
+    ("forget-many", (900., 660.), "", "ask-forget-many"),
+    ("delete", (900., 660.), "", "ask-delete"),
+    ("delete-both", (900., 660.), "", "ask-delete-both"),
+    ("delete-many", (900., 660.), "", "ask-delete-many"),
+    ("forget-sent", (900., 660.), "", "ask-forget-sent"),
+    ("keeps", (900., 660.), "", "ask-keeps"),
+    ("tag-merge", (900., 660.), "", "ask-tag-merge"),
+    ("settings", (900., 1500.), "", "settings"),
+];
+
+/// The same with the text enlarged in Windows: the scene, the window's size, the keys, how much
+/// and the picture's name.
+type Enlarged = (&'static str, (f32, f32), &'static str, f32, &'static str);
+
+const ENLARGED: [Enlarged; 10] = [
+    ("received", (900., 900.), "", 1.5, "large-text-tiles"),
+    ("received", (900., 900.), "", 2.25, "largest-text-tiles"),
+    ("received", (640., 480.), "", 2.25, "largest-text-smallest"),
+    ("received-list", (900., 900.), "", 2.25, "largest-text-list"),
+    (
+        "received",
+        (900., 900.),
+        "ctrl-f tab enter wait",
+        2.,
+        "large-text-filters",
+    ),
+    (
+        "many",
+        (900., 900.),
+        "ctrl-f tab*2 enter wait",
+        2.,
+        "large-text-calendar",
+    ),
+    ("details-both", (900., 900.), "", 2., "large-text-details"),
+    ("tags", (900., 900.), "tab*8 enter", 2., "large-text-tags"),
+    ("delete-many", (640., 480.), "", 2.25, "largest-text-ask"),
+    ("settings", (900., 900.), "", 2., "large-text-settings"),
+];
 
 const ACTS: [(&str, Act); 6] = [
     ("send-full", Act::Drag),
@@ -486,7 +722,34 @@ fn perform(act: Act, plop: &Entity<Plop>, window: &mut Window, cx: &mut App) {
             window.dispatch_event(PlatformInput::MouseDown(press), cx);
         }
         Act::Record => plop.update(cx, |plop, cx| plop.record_shortcut(window, cx)),
+        // They need time in between; see `press_in`.
+        Act::Keys(_) => {}
     }
+}
+
+async fn press_in(
+    keys: &str,
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // From the search, Escape leads to the library.
+    for key in ["ctrl-f", "escape"].into_iter().chain(keys.split(' ')) {
+        if key == "wait" {
+            settle(window, cx).await?;
+            continue;
+        }
+        let (key, times) = key.split_once('*').unwrap_or((key, "1"));
+        for _ in 0..times.parse()? {
+            let keystroke = gpui::Keystroke::parse(key)?;
+            window.update(cx, |_, window, cx| {
+                window.dispatch_keystroke(keystroke.clone(), cx);
+                let up = PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke });
+                window.dispatch_event(up, cx);
+                window.draw(cx).clear(cx);
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Pictures load and movements end between the frames.
@@ -500,60 +763,94 @@ async fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) -> gpui::Result<()> 
     Ok(())
 }
 
-async fn take(
-    scene: &str,
+/// A picture of a scene to take.
+struct Shot {
+    scene: &'static str,
     act: Option<Act>,
-    name: &str,
-    palette: Palette,
-    cx: &mut AsyncApp,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (window, plop) = cx.update(|cx| {
-        cx.set_global(theme::Forced(palette));
-        theme::refresh(cx);
-        let plop = start(cx);
-        let options = WindowOptions {
-            focus: false,
-            show: false,
-            ..Default::default()
+    size: Size<Pixels>,
+    /// How much larger than usual the text is.
+    text: f32,
+    /// In `.dev/shots`, without its ending.
+    file: String,
+}
+
+impl Shot {
+    fn of(scene: &'static str, palette: &str) -> Self {
+        let size = if demo::is_quick(scene) {
+            quick::SIZE
+        } else if TALL.contains(&scene) {
+            gpui::size(USUAL.width, px(1200.))
+        } else {
+            USUAL
         };
-        let window = cx.open_window(options, |window, cx| {
-            cx.new(|cx| root(scene, &plop, window, cx))
-        })?;
-        plop.update(cx, |plop, cx| demo::show(scene, plop, cx));
-        gpui::Result::<_>::Ok((AnyWindowHandle::from(window), plop))
-    })?;
-    let (number, scale) = window.update(cx, |_, window, _| {
-        (crate::app::handle(window), window.scale_factor())
-    })?;
-    let pixels = |length: Pixels| (f32::from(length) * scale) as i32;
-    // GPUI only notices the new size outside its own updates.
-    let size = if demo::is_quick(scene) {
-        quick::SIZE
-    } else if TALL.contains(&scene) {
-        gpui::size(USUAL.width, px(1200.))
-    } else {
-        USUAL
-    };
-    plop_os::window::resize_quietly(number, pixels(size.width), pixels(size.height));
-    settle(window, cx).await?;
-    if let Some(act) = act {
-        window.update(cx, |_, window, cx| perform(act, &plop, window, cx))?;
-        settle(window, cx).await?;
+        Self {
+            scene,
+            act: None,
+            size,
+            text: 1.,
+            file: format!("{palette}-{scene}"),
+        }
     }
-    let picture = window.update(cx, |_, window, _| window.render_to_image())??;
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dev/shots");
-    std::fs::create_dir_all(&folder)?;
-    let act = match act {
-        None => "",
-        Some(Act::Drag) => "-drag",
-        Some(Act::Open(..)) => "-open",
-        Some(Act::Record) => "-record",
-    };
-    picture.save(folder.join(format!("{name}-{scene}{act}.png")))?;
-    window.update(cx, |_, window, cx| {
-        // Files held over one window would be held over the next one too.
-        window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
-        window.remove_window();
-    })?;
-    Ok(())
+
+    fn after(mut self, act: Act) -> Self {
+        self.file += match act {
+            Act::Drag => "-drag",
+            Act::Open(..) => "-open",
+            Act::Record => "-record",
+            Act::Keys(_) => "-keys",
+        };
+        self.act = Some(act);
+        self
+    }
+
+    async fn take(
+        self,
+        palette: Palette,
+        cx: &mut AsyncApp,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let wanted = std::env::var("PLOP_PICTURES").unwrap_or_default();
+        if !self.file.contains(&wanted) {
+            return Ok(());
+        }
+        let (window, plop) = cx.update(|cx| {
+            cx.set_global(theme::Forced(palette, self.text));
+            theme::refresh(cx);
+            let plop = start(cx);
+            let options = WindowOptions {
+                focus: false,
+                show: false,
+                ..Default::default()
+            };
+            let window = cx.open_window(options, |window, cx| {
+                cx.new(|cx| root(self.scene, &plop, window, cx))
+            })?;
+            plop.update(cx, |plop, cx| demo::show(self.scene, plop, cx));
+            gpui::Result::<_>::Ok((AnyWindowHandle::from(window), plop))
+        })?;
+        let (number, scale) = window.update(cx, |_, window, _| {
+            (crate::app::handle(window), window.scale_factor())
+        })?;
+        let pixels = |length: Pixels| (f32::from(length) * scale) as i32;
+        // GPUI only notices the new size outside its own updates.
+        plop_os::window::resize_quietly(number, pixels(self.size.width), pixels(self.size.height));
+        settle(window, cx).await?;
+        if let Some(act) = self.act {
+            window.update(cx, |_, window, cx| perform(act, &plop, window, cx))?;
+            if let Act::Keys(keys) = act {
+                press_in(keys, window, cx).await?;
+            }
+            settle(window, cx).await?;
+        }
+        let picture = window.update(cx, |_, window, _| window.render_to_image())??;
+        let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dev/shots");
+        let file = shots.join(format!("{}.png", self.file));
+        std::fs::create_dir_all(file.parent().unwrap_or(&shots))?;
+        picture.save(file)?;
+        window.update(cx, |_, window, cx| {
+            // Files held over one window would be held over the next one too.
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
+            window.remove_window();
+        })?;
+        Ok(())
+    }
 }

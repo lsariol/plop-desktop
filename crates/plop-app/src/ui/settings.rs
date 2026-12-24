@@ -22,8 +22,8 @@ use crate::outbox;
 use crate::preferences::{OnClose, SHORTCUTS};
 use crate::present::{self, Tone};
 use crate::quick::{Recording, Shortcut};
-use crate::text::plain;
-use crate::theme::{Colors as _, color};
+use crate::text::{keeps_words, plain};
+use crate::theme::{Colors as _, color, em};
 use crate::updates::Update;
 
 pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
@@ -38,6 +38,7 @@ pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
                 [
                     ("quick_send", quick_send(plop, cx)),
                     ("receive_folder", receive_folder(plop, cx)),
+                    ("library", library(plop, cx)),
                     ("startup", startup(plop, cx)),
                     ("closing", closing(plop, cx)),
                     ("notifications", notifications(plop, cx)),
@@ -58,14 +59,15 @@ fn setting(
     cx: &App,
 ) -> gpui::Div {
     h_flex()
+        .flex_wrap()
         .gap(px(16.))
         .child(
             v_flex()
                 .flex_1()
-                .min_w_0()
+                .min_w(em(190.))
                 .gap(px(3.))
                 .child(strong(name))
-                .child(soft(meaning, cx).line_height(px(20.))),
+                .child(soft(meaning, cx).line_height(em(20.))),
         )
         .child(div().flex_none().child(control))
 }
@@ -266,6 +268,64 @@ pub fn receive_folder(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
     setting("Files are saved in", folder, button, cx)
 }
 
+/// How long the library is kept, and a copy of it.
+fn library(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
+    let snapshot = plop.read(cx).snapshot.as_ref();
+    let keeps = snapshot.and_then(|s| s.settings.library_keeps);
+    let words = |days: Option<u32>| days.map_or("Forever".to_owned(), keeps_words);
+    let mut periods = vec![None, Some(30), Some(90), Some(365), Some(1095)];
+    if !periods.contains(&keeps) {
+        periods.push(keeps);
+    }
+    let choices = periods
+        .into_iter()
+        .map(|days| Choice {
+            value: days,
+            words: words(days),
+            is_chosen: days == keeps,
+        })
+        .collect();
+    let choose = {
+        let plop = plop.clone();
+        move |days: Option<u32>, cx: &mut App| {
+            plop.update(cx, |plop, cx| match days {
+                Some(days) if Some(days) != keeps => plop.ask(Some(Asking::Keeps(days)), cx),
+                Some(_) => {}
+                None => plop.run_and_tell(Command::SetLibraryKeeps { days: None }, cx),
+            });
+        }
+    };
+    let picker = picker(
+        "keeps",
+        "Keep the list of what you received and sent",
+        words(keeps),
+        choices,
+        choose,
+        cx,
+    );
+    let meaning = match keeps {
+        None => "Plop forgets nothing unless you remove it.",
+        Some(_) => {
+            "Older things leave the list as time passes. Favorites stay. Received files and messages stay in the folder."
+        }
+    };
+    let export = plain_button("export", "Save as a file", cx)
+        .accessibility_label("Save the list as a file")
+        .on_click({
+            let plop = plop.clone();
+            move |_, _, cx| plop.update(cx, Plop::export_library)
+        });
+    v_flex()
+        .gap(px(16.))
+        .child(setting("Keep the list for", meaning, picker, cx))
+        .child(setting(
+            "A copy of the list",
+            "Everything you received and sent, as a JSON file. Your files aren't in it.",
+            export,
+            cx,
+        ))
+}
+
 pub fn startup(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
     let state = plop.read(cx).startup;
     let plop = plop.clone();
@@ -399,7 +459,7 @@ fn version(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
                 .min_w_0()
                 .gap(px(3.))
                 .child(strong(concat!("Version ", env!("CARGO_PKG_VERSION"))))
-                .child(soft(update.words(), cx).line_height(px(20.))),
+                .child(soft(update.words(), cx).line_height(em(20.))),
         )
         .children(button)
 }

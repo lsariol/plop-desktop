@@ -12,12 +12,10 @@ use jiff::tz::TimeZone;
 
 use crate::text::{count, list, plain, shorten, show, size, until};
 
-/// Files listed on a card before "and 4 more".
-const FILES_SHOWN: usize = 4;
-/// Lines and characters of a message before "Show all".
-const FOLDED: (usize, usize) = (6, 420);
-/// And after it. Laying out a longer one would hold up everything else.
-const UNFOLDED: (usize, usize) = (200, 10_000);
+/// Lines and characters of a message in the library.
+const BEGINNING: (usize, usize) = (6, 420);
+/// And where it's shown by itself. Laying out a longer one would hold up everything else.
+const WHOLE: (usize, usize) = (200, 10_000);
 
 /// Characters of a name where a whole one could be in the way.
 pub const SHORT_NAME: usize = 32;
@@ -64,38 +62,30 @@ pub enum Part {
     Photos,
 }
 
-/// Something a person can do with a transfer.
+/// Something a person can do with what was sent or received.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Offer {
     OpenLink(String),
     Copy(Part),
-    OpenFolder,
+    ShowInFolder,
     TryAgain,
     Decline,
     Cancel,
     SendAgain,
 }
 
-/// A transfer as the lists show it.
+/// How a transfer is going, and what can be done about it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Card {
     pub id: Id,
-    /// The file, how many there are, or that it's a message.
-    pub name: String,
     /// `From iPhone` or `To iPhone`.
     pub peer: String,
-    pub tags: Vec<String>,
-    pub at: i64,
     /// As much of the message as there's room for.
     pub text: Option<String>,
-    /// Whether a long message is folded. None for a short one.
-    pub folded: Option<bool>,
-    /// The message is too long to show whole, even unfolded.
+    /// The message is longer than that.
     pub is_cut: bool,
-    /// Name and size.
-    pub files: Vec<(String, String)>,
-    pub more_files: usize,
-    pub bytes: u64,
+    /// The web addresses that can be seen in `text`.
+    pub links: Vec<String>,
     /// How it's going, in a word or two.
     pub state: (Tone, String),
     /// What the state means, if there's more to know.
@@ -105,15 +95,9 @@ pub struct Card {
     pub offers: Vec<Offer>,
 }
 
-/// What arrived, newest first.
-pub fn received(snapshot: &Snapshot, unfolded: &HashSet<Id>) -> Vec<Card> {
-    let incoming = |t: &&Transfer| t.direction == Direction::Incoming;
-    snapshot
-        .transfers
-        .iter()
-        .filter(incoming)
-        .map(|t| card(t, unfolded.contains(&t.id)))
-        .collect()
+/// Something that arrived or is arriving. `is_alone` when it has the page for itself.
+pub fn received_card(transfer: &Transfer, is_alone: bool) -> Card {
+    card(transfer, is_alone)
 }
 
 /// The pictures the person pasted, which Plop keeps only until they're delivered.
@@ -123,35 +107,28 @@ pub struct Pasted<'a> {
     pub kept: &'a HashSet<PathBuf>,
 }
 
-/// What this PC sent: first what's still on its way, then the rest, each newest first.
-pub fn sent(
+/// Something this PC sent or is sending.
+pub fn sent_card(
+    transfer: &Transfer,
     snapshot: &Snapshot,
-    unfolded: &HashSet<Id>,
+    is_alone: bool,
     pasted: Pasted<'_>,
     now: i64,
     zone: &TimeZone,
-) -> Vec<Card> {
-    let outgoing = snapshot
-        .transfers
-        .iter()
-        .filter(|t| t.direction == Direction::Outgoing);
-    let (under_way, over): (Vec<_>, Vec<_>) = outgoing.partition(|t| !t.state.is_finished());
-    under_way
-        .into_iter()
-        .chain(over)
-        .map(|t| {
-            let mut card = card(t, unfolded.contains(&t.id));
-            let can_repeat = can_send_again(t, snapshot, pasted);
-            card.offers = sent_offers(t, can_repeat, pasted.folder);
-            if matches!(t.state, TransferState::Expired | TransferState::Failed) {
-                card.why = Some(unsent_words(t, can_repeat));
-            }
-            if t.state == TransferState::Sent && t.trouble.is_none() {
-                card.why = Some(waiting_words(t, now, zone));
-            }
-            card
-        })
-        .collect()
+) -> Card {
+    let mut card = card(transfer, is_alone);
+    let can_repeat = can_send_again(transfer, snapshot, pasted);
+    card.offers = sent_offers(transfer, can_repeat, pasted.folder);
+    if matches!(
+        transfer.state,
+        TransferState::Expired | TransferState::Failed
+    ) {
+        card.why = Some(unsent_words(transfer, can_repeat));
+    }
+    if transfer.state == TransferState::Sent && transfer.trouble.is_none() {
+        card.why = Some(waiting_words(transfer, now, zone));
+    }
+    card
 }
 
 /// Whether the other device and everything that was sent are still there, as far as Plop knows.
@@ -182,7 +159,7 @@ fn sent_offers(transfer: &Transfer, can_repeat: bool, pasted: &Path) -> Vec<Offe
         }
     }
     if paths.any(|path| !path.starts_with(pasted)) {
-        offers.push(Offer::OpenFolder);
+        offers.push(Offer::ShowInFolder);
     }
     offers
 }
@@ -201,25 +178,15 @@ fn waiting_words(transfer: &Transfer, now: i64, zone: &TimeZone) -> String {
     }
 }
 
-fn card(transfer: &Transfer, unfolded: bool) -> Card {
+fn card(transfer: &Transfer, is_alone: bool) -> Card {
     let text = transfer
         .text
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    let short = text.map(|text| show(text, FOLDED.0, FOLDED.1));
-    let folded = short.as_ref().filter(|s| s.is_cut).map(|_| !unfolded);
-    let shown = match folded {
-        Some(false) => text.map(|text| show(text, UNFOLDED.0, UNFOLDED.1)),
-        _ => short,
-    };
+    let (lines, characters) = if is_alone { WHOLE } else { BEGINNING };
+    let shown = text.map(|text| show(text, lines, characters));
     let found = shown.as_ref().map_or(&[][..], |s| &s.links);
-    let name = match &transfer.files[..] {
-        [] if found.len() == 1 && text == Some(found[0].as_str()) => "Link".to_owned(),
-        [] => "Message".to_owned(),
-        [file] => plain(&file.name),
-        files => files_words(&files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>()),
-    };
     let arriving = !transfer.state.is_finished();
     let mut offers = Vec::new();
     if arriving {
@@ -229,7 +196,7 @@ fn card(transfer: &Transfer, unfolded: bool) -> Card {
         offers.push(Offer::Decline);
     } else if transfer.state == TransferState::Delivered {
         if !transfer.files.is_empty() && transfer.folder.is_some() {
-            offers.push(Offer::OpenFolder);
+            offers.push(Offer::ShowInFolder);
         }
         if let [link] = found {
             offers.push(Offer::OpenLink(link.clone()));
@@ -243,24 +210,13 @@ fn card(transfer: &Transfer, unfolded: bool) -> Card {
     }
     Card {
         id: transfer.id,
-        name,
         peer: match transfer.direction {
             Direction::Incoming => format!("From {}", peer_name(transfer)),
             Direction::Outgoing => format!("To {}", peer_name(transfer)),
         },
-        tags: transfer.tags.iter().map(|tag| plain(tag)).collect(),
-        at: transfer.finished_at.unwrap_or(transfer.added_at),
-        is_cut: folded == Some(false) && shown.as_ref().is_some_and(|s| s.is_cut),
+        is_cut: shown.as_ref().is_some_and(|s| s.is_cut),
+        links: found.to_vec(),
         text: shown.map(|s| s.text),
-        folded,
-        files: transfer
-            .files
-            .iter()
-            .take(FILES_SHOWN)
-            .map(|file| (plain(&file.name), size(file.size)))
-            .collect(),
-        more_files: transfer.files.len().saturating_sub(FILES_SHOWN),
-        bytes: transfer.total_bytes,
         state: state(transfer),
         why: why(transfer),
         progress: (arriving && transfer.state != TransferState::Sent).then(|| fraction(transfer)),
@@ -302,7 +258,7 @@ fn state(transfer: &Transfer) -> (Tone, String) {
         TransferState::Sending if transfer.done_bytes == 0 => (Tone::Calm, "Preparing"),
         TransferState::Sending => return (Tone::Calm, percent(transfer)),
         TransferState::Sent => (Tone::Calm, "Waiting"),
-        TransferState::Declined => (Tone::Calm, "Turned down"),
+        TransferState::Declined => (Tone::Calm, "Declined"),
         TransferState::Canceled => (Tone::Calm, "Canceled"),
         TransferState::Expired => (Tone::Calm, "Expired"),
         TransferState::Failed if transfer.direction == Direction::Outgoing => {
@@ -489,6 +445,8 @@ pub fn connection(connection: &Connection) -> (Tone, &'static str, Option<&'stat
 /// What the tray icon tells.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Standing {
+    /// The engine is still being started.
+    GettingReady,
     Connected,
     Offline,
     /// Plop needs the person. The words say what for.
@@ -782,37 +740,32 @@ pub mod tests {
         );
         let link = "https://a.example/x";
         let one = card(&arrived(1, Some(link), &[]), false);
-        assert_eq!(one.name, "Link");
         assert_eq!(one.offers, [Offer::OpenLink(link.into()), copy.clone()]);
         let two = arrived(1, Some("https://a.example https://b.example"), &[]);
         assert_eq!(offers(&two), std::slice::from_ref(&copy));
         let files = card(&arrived(1, Some("look"), &["a", "b", "c", "d", "e"]), false);
-        assert_eq!(files.offers, [Offer::OpenFolder, copy.clone()]);
+        assert_eq!(files.offers, [Offer::ShowInFolder, copy.clone()]);
         let photo = Offer::Copy(Part::Photos);
         let photos = arrived(1, None, &["a.jpg", "b.HEIC"]);
-        assert_eq!(offers(&photos), [Offer::OpenFolder, photo.clone()]);
+        assert_eq!(offers(&photos), [Offer::ShowInFolder, photo.clone()]);
         let both = arrived(1, Some("Us"), &["a.jpg"]);
-        assert_eq!(offers(&both), [Offer::OpenFolder, photo, copy]);
+        assert_eq!(offers(&both), [Offer::ShowInFolder, photo, copy]);
         let mixed = arrived(1, None, &["a.jpg", "b.pdf"]);
-        assert_eq!(offers(&mixed), [Offer::OpenFolder]);
-        assert_eq!((files.files.len(), files.more_files), (4, 1));
-        assert_eq!(files.name, "5 files");
+        assert_eq!(offers(&mixed), [Offer::ShowInFolder]);
         assert_eq!(files.state, (Tone::Good, "Delivered".into()));
         assert_eq!(files.why, None);
     }
 
     #[test]
-    fn a_long_message_is_folded_and_never_shown_without_end() {
-        let short = card(&arrived(1, Some("hi"), &[]), false);
-        assert_eq!((short.folded, short.is_cut), (None, false));
+    fn a_long_message_is_never_shown_without_end() {
+        assert!(!card(&arrived(1, Some("hi"), &[]), false).is_cut);
 
         let long = arrived(1, Some(&"a line\n".repeat(20)), &[]);
         let lines = |card: &Card| card.text.as_ref().unwrap().lines().count();
-        let folded = card(&long, false);
-        assert_eq!((lines(&folded), folded.folded), (6, Some(true)));
+        let beginning = card(&long, false);
+        assert_eq!((lines(&beginning), beginning.is_cut), (6, true));
         let whole = card(&long, true);
-        assert_eq!((lines(&whole), whole.folded), (20, Some(false)));
-        assert!(!whole.is_cut);
+        assert_eq!((lines(&whole), whole.is_cut), (20, false));
 
         let huge = card(&arrived(1, Some(&"a line\n".repeat(87_000)), &[]), true);
         assert_eq!((lines(&huge), huge.is_cut), (200, true));
@@ -864,19 +817,16 @@ pub mod tests {
             let mut transfer = outgoing(1, TransferState::Sending);
             transfer.done_bytes = 0;
             change(&mut transfer);
-            let mut snapshot = ready();
-            snapshot.transfers = vec![transfer];
             let pasted = Pasted {
                 folder: Path::new(r"C:\Plop\pasted"),
                 kept: &HashSet::from([r"C:\Plop\pasted\kept.png".into()]),
             };
-            let mut cards = sent(&snapshot, &HashSet::new(), pasted, 0, &TimeZone::UTC);
-            cards.pop().unwrap()
+            sent_card(&transfer, &ready(), false, pasted, 0, &TimeZone::UTC)
         };
         let preparing = shown(&|_| {});
         assert_eq!(preparing.peer, "To iPhone");
         assert_eq!(preparing.state, (Tone::Calm, "Preparing".into()));
-        assert_eq!(preparing.offers, [Offer::Cancel, Offer::OpenFolder]);
+        assert_eq!(preparing.offers, [Offer::Cancel, Offer::ShowInFolder]);
         assert_eq!(shown(&|t| t.done_bytes = 1024).state.1, "50%");
 
         let waiting = shown(&|t| {
@@ -902,7 +852,7 @@ pub mod tests {
         });
         assert_eq!(failed.state, (Tone::Bad, "Didn't send".into()));
         assert!(failed.why.unwrap().contains("changed while"));
-        assert_eq!(failed.offers, [Offer::SendAgain, Offer::OpenFolder]);
+        assert_eq!(failed.offers, [Offer::SendAgain, Offer::ShowInFolder]);
 
         let delivered = |change: &dyn Fn(&mut Transfer)| {
             shown(&|t| {
@@ -912,7 +862,10 @@ pub mod tests {
         };
         assert_eq!(delivered(&|_| {}).state, (Tone::Good, "Delivered".into()));
         // Nobody to send it to any more, and nothing to send any more.
-        assert_eq!(delivered(&|t| t.peer = id(77)).offers, [Offer::OpenFolder]);
+        assert_eq!(
+            delivered(&|t| t.peer = id(77)).offers,
+            [Offer::ShowInFolder]
+        );
         let pasted = |t: &mut Transfer| t.files[0].path = Some(r"C:\Plop\pasted\1.png".into());
         assert_eq!(delivered(&pasted).offers, []);
 
@@ -939,26 +892,6 @@ pub mod tests {
         });
         let words = "This PC couldn't finish sending it in time. Send it again.";
         assert_eq!(unfinished.why.as_deref(), Some(words));
-    }
-
-    #[test]
-    fn what_is_under_way_comes_first() {
-        let mut snapshot = ready();
-        snapshot.transfers = vec![
-            outgoing(1, TransferState::Delivered),
-            arrived(2, None, &["b.jpg"]),
-            outgoing(3, TransferState::Sent),
-            outgoing(4, TransferState::Failed),
-            outgoing(5, TransferState::Sending),
-        ];
-        let pasted = Pasted {
-            folder: Path::new("nowhere"),
-            kept: &HashSet::new(),
-        };
-        let cards = sent(&snapshot, &HashSet::new(), pasted, 0, &TimeZone::UTC);
-        let ids: Vec<Id> = cards.iter().map(|card| card.id).collect();
-        assert_eq!(ids, [3, 5, 1, 4].map(id));
-        assert_eq!(received(&snapshot, &HashSet::new()).len(), 1);
     }
 
     #[test]

@@ -3,11 +3,13 @@
 
 mod alarms;
 mod app;
+mod dates;
 #[cfg(debug_assertions)]
 mod demo;
 mod drafts;
 mod engine;
 mod health;
+mod library;
 mod notices;
 mod outbox;
 mod palette;
@@ -16,8 +18,11 @@ mod present;
 mod profile;
 mod quick;
 mod removal;
+mod removing;
 mod text;
 mod theme;
+mod things;
+mod thumbnails;
 mod tray;
 mod ui;
 mod updates;
@@ -53,6 +58,12 @@ const LOG_DAYS: usize = 7;
 static ASKS: OnceLock<UnboundedSender<Ask>> = OnceLock::new();
 
 fn main() -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some(thumbnails::helper::ARGUMENT) {
+        return match thumbnails::helper::run() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => ExitCode::FAILURE,
+        };
+    }
     // Before anything draws. If Windows refuses, only memory is at stake.
     let shielded = plop_os::process::keep_overlays_out();
     let mut profile = match Profile::find() {
@@ -224,6 +235,7 @@ fn run(profile: Rc<Profile>, args: &[String], is_demo: bool) {
             ui::bind_keys(cx);
             theme::load_font(cx);
             theme::refresh(cx);
+            dates::refresh();
             let (sender, asks) = unbounded();
             let _ = ASKS.set(sender);
             listen(&profile, is_demo);

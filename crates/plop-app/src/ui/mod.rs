@@ -3,18 +3,24 @@
 mod ask;
 mod compare;
 mod composer;
+mod details;
 mod devices;
 mod invite;
 mod items;
 mod quick;
 mod scroll;
 mod settings;
+mod shelf;
+mod tagging;
+mod tags;
 #[cfg(all(test, debug_assertions))]
 mod tests;
+mod tile;
 mod welcome;
 mod widgets;
 
 use std::borrow::Cow;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -26,16 +32,22 @@ use gpui_component::{WindowExt as _, h_flex, v_flex};
 use plop_core::Direction;
 
 use crate::app::{Page, Plop, window_number};
+use crate::dates;
 use crate::drafts::Place;
 use crate::present::{self, Stage, Tone};
 
-use crate::theme::{self, Colors as _, color};
+use crate::theme::{self, Colors as _, color, em};
+use crate::thumbnails::Thumbnails;
 use ask::Ask;
 use composer::{Composer, drop_area};
-use items::Items;
+use items::{Find, Items};
 pub use quick::QuickSend;
+use scroll::scroll;
+#[cfg(test)]
+pub use tags::COLORS as TAG_COLORS;
+use tags::Tags;
 use welcome::Welcome;
-use widgets::{banner, big, icon, logo, main_button, plain_button, soft, status_line};
+use widgets::{FirstClick, banner, big, icon, logo, main_button, plain_button, soft, status_line};
 
 /// Plop's own logo, and the toolkit's icons.
 pub struct Assets;
@@ -64,8 +76,12 @@ impl AssetSource for Assets {
 pub fn bind_keys(cx: &mut gpui::App) {
     ask::bind_keys(cx);
     composer::bind_keys(cx);
+    items::bind_keys(cx);
     quick::bind_keys(cx);
 }
+
+/// Words that show for less only flicker.
+const SHORT_WAIT: Duration = Duration::from_millis(400);
 
 pub struct Shell {
     plop: Entity<Plop>,
@@ -73,8 +89,14 @@ pub struct Shell {
     received: Entity<Items>,
     sent: Entity<Items>,
     composer: Entity<Composer>,
+    tags: Entity<Tags>,
+    thumbnails: Entity<Thumbnails>,
     asks: bool,
+    page: Page,
+    first_click: FirstClick,
     was_signed_in: bool,
+    /// The window is open long enough to say what it's waiting for. Usually it never waits.
+    has_waited: bool,
     /// Without a focus somewhere in the window, the Tab key does nothing.
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -100,6 +122,10 @@ impl Shell {
             cx.observe_in(&plop, window, |this, _, window, cx| {
                 this.follow_question(window, cx);
                 this.follow_account(window, cx);
+                let page = this.plop.read(cx).page;
+                if std::mem::replace(&mut this.page, page) != page {
+                    this.first_click.wait();
+                }
                 cx.notify();
             }),
             cx.observe_window_appearance(window, |_, window, cx| look_like_plop(window, cx)),
@@ -111,21 +137,40 @@ impl Shell {
                         plop.look_at_startup(cx);
                         plop.look_at_files(Place::Page, cx);
                     });
+                    this.thumbnails.update(cx, Thumbnails::look_again);
                 }
             }),
         ];
+        let thumbnails = Thumbnails::new(cx);
+        let page = |direction, window: &mut Window, cx: &mut Context<Self>| {
+            let (plop, thumbnails) = (plop.clone(), thumbnails.clone());
+            cx.new(|cx| Items::new(plop, thumbnails, direction, window, cx))
+        };
         let mut shell = Self {
             welcome: cx.new(|cx| Welcome::new(plop.clone(), window, cx)),
-            received: cx.new(|_| Items::new(plop.clone(), Direction::Incoming)),
-            sent: cx.new(|_| Items::new(plop.clone(), Direction::Outgoing)),
+            received: page(Direction::Incoming, window, cx),
+            sent: page(Direction::Outgoing, window, cx),
             composer: cx.new(|cx| Composer::new(plop.clone(), Place::Page, window, cx)),
+            tags: cx.new(|cx| Tags::new(plop.clone(), cx)),
+            thumbnails,
             plop,
             asks: false,
+            page: Page::default(),
+            first_click: FirstClick::default(),
             was_signed_in: false,
+            has_waited: false,
             focus,
             _subscriptions: subscriptions,
         };
         shell.follow_question(window, cx);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SHORT_WAIT).await;
+            let _ = this.update(cx, |this, cx| {
+                this.has_waited = true;
+                cx.notify();
+            });
+        })
+        .detach();
         shell
     }
 
@@ -140,6 +185,7 @@ impl Shell {
             let plop = self.plop.clone();
             cx.defer_in(window, move |_, window, cx| Ask::open(plop, window, cx));
         } else {
+            self.first_click.wait();
             cx.defer_in(window, |_, window, cx| window.close_all_dialogs(cx));
         }
     }
@@ -154,12 +200,13 @@ impl Shell {
         self.was_signed_in = stage == Stage::Main;
     }
 
-    fn main(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn main(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let page = self.plop.read(cx).page;
         let content = match page {
             Page::Received => self.received.clone().into_any_element(),
             Page::Send => self.composer.clone().into_any_element(),
             Page::Sent => self.sent.clone().into_any_element(),
+            Page::Tags => self.tags.clone().into_any_element(),
             Page::Devices => devices::page(&self.plop, cx),
             Page::Settings => settings::page(&self.plop, cx),
         };
@@ -182,7 +229,7 @@ impl Shell {
         let content = h_flex()
             .size_full()
             .items_stretch()
-            .child(self.side(page, cx))
+            .child(self.side(page, window, cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -195,8 +242,18 @@ impl Shell {
         drop_area("window", content, add, cx).into_any_element()
     }
 
-    fn side(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn side(
+        &self,
+        page: Page,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let p = cx.colors();
+        // Large text may not take the page's room.
+        let most = window.viewport_size().width * 0.36;
+        let width = px(216. * cx.text_scale());
+        let has_symbols = width * 0.9 < most;
+        let width = width.min(most);
         let snapshot = self.plop.read(cx).snapshot.as_ref();
         let waiting = snapshot.map_or(0, |s| s.devices.iter().filter(|d| d.waiting).count());
         let connection = snapshot.map(|s| present::connection(&s.connection));
@@ -230,7 +287,7 @@ impl Shell {
                 .focus_visible(|s| s.border_color(color(p.accent)))
                 .child(
                     h_flex()
-                        .min_h(px(42.))
+                        .min_h(em(42.))
                         .px(px(12.))
                         .py(px(8.))
                         .gap(px(12.))
@@ -244,7 +301,7 @@ impl Shell {
                                 s.hover(|s| s.bg(color(p.background)))
                             }
                         })
-                        .child(icon(picture, detail, 20.))
+                        .when(has_symbols, |s| s.child(icon(picture, detail, 20.)))
                         .child(v_flex().child(name).children(waits.map(|w| {
                             soft(w, cx)
                                 .font_weight(gpui::FontWeight::NORMAL)
@@ -262,6 +319,7 @@ impl Shell {
             .child(item(Page::Received, "Received", "inbox", 0))
             .child(item(Page::Send, "Send", "send", 0))
             .child(item(Page::Sent, "Sent", "check-check", 0))
+            .child(item(Page::Tags, "Tags", "tag", 0))
             .child(item(
                 Page::Devices,
                 "Devices",
@@ -269,14 +327,9 @@ impl Shell {
                 waiting,
             ))
             .child(item(Page::Settings, "Settings", "settings-2", 0));
-        v_flex()
-            .w(px(216.))
-            .flex_none()
+        let content = v_flex()
             .p(px(12.))
             .gap(px(18.))
-            .bg(color(p.surface))
-            .border_r_1()
-            .border_color(color(p.border))
             .child(
                 h_flex()
                     .px(px(8.))
@@ -299,12 +352,22 @@ impl Shell {
                             },
                         ))
                     }))
-            }))
+            }));
+        div()
+            .w(width)
+            .h_full()
+            .flex_none()
+            .bg(color(p.surface))
+            .border_r_1()
+            .border_color(color(p.border))
+            .child(scroll("side", content))
     }
 
     fn broken(&self, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.colors();
-        let why = self.plop.read(cx).broken.clone().unwrap_or_default();
+        let plop = self.plop.read(cx);
+        let why = plop.broken.clone().unwrap_or_default();
+        let is_trying = plop.is_starting;
         v_flex()
             .size_full()
             .items_center()
@@ -314,7 +377,7 @@ impl Shell {
             .child(big("Plop couldn't start", 24.))
             .child(
                 div()
-                    .max_w(px(460.))
+                    .max_w(em(460.))
                     .text_center()
                     .text_color(color(p.muted))
                     .child(why),
@@ -322,11 +385,13 @@ impl Shell {
             .child(
                 h_flex()
                     .gap(px(10.))
-                    .child(main_button("again", "Try again").on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.plop.update(cx, Plop::start_engine);
-                        },
-                    )))
+                    .child(
+                        main_button("again", "Try again")
+                            .loading(is_trying)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.plop.update(cx, Plop::start_engine);
+                            })),
+                    )
                     .child(plain_button("quit", "Quit Plop", cx).on_click(cx.listener(
                         |this, _, _, cx| {
                             this.plop.update(cx, Plop::quit);
@@ -338,7 +403,7 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.colors();
         let content = match self.plop.read(cx).stage() {
             Stage::Broken => self.broken(cx),
@@ -346,26 +411,42 @@ impl Render for Shell {
                 .size_full()
                 .items_center()
                 .justify_center()
+                .gap(px(18.))
                 .child(logo(120, cx))
+                .children(self.has_waited.then(|| {
+                    div()
+                        .debug_selector(|| "getting-ready".into())
+                        .text_color(color(p.muted))
+                        .child("Plop is getting ready…")
+                }))
                 .into_any_element(),
             Stage::SignedOut | Stage::Waiting | Stage::Done => {
                 self.welcome.clone().into_any_element()
             }
-            Stage::Main => self.main(cx),
+            Stage::Main => self.main(window, cx),
         };
-        div()
+        self.first_click
+            .guard(div())
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &Find, window, cx| {
+                let library = match this.plop.read(cx).page {
+                    Page::Received => &this.received,
+                    Page::Sent => &this.sent,
+                    _ => return cx.propagate(),
+                };
+                library.update(cx, |items, cx| items.find(window, cx));
+            }))
             .size_full()
             .bg(color(p.background))
             .text_color(color(p.text))
-            .text_size(px(15.))
+            .text_size(em(15.))
             .child(content)
     }
 }
 
 /// Follows Windows' theme, the title bar too. A contrast theme keeps its own title bar.
 fn look_like_plop(window: &mut Window, cx: &mut gpui::App) {
-    if theme::refresh(cx) {
+    if theme::refresh(cx) | dates::refresh() {
         window.refresh();
     }
     let has_contrast = plop_os::window::contrast_theme().is_some();

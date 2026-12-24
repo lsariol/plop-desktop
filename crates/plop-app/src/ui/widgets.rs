@@ -1,5 +1,6 @@
 //! The small parts every page is made of.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
@@ -12,16 +13,17 @@ use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::radio::Radio;
-use gpui_component::{FocusableExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, FocusableExt as _, h_flex, v_flex};
 
 use super::scroll::{Scroll, scroll};
 use crate::present::Tone;
-use crate::theme::{Colors as _, color};
+use crate::theme::{Colors as _, color, em};
+use plop_core::TagColor;
 
 pub fn icon(name: &'static str, tint: u32, size: f32) -> impl IntoElement {
     svg()
         .path(SharedString::from(format!("icons/{name}.svg")))
-        .size(px(size))
+        .size(em(size))
         .flex_none()
         .text_color(color(tint))
 }
@@ -35,8 +37,8 @@ pub fn logo(size: u32, cx: &App) -> impl IntoElement + use<> {
 
 pub fn big(words: impl Into<SharedString>, size: f32) -> Div {
     div()
-        .text_size(px(size))
-        .line_height(px(size * 1.25))
+        .text_size(em(size))
+        .line_height(em(size * 1.25))
         .font_weight(FontWeight::BOLD)
         .child(words.into())
 }
@@ -72,7 +74,7 @@ pub fn row(cx: &App) -> Div {
 
 pub fn soft(words: impl Into<SharedString>, cx: &App) -> Div {
     div()
-        .text_size(px(14.))
+        .text_size(em(14.))
         .text_color(color(cx.colors().muted))
         .child(words.into())
 }
@@ -134,6 +136,29 @@ impl RenderOnce for Ringed {
     }
 }
 
+/// Tells a click on what shows now from the second one of a double-click, which was meant for what
+/// was there before.
+#[derive(Clone, Default)]
+pub struct FirstClick(Rc<Cell<bool>>);
+
+impl FirstClick {
+    /// Something else shows now.
+    pub fn wait(&self) {
+        self.0.set(false);
+    }
+
+    pub fn guard<E: gpui::InteractiveElement>(&self, content: E) -> E {
+        let has_come = self.0.clone();
+        content.capture_any_mouse_down(move |event, _, cx| {
+            if event.click_count < 2 {
+                has_come.set(true);
+            } else if !has_come.get() {
+                cx.stop_propagation();
+            }
+        })
+    }
+}
+
 /// A button with words on it.
 #[derive(IntoElement)]
 pub struct Push {
@@ -160,6 +185,17 @@ impl Push {
         self.look(|button| button.accessibility_label(words))
     }
 
+    /// Can't be pressed while there's a reason, which shows when the mouse rests on it.
+    pub fn unless(self, why: Option<&'static str>, words: &str) -> Self {
+        match why {
+            None => self,
+            Some(why) => self.look(|button| {
+                let button = button.accessibility_label(format!("{words}. {why}"));
+                button.disabled(true).tooltip(why).opacity(0.45)
+            }),
+        }
+    }
+
     pub fn loading(self, loading: bool) -> Self {
         self.look(|button| button.loading(loading))
     }
@@ -177,19 +213,45 @@ impl RenderOnce for Push {
 
 /// The one action that matters most in a view.
 pub fn main_button(id: impl Into<ElementId>, words: impl Into<SharedString>) -> Push {
-    Push::new(id, words).look(|button| button.primary().h(px(40.)).px(px(18.)).rounded(px(12.)))
+    Push::new(id, words).look(|button| button.primary().h(em(40.)).px(px(18.)).rounded(px(12.)))
 }
 
 pub fn plain_button(id: impl Into<ElementId>, words: impl Into<SharedString>, cx: &App) -> Push {
     let border = color(cx.colors().border);
     Push::new(id, words).look(|button| {
         button
-            .h(px(40.))
+            .h(em(40.))
             .px(px(16.))
             .rounded(px(12.))
             .border_1()
             .border_color(border)
     })
+}
+
+pub fn symbol_and_words(
+    id: impl Into<ElementId>,
+    symbol: &'static str,
+    words: &'static str,
+    cx: &App,
+) -> Push {
+    let p = cx.colors();
+    let id = id.into();
+    let button = Button::new(id.clone())
+        .focus_ring(false)
+        .font_weight(FontWeight::SEMIBOLD)
+        .accessibility_label(words)
+        .h(em(40.))
+        .px(px(16.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(color(p.border))
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .child(icon(symbol, p.muted, 16.))
+                .child(words),
+        );
+    Push { id, button }
 }
 
 /// A button that shows only a symbol, and what it does when the mouse rests on it.
@@ -233,7 +295,9 @@ fn symbol_in(
     let button = Button::new(id.clone())
         .ghost()
         .focus_ring(false)
-        .size(px(32.))
+        .size(em(32.))
+        // The button's own would cut off the symbol's edges.
+        .px(px(0.))
         .rounded(px(10.))
         .child(icon(symbol, tint, 16.))
         .tooltip(words.clone())
@@ -241,23 +305,20 @@ fn symbol_in(
     Push { id, button }
 }
 
-/// A word on a colored ground.
-pub fn pill(words: impl Into<SharedString>, cx: &App) -> Div {
-    let p = cx.colors();
-    div()
-        .max_w_full()
-        .px(px(10.))
-        .py(px(3.))
-        .rounded_full()
-        .bg(color(p.selected))
-        .text_color(color(p.on_selected))
-        .text_size(px(14.))
-        .truncate()
-        .child(words.into())
+/// A tag that goes away when it's pressed.
+pub fn removable_pill(id: impl Into<ElementId>, words: String, cx: &App) -> Push {
+    let spoken = format!("Remove the tag {words}");
+    removable(id, words, spoken, None, cx)
 }
 
-/// A word that goes away when it's pressed.
-pub fn removable_pill(id: impl Into<ElementId>, words: String, cx: &App) -> Push {
+/// A word that goes away when it's pressed, with something small before it.
+pub fn removable(
+    id: impl Into<ElementId>,
+    words: String,
+    spoken: String,
+    before: Option<AnyElement>,
+    cx: &App,
+) -> Push {
     let p = cx.colors();
     let id = id.into();
     let button = Button::new(id.clone())
@@ -270,17 +331,61 @@ pub fn removable_pill(id: impl Into<ElementId>, words: String, cx: &App) -> Push
         )
         .bg(color(p.selected))
         .focus_ring(false)
-        .h(px(30.))
+        .h(em(30.))
         .px(px(10.))
         .rounded(px(15.))
-        .accessibility_label(format!("Remove the tag {words}"))
+        .accessibility_label(spoken)
         .child(
             h_flex()
                 .gap(px(6.))
-                .child(div().max_w(px(260.)).truncate().child(words))
+                .children(before)
+                .child(div().max_w(em(260.)).truncate().child(words))
                 .child(icon("x", p.on_selected, 14.)),
         );
     Push { id, button }
+}
+
+/// A word that's switched on and off, with something small before it.
+pub fn chip(
+    id: impl Into<ElementId>,
+    words: String,
+    on: bool,
+    before: Option<AnyElement>,
+    cx: &App,
+) -> Push {
+    let p = cx.colors();
+    let id = id.into();
+    let tint = if on { p.on_selected } else { p.text };
+    let button = Button::new(id.clone())
+        .focus_ring(false)
+        .h(em(34.))
+        .px(px(12.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(color(if on { p.accent } else { p.border }))
+        .toggled(on)
+        .accessibility_label(words.clone())
+        .when(on, |button| button.bg(color(p.selected)))
+        .child(
+            h_flex()
+                .gap(px(7.))
+                .text_color(color(tint))
+                // The color alone wouldn't say that it's on.
+                .when(on, |s| s.child(icon("check", tint, 14.)))
+                .children(before)
+                .child(div().max_w(em(240.)).truncate().child(words)),
+        );
+    Push { id, button }
+}
+
+/// A tag's color, always beside its name or as a sign that there's a tag.
+pub fn tag_dot(tint: Option<TagColor>, on_selected: bool, size: f32, cx: &App) -> Div {
+    let seen = color(cx.colors().tag(tint, on_selected));
+    let dot = div().flex_none().size(em(size)).rounded_full();
+    match tint {
+        Some(_) => dot.bg(seen),
+        None => dot.border_2().border_color(seen),
+    }
 }
 
 /// One of the things a [`picker`] offers.
@@ -305,7 +410,7 @@ pub fn picker<T: Copy + 'static>(
     let choices = Rc::new(choices);
     let button = Button::new(id)
         .focus_ring(false)
-        .h(px(40.))
+        .h(em(40.))
         .max_w_full()
         .px(px(14.))
         .rounded(px(12.))
@@ -320,9 +425,10 @@ pub fn picker<T: Copy + 'static>(
                 .child(div().min_w_0().truncate().child(shown))
                 .child(icon("chevron-down", p.muted, 16.)),
         );
+    let scale = cx.text_scale();
     let list = with_menu(id, button, cx, move |menu, window| {
         let menu = menu
-            .max_w(px(420.))
+            .max_w(px(420. * scale))
             .max_h(window.viewport_size().height * 0.6)
             .scrollable(true);
         choices.iter().fold(menu, |menu, choice| {
@@ -375,10 +481,10 @@ fn with_menu(
 
 /// A quieter button that looks like a link.
 pub fn text_button(id: impl Into<ElementId>, words: impl Into<SharedString>) -> Push {
-    Push::new(id, words).look(|button| button.link().underline().px(px(0.)).h(px(28.)))
+    Push::new(id, words).look(|button| button.link().underline().px(px(0.)).h(em(28.)))
 }
 
-fn tone_look(tone: Tone, cx: &App) -> (&'static str, u32) {
+pub fn tone_look(tone: Tone, cx: &App) -> (&'static str, u32) {
     let p = cx.colors();
     match tone {
         Tone::Calm => ("clock", p.muted),
@@ -414,8 +520,8 @@ pub fn status_line(tone: Tone, words: String, cx: &App) -> Div {
     h_flex()
         .items_start()
         .gap(px(8.))
-        .text_size(px(14.))
-        .line_height(px(20.))
+        .text_size(em(14.))
+        .line_height(em(20.))
         .text_color(color(tint))
         .child(div().pt(px(2.)).child(icon(symbol, tint, 16.)))
         .child(div().min_w_0().child(words))
@@ -437,7 +543,7 @@ pub fn banner(tone: Tone, words: String, cx: &App) -> impl IntoElement + use<> {
         .border_1()
         .border_color(color(p.border))
         .bg(color(p.surface))
-        .line_height(px(22.))
+        .line_height(em(22.))
         .child(div().pt(px(2.)).child(icon(symbol, tint, 18.)))
         .child(div().min_w_0().child(words))
 }
@@ -447,6 +553,6 @@ pub fn page(id: &'static str, content: Div) -> Scroll {
     let content = div()
         .px(px(32.))
         .py(px(28.))
-        .child(content.w_full().max_w(px(720.)).pb(px(24.)));
+        .child(content.w_full().max_w(em(720.)).pb(px(24.)));
     scroll(id, content)
 }

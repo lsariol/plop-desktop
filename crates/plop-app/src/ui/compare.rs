@@ -8,7 +8,7 @@ use super::widgets::{main_button, plain_button, soft, status_line};
 use crate::app::Plop;
 use crate::present::Tone;
 use crate::text::plain;
-use crate::theme::{Colors as _, color};
+use crate::theme::{Colors as _, color, em};
 
 pub fn compare(plop: &Entity<Plop>, comparison: &Comparison, cx: &App) -> impl IntoElement + use<> {
     let p = cx.colors();
@@ -26,7 +26,7 @@ pub fn compare(plop: &Entity<Plop>, comparison: &Comparison, cx: &App) -> impl I
     };
     v_flex()
         .gap(px(14.))
-        .child(div().line_height(px(22.)).child(words))
+        .child(div().line_height(em(22.)).child(words))
         .children(comparison.number.clone().map(|number| {
             div()
                 .py(px(12.))
@@ -34,8 +34,8 @@ pub fn compare(plop: &Entity<Plop>, comparison: &Comparison, cx: &App) -> impl I
                 .bg(color(p.selected))
                 .text_color(color(p.on_selected))
                 .text_center()
-                .text_size(px(38.))
-                .line_height(px(48.))
+                .text_size(em(38.))
+                .line_height(em(48.))
                 .font_weight(FontWeight::BOLD)
                 .child(number)
         }))

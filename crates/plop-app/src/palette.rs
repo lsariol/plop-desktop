@@ -1,6 +1,8 @@
 //! Every color Plop uses, for Windows' light and dark app theme. The installer's are in
 //! inlay.toml, and those of the license notices in scripts/licenses.hbs.
 
+use plop_core::TagColor;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub is_dark: bool,
@@ -27,6 +29,21 @@ pub struct Palette {
     pub success: u32,
     pub warning: u32,
     pub error: u32,
+    /// Tags in the order of [`TagColor`]. They're the same on all of the person's devices.
+    pub tags: [u32; 8],
+}
+
+impl Palette {
+    /// The dot of a tag, also one without a color, on `selected` or anywhere else.
+    pub fn tag(&self, color: Option<TagColor>, on_selected: bool) -> u32 {
+        match color.map(|color| self.tags[color as usize]) {
+            // A contrast theme's own text color can't be seen on its highlight.
+            Some(tint) if on_selected && tint == self.text => self.on_selected,
+            Some(tint) => tint,
+            None if on_selected => self.on_selected,
+            None => self.muted,
+        }
+    }
 }
 
 pub const LIGHT: Palette = Palette {
@@ -47,6 +64,9 @@ pub const LIGHT: Palette = Palette {
     success: 0x177245,
     warning: 0x8F5A00,
     error: 0xB3261E,
+    tags: [
+        0xC8322B, 0xC25A00, 0x8A6D00, 0x1E7B45, 0x0B7A7A, 0x1F6FD0, 0x7B45C4, 0xC2357F,
+    ],
 };
 
 pub const DARK: Palette = Palette {
@@ -67,4 +87,7 @@ pub const DARK: Palette = Palette {
     success: 0x5FD699,
     warning: 0xF5BE4F,
     error: 0xFF8F85,
+    tags: [
+        0xFF8A80, 0xFFA75A, 0xF2D04B, 0x63D98F, 0x4FD6D0, 0x7DB8FF, 0xC3A1FF, 0xFF9BCB,
+    ],
 };

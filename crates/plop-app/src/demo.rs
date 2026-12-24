@@ -1,31 +1,36 @@
 //! Every state of Plop without a server, for looking at the screens: `plop --demo received`.
 //! Other scenes are shown by sending `scene <name>` to the running demo.
 
+mod library;
+pub mod pictures;
+
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::Context;
+use gpui::{BackgroundExecutor, Context};
+use library::Library;
 use plop_core::{
-    Account, Command, Comparison, Connection, Device, Direction, Event, Id, Invite, LostDevice,
-    Notice, Private, Problem, ProblemKind, Reply, Sending, Settings, SignedIn, SignedOut, Snapshot,
-    Transfer, TransferFile, TransferState, Trouble,
+    Account, Choices, Command, Comparison, Connection, Cursor, Day, Device, Direction, Event, Id,
+    Invite, ItemDetails, LibraryChange, LostDevice, MissingFile, Notice, Page, Private, Problem,
+    ProblemKind, Query, Reply, Sending, Settings, SignedIn, SignedOut, Snapshot, Tag, Transfer,
+    TransferFile, TransferState, Trouble,
 };
 use plop_os::hotkey::Refused;
 use plop_os::startup::Startup;
 
-use crate::app::{Asking, Page, Plop};
+use crate::app::{Asking, Page as Open, Plop};
 use crate::drafts::{Attached, Draft, Drafts, Found};
-use crate::engine::{Answer, Engine};
+use crate::engine::{Answer, Engine, Events, Found as Answers};
 use crate::outbox::Outbox;
-use crate::preferences::SHORTCUTS;
+use crate::preferences::{SHORTCUTS, View};
 use crate::quick::Shortcut;
 use crate::removal::{Choice, Removal};
+use crate::removing::Question;
 use crate::updates::{Ready, Update};
 
 const THIS: u8 = 1;
@@ -38,12 +43,11 @@ const NEW: u8 = 5;
 static SENT: AtomicU8 = AtomicU8::new(100);
 
 pub fn start(scene: Option<&str>, plop: &mut Plop, cx: &mut Context<Plop>) {
-    let (sender, events) = unbounded();
-    let demo = Demo {
-        snapshot: Arc::new(Mutex::new(signed_out(None))),
-        sender,
-    };
+    let (demo, events) = Demo::new(cx.background_executor());
     plop.is_demo = true;
+    if let Err(e) = pictures::make() {
+        tracing::warn!(err = %e, "the demo has no pictures");
+    }
     plop.use_engine(Rc::new(demo), events, cx);
     if !show_window(scene.unwrap_or("welcome"), plop, cx) {
         show_window("welcome", plop, cx);
@@ -75,8 +79,9 @@ pub fn answer(line: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
 }
 
 pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
-    let mut page = Page::Received;
+    let mut page = Open::Received;
     let mut asking = None;
+    let mut removing: Option<(Vec<u8>, Question)> = None;
     let mut set_up = true;
     let mut update = Update::UpToDate;
     let mut startup = Startup::On;
@@ -84,6 +89,14 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     let mut shortcut = Shortcut::Works(SHORTCUTS[0].into());
     let mut s = ready();
     let mut draft = Draft::default();
+    let mut wanted = None;
+    let (scene, view) = match scene.strip_suffix("-list") {
+        Some(scene) => (scene, View::List),
+        None => match scene.strip_suffix("-gallery") {
+            Some(scene) => (scene, View::Gallery),
+            None => (scene, View::Tiles),
+        },
+    };
     match scene {
         "welcome" => {
             set_up = false;
@@ -106,6 +119,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
         "done" => set_up = false,
         "empty" => s.transfers.clear(),
         "received" => {}
+        "many" => s.transfers = many(5000),
         "receiving" => s.transfers.insert(0, receiving(0.64)),
         "trouble" => {
             let mut stuck = receiving(0.3);
@@ -127,35 +141,35 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
         }
         "too-old" => s.connection = Connection::TooOld,
         "replaced" => s.connection = Connection::Replaced,
-        "devices" => page = Page::Devices,
+        "devices" => page = Open::Devices,
         "invite" => {
-            page = Page::Devices;
+            page = Open::Devices;
             s.invite = Some(invite());
         }
         "joining" => {
-            page = Page::Devices;
+            page = Open::Devices;
             s.devices.push(joining());
         }
         "compare" => {
-            page = Page::Devices;
+            page = Open::Devices;
             s.devices.push(joining());
             s.comparison = Some(comparison(NEW, "Work laptop", false));
         }
         "remove" => {
-            page = Page::Devices;
+            page = Open::Devices;
             let mut removal = Removal::new(id(PHONE), "web", lost(&s, &id(PHONE)));
             removal.choose(&id(LAPTOP), Choice::Keep);
             asking = Some(Asking::Remove(removal));
         }
         "remove-phone" | "remove-old-server" => {
-            page = Page::Devices;
+            page = Open::Devices;
             asking = Some(Asking::Remove(Removal::new(id(TABLET), "web", vec![])));
             if scene == "remove-old-server" {
                 s.sending.can_keep_received = false;
             }
         }
         "remove-both" => {
-            page = Page::Devices;
+            page = Open::Devices;
             let mut removal = Removal::new(id(PHONE), "web", lost(&s, &id(PHONE)));
             removal.choose(&id(LAPTOP), Choice::Keep);
             removal.choose(&id(TABLET), Choice::Remove);
@@ -163,15 +177,15 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             asking = Some(Asking::Remove(removal));
         }
         "remove-pc" => {
-            page = Page::Devices;
+            page = Open::Devices;
             asking = Some(Asking::Remove(Removal::new(id(LAPTOP), "desktop", vec![])));
         }
         "rename" => {
-            page = Page::Devices;
+            page = Open::Devices;
             asking = Some(Asking::Rename(id(PHONE)));
         }
         "long-names" => {
-            page = Page::Devices;
+            page = Open::Devices;
             let long = "A name that somebody typed without thinking of small windows ".repeat(3);
             for device in &mut s.devices {
                 device.name = long.clone();
@@ -186,53 +200,53 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             let huge = "Somebody pasted a whole log file here.\n".repeat(87_000);
             s.transfers.insert(0, transfer(21, 30, Some(&huge), &[]));
         }
-        "settings" => page = Page::Settings,
+        "settings" => page = Open::Settings,
         "settings-old-server" => {
-            page = Page::Settings;
+            page = Open::Settings;
             s.sending = Sending::default();
         }
         "defaults" => {
-            page = Page::Settings;
+            page = Open::Settings;
             s.devices[0].default_destination = Some(id(LAPTOP));
             s.sending.needs_online = true;
         }
         "shortcut" => {
-            page = Page::Settings;
+            page = Open::Settings;
             shortcut = Shortcut::Refused(Refused::Taken);
         }
-        "send" | "quick" => page = Page::Send,
+        "send" | "quick" => page = Open::Send,
         "send-full" | "quick-full" => {
-            page = Page::Send;
+            page = Open::Send;
             draft = written();
         }
         "send-many" | "quick-many" => {
-            page = Page::Send;
+            page = Open::Send;
             let photo = |n: u64| attached(&format!("IMG_{n:04}.HEIC"), 2_100_000 + n * 977);
             draft.files = (1..=1000).map(photo).collect();
             draft.tags = (1..=20).map(|n| format!("Trip day {n}")).collect();
         }
         "send-choose" | "quick-choose" => {
-            page = Page::Send;
+            page = Open::Send;
             s.sending.default_destination = None;
             draft.text = "Which one gets this?".into();
         }
         "send-asleep" | "quick-asleep" => {
-            page = Page::Send;
+            page = Open::Send;
             draft.to = Some(id(TABLET));
         }
         "send-offline" => {
-            page = Page::Send;
+            page = Open::Send;
             s.connection = Connection::Offline;
             draft = written();
         }
         "send-not-kept" | "quick-not-kept" => {
-            page = Page::Send;
+            page = Open::Send;
             s.sending.needs_online = true;
             draft = written();
             draft.to = Some(id(LAPTOP));
         }
         "send-large" => {
-            page = Page::Send;
+            page = Open::Send;
             s.devices[1].max_file_bytes = Some(2 << 30);
             draft = written();
             draft
@@ -240,16 +254,16 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
                 .push(attached("holiday, all of it.mov", 9_700_000_000));
         }
         "send-gone" | "quick-gone" => {
-            page = Page::Send;
+            page = Open::Send;
             draft = written();
             draft.files[1].found = Found::Gone;
         }
         "send-alone" | "quick-alone" => {
-            page = Page::Send;
+            page = Open::Send;
             s.devices.truncate(1);
         }
         "send-long" | "quick-long" => {
-            page = Page::Send;
+            page = Open::Send;
             let long = "A name that somebody typed without thinking of small windows ".repeat(3);
             for device in &mut s.devices {
                 device.name = long.clone();
@@ -262,15 +276,15 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             draft.to = Some(id(LAPTOP));
         }
         "sent" => {
-            page = Page::Sent;
+            page = Open::Sent;
             s.transfers = sent();
         }
         "sent-over" => {
-            page = Page::Sent;
+            page = Open::Sent;
             s.transfers = not_delivered();
         }
         "sent-long" => {
-            page = Page::Sent;
+            page = Open::Sent;
             let long = "A name that somebody typed without thinking of small windows ".repeat(3);
             s.transfers = sent();
             for transfer in &mut s.transfers {
@@ -280,19 +294,84 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
                 }
             }
         }
-        "sent-empty" => page = Page::Sent,
+        "sent-empty" => page = Open::Sent,
+        "details-moving" => {
+            s.transfers.insert(0, receiving(0.64));
+            wanted = Some((Direction::Incoming, id(20)));
+        }
+        "details-sent" | "details-stuck" => {
+            page = Open::Sent;
+            s.transfers = sent();
+            let number = if scene == "details-sent" { 34 } else { 33 };
+            wanted = Some((Direction::Outgoing, id(number)));
+        }
+        _ if scene.starts_with("details-") => {
+            let number = match &scene["details-".len()..] {
+                "photos" => 40,
+                "photo" => 43,
+                "video" => 41,
+                "both" => 10,
+                "message" => 13,
+                "link" => 11,
+                "papers" => 50,
+                "missing" => 47,
+                "program" => 49,
+                "failed" => 14,
+                _ => return false,
+            };
+            wanted = Some((Direction::Incoming, id(number)));
+        }
+        "tags" => page = Open::Tags,
+        "tags-none" => {
+            page = Open::Tags;
+            s.transfers.clear();
+        }
+        "tag-new" => {
+            page = Open::Tags;
+            asking = Some(Asking::NewTag);
+        }
+        "tag-rename" => {
+            page = Open::Tags;
+            asking = Some(Asking::RenameTag(id(library::HOLIDAY)));
+        }
+        "tag-merge" => {
+            page = Open::Tags;
+            asking = Some(Asking::MergeTag {
+                tag: id(library::RECIPES),
+                into: id(library::HOLIDAY),
+            });
+        }
+        "tag-delete" => {
+            page = Open::Tags;
+            asking = Some(Asking::DeleteTag(id(library::HOLIDAY)));
+        }
+        "forget" => removing = Some((vec![12], Asking::Forget)),
+        "forget-many" => removing = Some((vec![12, 13, 40], Asking::Forget)),
+        "forget-sent" => {
+            page = Open::Sent;
+            s.transfers = sent();
+            removing = Some((vec![34], Asking::Forget));
+        }
+        "delete" => removing = Some((vec![41], Asking::Delete)),
+        "delete-both" => removing = Some((vec![10], Asking::Delete)),
+        "delete-message" => removing = Some((vec![13], Asking::Delete)),
+        "delete-many" => removing = Some((vec![40, 41, 13], Asking::Delete)),
+        "keeps" => {
+            page = Open::Settings;
+            asking = Some(Asking::Keeps(90));
+        }
         "sign-out" => {
-            page = Page::Settings;
+            page = Open::Settings;
             draft = written();
             asking = Some(Asking::SignOut);
         }
         "update" => {
-            page = Page::Settings;
+            page = Open::Settings;
             startup = Startup::TurnedOffInWindows;
             update = Update::Ready(Ready::pretend("0.3.0"));
         }
         "password" => {
-            page = Page::Settings;
+            page = Open::Settings;
             asking = Some(Asking::ChangePassword);
         }
         "quit" | "install" => {
@@ -309,6 +388,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
         _ => return false,
     }
     plop.preferences.set_up = set_up;
+    plop.preferences.view = view;
     plop.update = update;
     plop.startup = startup;
     plop.broken = broken;
@@ -320,18 +400,46 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     });
     plop.message = None;
     plop.go_to(page, cx);
+    plop.wanted = wanted;
     plop.show_scene(s, cx);
     plop.ask(asking, cx);
+    if let Some((items, asking)) = removing {
+        let items = items.into_iter().map(id).collect();
+        let direction = match page {
+            Open::Sent => Direction::Outgoing,
+            _ => Direction::Incoming,
+        };
+        plop.ask_about(items, direction, asking, cx);
+    }
     true
 }
 
 /// The fake engine: it answers commands the way the real one would, only faster.
 pub struct Demo {
-    snapshot: Arc<Mutex<Snapshot>>,
+    state: Arc<Mutex<(Snapshot, Library)>>,
     sender: UnboundedSender<Event>,
+    executor: BackgroundExecutor,
 }
 
 impl Demo {
+    pub fn new(executor: &BackgroundExecutor) -> (Self, Events) {
+        let (sender, events) = unbounded();
+        let state = Arc::new(Mutex::new((signed_out(None), Library::default())));
+        let executor = executor.clone();
+        let demo = Self {
+            state,
+            sender,
+            executor,
+        };
+        (demo, events)
+    }
+
+    /// Answers a reader at once.
+    fn read<T: Send + 'static>(&self, read: impl FnOnce(&Library) -> T) -> Answers<T> {
+        let found = read(&self.state.lock().unwrap().1);
+        async { Ok(found) }.boxed()
+    }
+
     fn change(&self, after: u64, change: impl FnOnce(&mut Snapshot) + Send + 'static) {
         self.tell(after, None, change);
     }
@@ -342,17 +450,21 @@ impl Demo {
         notice: Option<Notice>,
         change: impl FnOnce(&mut Snapshot) + Send + 'static,
     ) {
-        let snapshot = self.snapshot.clone();
+        let state = self.state.clone();
         let sender = self.sender.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(after));
-            let mut snapshot = snapshot.lock().unwrap();
-            change(&mut snapshot);
+        let wait = self.executor.timer(Duration::from_millis(after));
+        let change = async move {
+            wait.await;
+            let mut state = state.lock().unwrap();
+            let (snapshot, library) = &mut *state;
+            change(snapshot);
+            library.follow(snapshot);
             let _ = sender.unbounded_send(Event::Everything(Box::new(snapshot.clone())));
             if let Some(notice) = notice {
                 let _ = sender.unbounded_send(Event::Notice(notice));
             }
-        });
+        };
+        self.executor.spawn(change).detach();
     }
 
     /// Plays a transfer from its start to its delivery.
@@ -417,6 +529,16 @@ impl Demo {
     }
 
     fn carry_out(&self, command: Command) -> Result<Reply, Problem> {
+        let done = self.state.lock().unwrap().1.carry_out(&command);
+        if let Some((reply, changed)) = done {
+            if changed.library != LibraryChange::default() {
+                let _ = self.sender.unbounded_send(Event::Library(changed.library));
+            }
+            if changed.tags {
+                let _ = self.sender.unbounded_send(Event::Tags);
+            }
+            return reply;
+        }
         match command {
             Command::SignIn { password, .. } => return self.sign_in(&password.0, waiting()),
             Command::Register { password, .. } | Command::ResetPassword { password, .. } => {
@@ -474,8 +596,8 @@ impl Demo {
                 s.devices.retain(|d| !d.waiting);
             }),
             Command::PlanRevoke { device } => {
-                let snapshot = self.snapshot.lock().unwrap();
-                return Ok(Reply::WouldLose(lost(&snapshot, &device)));
+                let state = self.state.lock().unwrap();
+                return Ok(Reply::WouldLose(lost(&state.0, &device)));
             }
             Command::Revoke { device, remove, .. } => self.change(300, move |s| {
                 s.devices
@@ -503,7 +625,7 @@ impl Demo {
             }
             Command::SendAgain { transfer } => {
                 let number = SENT.fetch_add(1, Ordering::Relaxed);
-                let known = self.snapshot.lock().unwrap().transfers.clone();
+                let known = self.state.lock().unwrap().0.transfers.clone();
                 if let Some(again) = known.into_iter().find(|t| t.id == transfer) {
                     let files = again.files.iter().filter_map(|f| f.path.clone()).collect();
                     let new = outgoing(number, 0, again.text.as_deref(), &[]);
@@ -532,6 +654,9 @@ impl Demo {
             Command::SetReceiveFolder { folder } => {
                 self.change(0, |s| s.settings.receive_folder = folder);
             }
+            Command::SetLibraryKeeps { days } => {
+                self.change(0, move |s| s.settings.library_keeps = days);
+            }
             _ => {}
         }
         Ok(Reply::Done)
@@ -544,8 +669,41 @@ impl Engine for Demo {
         async move { answer }.boxed()
     }
 
+    fn page(&self, query: Query, after: Option<Cursor>, most: usize) -> Answers<Page> {
+        self.read(|library| library.page(&query, after, most))
+    }
+
+    fn days(&self, query: Query) -> Answers<Vec<Day>> {
+        self.read(|library| library.days(&query))
+    }
+
+    fn choices(&self) -> Answers<Choices> {
+        self.read(Library::choices)
+    }
+
+    fn item(&self, id: Id) -> Answers<Option<ItemDetails>> {
+        self.read(|library| library.item(id))
+    }
+
+    fn missing_files(&self, items: Vec<Id>) -> Answers<Vec<MissingFile>> {
+        self.read(|library| library.missing_files(&items))
+    }
+
+    fn tags(&self) -> Answers<Vec<Tag>> {
+        self.read(Library::tags)
+    }
+
+    fn quick_tags(&self) -> Answers<Vec<Tag>> {
+        self.read(|library| library.suggest_tags(""))
+    }
+
+    fn suggest_tags(&self, typed: String) -> Answers<Vec<Tag>> {
+        self.read(|library| library.suggest_tags(&typed))
+    }
+
     fn show(&self, snapshot: Snapshot) {
-        self.change(0, |s| *s = snapshot);
+        let library = Library::of(&snapshot);
+        *self.state.lock().unwrap() = (snapshot, library);
     }
 }
 
@@ -690,6 +848,48 @@ fn transfer(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
     }
 }
 
+/// Gives a transfer's files the demo's pictures, one after the other.
+fn showing(mut transfer: Transfer, pictures: &[&str]) -> Transfer {
+    let folder = pictures::folder();
+    for (file, picture) in transfer.files.iter_mut().zip(pictures) {
+        file.path = Some(folder.join(picture));
+    }
+    transfer
+}
+
+/// So many photos, as a phone names them.
+fn photos(number: u8, ago: i64, count: usize, pictures: &[&str]) -> Transfer {
+    let names: Vec<String> = (0..count)
+        .map(|n| format!("IMG_{}.HEIC", 2041 + n))
+        .collect();
+    let files: Vec<(&str, u64)> = names.iter().map(|name| (&name[..], 2_300_000)).collect();
+    let pictures: Vec<&str> = pictures.iter().cycle().take(count).copied().collect();
+    showing(transfer(number, ago, None, &files), &pictures)
+}
+
+/// A library of several years.
+fn many(count: u32) -> Vec<Transfer> {
+    let kinds = received().into_iter();
+    let kinds: Vec<_> = kinds
+        .filter(|t| t.state == TransferState::Delivered)
+        .collect();
+    let mut ago = 60;
+    (0..count)
+        .zip(kinds.iter().cycle())
+        .map(|(number, kind)| {
+            ago += i64::from(number * 7919 % 21_600);
+            let mut bytes = [0; 16];
+            bytes[..4].copy_from_slice(&number.to_be_bytes());
+            Transfer {
+                id: Id::from_slice(&bytes).expect("an ID has 16 bytes"),
+                added_at: now() - ago,
+                finished_at: Some(now() - ago),
+                ..kind.clone()
+            }
+        })
+        .collect()
+}
+
 fn receiving(part: f64) -> Transfer {
     let mut arriving = transfer(20, 5, None, &[("beach-day.mov", 2_400_000_000)]);
     arriving.state = TransferState::Receiving;
@@ -729,7 +929,8 @@ fn outgoing(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
 }
 
 fn sending(part: f64) -> Transfer {
-    let mut moving = outgoing(30, 40, None, &[("beach-day.mov", 2_400_000_000)]);
+    let moving = outgoing(30, 40, None, &[("beach-day.mov", 2_400_000_000)]);
+    let mut moving = showing(moving, &["film.avi"]);
     moving.state = TransferState::Sending;
     moving.finished_at = None;
     moving.done_bytes = (moving.total_bytes as f64 * part) as u64;
@@ -737,7 +938,7 @@ fn sending(part: f64) -> Transfer {
 }
 
 fn sent() -> Vec<Transfer> {
-    let mut preparing = outgoing(
+    let preparing = outgoing(
         31,
         4,
         Some("All of Saturday"),
@@ -747,6 +948,7 @@ fn sent() -> Vec<Transfer> {
             ("IMG_2043.HEIC", 1_900_000),
         ],
     );
+    let mut preparing = showing(preparing, &["harbor.jpg", "city.jpg", "meadow.jpg"]);
     preparing.state = TransferState::Sending;
     preparing.finished_at = None;
     preparing.done_bytes = 0;
@@ -770,12 +972,15 @@ fn sent() -> Vec<Transfer> {
         &[("pancakes.jpg", 3_250_000), ("recipe.pdf", 246_000)],
     );
     delivered.tags = vec!["recipes".into(), "sunday".into()];
+    let delivered = showing(delivered, &["pancakes.jpg"]);
+    let photo = outgoing(36, 95_000, None, &[("ridge.jpg", 2_700_000)]);
     // Listed by age, so the page has to bring what's under way to the top.
     vec![
         preparing,
         sending(0.64),
         delivered,
         outgoing(35, 90_000, Some("https://example.com/blueberries"), &[]),
+        showing(photo, &["ridge.jpg"]),
         waiting,
         stuck,
     ]
@@ -801,19 +1006,101 @@ fn not_delivered() -> Vec<Transfer> {
     ]
 }
 
-fn ready() -> Snapshot {
-    let mut failed = transfer(14, 30 * 3600, None, &[("tax-2025.zip", 48_000_000)]);
+fn received() -> Vec<Transfer> {
+    const DAY: i64 = 24 * 3600;
+    let from_laptop = |mut transfer: Transfer| {
+        transfer.peer = id(LAPTOP);
+        transfer.peer_name = "Kitchen laptop".into();
+        transfer
+    };
+    let mut failed = transfer(14, 2 * DAY + 1200, None, &[("tax-2025.zip", 48_000_000)]);
     failed.state = TransferState::Failed;
     failed.reason = Some("digest_mismatch".into());
-    let mut from_laptop = transfer(
-        13,
-        27 * 3600,
-        Some(
-            "Shopping for the weekend:\n- flour\n- eggs\n- milk\n- blueberries\n- maple syrup\n- butter\n- lemons\n- coffee",
+    let shopping = "Shopping for the weekend:\n- flour\n- eggs\n- milk\n- blueberries\n- maple syrup\n- butter\n- lemons\n- coffee";
+    let papers = [
+        ("Slides final.pptx", 34_000_000),
+        ("Notes.docx", 61_000),
+        ("Numbers.xlsx", 90_000),
+    ];
+    vec![
+        photos(
+            40,
+            90,
+            16,
+            &["ridge.jpg", "beach.jpg", "sunset.jpg", "meadow.jpg"],
         ),
-        &[],
-    );
-    from_laptop.peer_name = "Kitchen laptop".into();
+        showing(
+            transfer(
+                10,
+                1300,
+                Some("The pancakes from Sunday, and how they turned out"),
+                &[("pancakes.jpg", 3_250_000), ("recipe.pdf", 246_000)],
+            ),
+            &["pancakes.jpg", "recipe.pdf"],
+        ),
+        transfer(
+            11,
+            1500,
+            Some("https://example.com/blueberry-pancakes"),
+            &[],
+        ),
+        transfer(12, 1900, Some("Wi-Fi for guests: blue-harbor-42"), &[]),
+        showing(
+            transfer(41, 2400, None, &[("beach-day.mov", 184_000_000)]),
+            &["film.avi"],
+        ),
+        showing(
+            from_laptop(transfer(42, 2500, None, &[("budget 2027.xlsx", 88_000)])),
+            &["Numbers.xlsx"],
+        ),
+        from_laptop(transfer(13, DAY, Some(shopping), &[])),
+        showing(
+            transfer(43, DAY + 200, None, &[("IMG_1987.HEIC", 2_900_000)]),
+            &["sunset.jpg"],
+        ),
+        photos(44, DAY + 900, 2, &["night.jpg", "flowers.jpg"]),
+        showing(
+            from_laptop(transfer(
+                45,
+                DAY + 1000,
+                None,
+                &[("Lease signed.pdf", 2_100_000)],
+            )),
+            &["recipe.pdf"],
+        ),
+        photos(
+            46,
+            2 * DAY,
+            3,
+            &["morning.jpg", "umbrella.jpg", "valley.jpg"],
+        ),
+        failed,
+        showing(
+            transfer(47, 3 * DAY, None, &[("IMG_1850.HEIC", 3_100_000)]),
+            &["deleted since.jpg"],
+        ),
+        showing(
+            transfer(48, 3 * DAY + 300, None, &[("Voice memo.m4a", 6_300_000)]),
+            &["Voice memo.m4a"],
+        ),
+        from_laptop(transfer(
+            49,
+            3 * DAY + 600,
+            None,
+            &[("holiday-photo.jpg.exe", 740_000)],
+        )),
+        showing(
+            from_laptop(transfer(50, 3 * DAY + 900, None, &papers)),
+            &["Slides final.pptx", "Notes.docx", "Numbers.xlsx"],
+        ),
+        showing(
+            transfer(51, 400 * DAY, None, &[("IMG_0007.HEIC", 1_900_000)]),
+            &["panorama.jpg"],
+        ),
+    ]
+}
+
+fn ready() -> Snapshot {
     Snapshot {
         account: Account::Ready(signed_in()),
         connection: Connection::Online,
@@ -823,23 +1110,7 @@ fn ready() -> Snapshot {
             device(LAPTOP, "Kitchen laptop", "desktop", "windows"),
             device(TABLET, "Tablet", "web", "android"),
         ],
-        transfers: vec![
-            transfer(
-                10,
-                90,
-                Some("The pancakes from Sunday, and how they turned out"),
-                &[("pancakes.jpg", 3_250_000), ("recipe.pdf", 246_000)],
-            ),
-            transfer(
-                11,
-                1500,
-                Some("https://example.com/blueberry-pancakes"),
-                &[],
-            ),
-            transfer(12, 5400, Some("Wi-Fi for guests: blue-harbor-42"), &[]),
-            from_laptop,
-            failed,
-        ],
+        transfers: received(),
         sending: Sending {
             has_defaults: true,
             can_keep_received: true,
