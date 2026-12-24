@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.1 (2026-12-24)
+
+The first version with everything described under v0.3.0, which was never available to download.
+
+### Fixed
+
+- A device that had just gone offline could, in rare cases, be shown as online again.
+
 ## v0.3.0 (2026-12-24)
 
 Received and Sent show what's in them, and everything can be found again. Tags are the same on all
