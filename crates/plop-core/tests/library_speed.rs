@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use common::Desk;
 use plop_core::{Command, Cursor, Direction, Id, Kind, Order, Query, Reply};
+use plop_fake::FakeServer;
 use rusqlite::params;
 
 const ITEMS: usize = 50_000;
@@ -137,12 +138,16 @@ fn fill(desk: &Desk) {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes a while, and means something only on a release build"]
 async fn every_question_is_answered_quickly() {
+    // Nothing is forgotten by age without a server that has the same time.
+    let server = FakeServer::start().await;
     let mut desk = Desk::new();
+    desk.register(&server).await;
     desk.stop();
     fill(&desk);
     let started = Instant::now();
     desk.start();
     println!("start: {:?}", started.elapsed());
+    desk.until_online().await;
     let size = std::fs::metadata(desk.options.data_folder.join("plop.db"));
     println!("database: {} MB", size.unwrap().len() >> 20);
 

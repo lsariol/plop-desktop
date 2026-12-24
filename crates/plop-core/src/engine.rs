@@ -119,7 +119,10 @@ impl Engine {
         core.traces.notify_one();
         Ok(Self {
             tasks: [
-                tokio::spawn(library::keep_tidy(Arc::downgrade(&core))),
+                tokio::spawn(library::keep_tidy(
+                    Arc::downgrade(&core),
+                    core.connected.clone(),
+                )),
                 tokio::spawn(library::keep_clear(
                     Arc::downgrade(&core),
                     core.traces.clone(),
@@ -393,14 +396,14 @@ async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
             return Ok(Reply::Exported { items });
         }
         C::SetLibraryKeeps { days } => {
-            blocking(core, move |core| library::set_keeps(core, days)).await?;
+            library::set_keeps(core, days).await?;
         }
     }
     Ok(Reply::Done)
 }
 
 /// For work that may touch thousands of items, or files.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     core: &Arc<Core>,
     work: impl FnOnce(&Core) -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -422,6 +425,8 @@ pub(crate) struct Core {
     database_failures: Mutex<Option<u64>>,
     /// Something that was forgotten left traces that couldn't be cleared yet.
     pub traces: Arc<Notify>,
+    /// The server was reached.
+    pub connected: Arc<Notify>,
     /// Held by a command that changes who is signed in.
     pub signing: tokio::sync::Mutex<()>,
 }
@@ -469,6 +474,7 @@ impl Core {
             session: Mutex::new(None),
             database_failures: Mutex::new(None),
             traces: Arc::default(),
+            connected: Arc::default(),
             signing: tokio::sync::Mutex::new(()),
         }))
     }

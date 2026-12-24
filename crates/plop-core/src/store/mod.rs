@@ -399,6 +399,11 @@ impl Store {
 
     // Copies from before an upgrade
 
+    pub fn has_copies(&self) -> bool {
+        let newest = self.file.as_deref().map(copies::newest);
+        newest.is_some_and(|newest| newest.is_ok_and(|newest| newest.is_some()))
+    }
+
     /// Removes the copies nobody needs any more. The clock has to be right.
     pub fn remove_old_copies(&self) -> Result<()> {
         let file = self.file.as_deref();

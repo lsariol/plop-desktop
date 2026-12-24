@@ -572,6 +572,7 @@ async fn old_items_are_forgotten_if_the_person_wants_that() {
         "UPDATE transfers SET added_at = added_at - 864000, finished_at = finished_at - 864000
          WHERE id <> ?1";
     record(&mut desk, sql, &[&new.0.as_slice()]);
+    desk.until_online().await;
     assert_eq!(all(&desk).await.len(), 3, "off unless it's wanted");
     let keeps = |days| Command::SetLibraryKeeps { days };
     let never = desk.engine().run(keeps(Some(0))).await.unwrap_err();
@@ -654,6 +655,46 @@ async fn forgotten_words_go_once_nobody_reads_the_database() {
     assert_eq!(on_disk(&desk, &words), words);
     drop(reader);
     until(|| on_disk(&desk, &words).is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_forgotten_by_age_while_the_clock_may_be_wrong() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    receive(&phone, &mut desk, Some("old"), &[]).await;
+    let sql =
+        "UPDATE transfers SET added_at = added_at - 864000, finished_at = finished_at - 864000";
+    let day = 24 * 3600;
+    let copy = desk.options.data_folder.join("plop.v2.db");
+    server.set_clock(None);
+    record(&mut desk, sql, &[]);
+    desk.until_online().await;
+    let file = fs::File::create(&copy).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let is_all_there = async |desk: &Desk| all(desk).await.len() == 1 && copy.exists();
+    // The server doesn't say what time it is, or this PC's clock is far ahead of it or behind.
+    for ahead in [None, Some(-400 * day), Some(-2 * day), Some(2 * day)] {
+        server.set_clock(ahead);
+        desk.run(Command::SetLibraryKeeps { days: Some(9) }).await;
+        assert!(is_all_there(&desk).await, "{ahead:?}");
+    }
+    // Without a connection nobody can tell.
+    server.set_clock(Some(0));
+    server.judge(|_| Verdict::Refuse(503, "unavailable"));
+    desk.stop();
+    desk.start();
+    desk.run(Command::SetLibraryKeeps { days: Some(8) }).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(is_all_there(&desk).await, "offline");
+    // Then it's done without being asked.
+    server.stop_judging();
+    for _ in 0..200 {
+        if all(&desk).await.is_empty() && !copy.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    panic!("it's still there");
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -8,7 +8,7 @@ use plop_protocol::limits::MAX_SEALED_CHUNK;
 use plop_protocol::{
     Bytes, Codec, Fixed, Hash, Id, KeyStatement, Nonce, Outcome, Signature, Statement,
 };
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::header::{AUTHORIZATION, DATE, HeaderMap, HeaderValue, RETRY_AFTER};
 use reqwest::{Method, RequestBuilder, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -539,6 +539,15 @@ impl Api {
     pub async fn features(&self) -> Result<Vec<String>> {
         let server: ServerRecord = self.call(Method::GET, "server", NOTHING).await?;
         Ok(server.features)
+    }
+
+    /// The server's clock, in Unix seconds. None if it doesn't say.
+    pub async fn time(&self) -> Result<Option<i64>> {
+        let request = self.request(Method::GET, "server").timeout(REQUEST_TIMEOUT);
+        let response = checked(request.send().await.map_err(network)?).await?;
+        let date = response.headers().get(DATE).and_then(|d| d.to_str().ok());
+        let date = date.and_then(|date| jiff::fmt::rfc2822::parse(date).ok());
+        Ok(date.map(|date| date.timestamp().as_second()))
     }
 
     pub async fn account(&self) -> Result<AccountRecord> {

@@ -332,7 +332,10 @@ enum ServerEvent {
 
 fn heed(core: &Core, session: &Session, event: ServerEvent) {
     match event {
-        ServerEvent::Hello => session.work.everything(),
+        ServerEvent::Hello => {
+            session.work.everything();
+            core.connected.notify_one();
+        }
         ServerEvent::Transfer { id, state } => {
             // A running transfer hears at once; the rest is looked up.
             if !session.transfers.hint(&id, Some(state)) {

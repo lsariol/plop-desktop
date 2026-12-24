@@ -9,7 +9,7 @@ use jiff::tz::TimeZone;
 use plop_protocol::Id;
 use tokio::sync::Notify;
 
-use crate::engine::{Backoff, Core};
+use crate::engine::{Backoff, Core, blocking};
 use crate::error::{Error, Result, disk_words};
 use crate::recycling::{InUse, move_to_bin};
 use crate::store::{StoredTransfer, now};
@@ -311,30 +311,53 @@ pub(crate) fn why(error: &std::io::Error) -> String {
 
 // Forgetting by age
 
-pub(crate) fn set_keeps(core: &Core, days: Option<u32>) -> Result<()> {
+pub(crate) async fn set_keeps(core: &Arc<Core>, days: Option<u32>) -> Result<()> {
     if days == Some(0) {
         return Err(Error::refused(
             "The library has to keep things for at least a day.",
         ));
     }
     core.set_library_keeps(days)?;
-    tidy(core)
+    try_to_tidy(core).await;
+    Ok(())
 }
 
-/// Forgets what's older than the person wants it kept, at the start and a few times a day.
-pub(crate) async fn keep_tidy(core: Weak<Core>) {
-    while let Some(core) = core.upgrade() {
-        let tidying = tokio::task::spawn_blocking(move || {
-            if let Err(error) = tidy(&core) {
-                tracing::warn!(err = %error.for_log(), "couldn't forget old items");
-            }
-        });
-        let _ = tidying.await;
-        tokio::time::sleep(TIDY_AGAIN).await;
+/// Forgets what's older than the person wants it kept, after each connection and a few times a day.
+pub(crate) async fn keep_tidy(core: Weak<Core>, connected: Arc<Notify>) {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(TIDY_AGAIN) => {}
+            () = connected.notified() => {}
+        }
+        let Some(core) = core.upgrade() else { return };
+        try_to_tidy(&core).await;
     }
 }
 
-fn tidy(core: &Core) -> Result<()> {
+async fn try_to_tidy(core: &Arc<Core>) {
+    if let Err(error) = tidy(core).await {
+        tracing::warn!(err = %error.for_log(), "couldn't forget old items");
+    }
+}
+
+/// A clock that's far ahead would make everything old, so it's compared with the server's first.
+/// Without a connection it waits for the next one.
+async fn tidy(core: &Arc<Core>) -> Result<()> {
+    let is_wanted = core.library_keeps().is_some() || core.store.has_copies();
+    if !is_wanted || !core.is_online() {
+        return Ok(());
+    }
+    let there = core.session()?.api.time().await?;
+    if there.is_none_or(|there| there.abs_diff(now()) > DAY.unsigned_abs()) {
+        tracing::warn!(
+            "nothing is forgotten by age: the server's clock doesn't agree with this PC's"
+        );
+        return Ok(());
+    }
+    blocking(core, forget_old).await
+}
+
+fn forget_old(core: &Core) -> Result<()> {
     core.store.remove_old_copies()?;
     let Some(days) = core.library_keeps() else {
         return Ok(());

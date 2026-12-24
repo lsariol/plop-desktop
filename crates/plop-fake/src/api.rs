@@ -104,7 +104,8 @@ async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next
     } else {
         None
     };
-    match verdict {
+    let date = fake.date();
+    let mut response = match verdict {
         Verdict::Pass => next.run(request).await,
         Verdict::Refuse(status, code) => Refusal::new(status, code).into_response(),
         Verdict::RefuseFor(status, code, seconds) => {
@@ -119,7 +120,9 @@ async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next
             tokio::time::sleep(time).await;
             next.run(request).await
         }
-    }
+    };
+    response.headers_mut().insert("date", date);
+    response
 }
 
 /// An answer whose connection ends before its body does.
