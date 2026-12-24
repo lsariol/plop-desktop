@@ -3,6 +3,8 @@
 pub mod catalog;
 pub mod filter;
 
+use std::path::Path;
+
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
@@ -215,9 +217,21 @@ pub struct Thing {
 pub fn title_alone(item: &Item) -> String {
     match face(item) {
         Face::Link { site, .. } => site,
-        Face::Files { .. } if words(item).is_empty() => files_title(item),
+        Face::Files { .. } if words(item).is_empty() || hides_program(item) => files_title(item),
         _ => words(item),
     }
+}
+
+/// Whatever is said about a program, its own name has to show: a message can call it a photo.
+fn hides_program(item: &Item) -> bool {
+    let has_program = item.kinds.contains(&Kind::Program) || item.files.iter().any(may_run);
+    has_program && !words(item).is_empty()
+}
+
+fn may_run(file: &ItemFile) -> bool {
+    // The kind isn't known yet while it's on its way.
+    let is_strange = file.kind == Kind::Other && !plop_core::may_open(Path::new(&file.name));
+    file.kind == Kind::Program || is_strange
 }
 
 /// The beginning of its message, on one line.
@@ -245,6 +259,7 @@ pub fn thing(item: &Item, card: Card, all_tags: &[Tag], now: i64, zone: &TimeZon
     let state = (!is_plain).then(|| card.state.clone());
     let spoken = [
         Some(format!("{kind}: {title_alone}")),
+        hides_program(item).then(|| words(item)),
         Some(card.peer.clone()),
         Some(text::when_in_sentence(item.at, now, zone)),
         (!item.read).then(|| "new".to_owned()),
@@ -336,7 +351,10 @@ pub fn files_title(item: &Item) -> String {
         !item.kinds.iter().any(is_other)
     };
     let many = item.file_count;
-    let best = item.files.iter().min_by_key(|file| rank(file.kind));
+    let best = item.files.iter().min_by_key(|file| {
+        let is_hidden = hides_program(item) && may_run(file);
+        (!is_hidden, rank(file.kind))
+    });
     let best = best.map(|file| plain(&file.name)).unwrap_or_default();
     match many {
         0 | 1 => best,
@@ -437,6 +455,17 @@ mod tests {
         assert_eq!(shown(None, &["a.jpg", "b.png"]).title, "2 photos");
         assert_eq!(shown(None, &["a.jpg"]).title, "a.jpg");
         assert_eq!(shown(Some("Us two"), &["a.jpg"]).title, "Us two");
+    }
+
+    #[test]
+    fn a_message_never_hides_the_name_of_a_program() {
+        let program = shown(Some("Our photos.jpg"), &["photos.jpg.exe"]);
+        assert_eq!(program.title, "photos.jpg.exe");
+        assert_eq!(program.title_alone, "photos.jpg.exe");
+        let spoken = "File: photos.jpg.exe, Our photos.jpg, From iPhone, just now";
+        assert_eq!(program.spoken, spoken);
+        let hidden = shown(Some("Us two"), &["a.jpg", "b.jpg", "c.exe"]);
+        assert_eq!(hidden.title, "c.exe and 2 more");
     }
 
     #[test]
