@@ -30,6 +30,7 @@ use crate::outbox::Outbox;
 use crate::preferences::{SHORTCUTS, View};
 use crate::quick::Shortcut;
 use crate::removal::{Choice, Removal};
+use crate::removing::Question;
 use crate::updates::{Ready, Update};
 
 const THIS: u8 = 1;
@@ -80,6 +81,7 @@ pub fn answer(line: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
 pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     let mut page = Open::Received;
     let mut asking = None;
+    let mut removing: Option<(Vec<u8>, Question)> = None;
     let mut set_up = true;
     let mut update = Update::UpToDate;
     let mut startup = Startup::On;
@@ -343,10 +345,17 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             page = Open::Tags;
             asking = Some(Asking::DeleteTag(id(library::HOLIDAY)));
         }
-        "forget" => asking = Some(Asking::Forget(vec![id(12)])),
-        "forget-many" => asking = Some(Asking::Forget(vec![id(12), id(13), id(40)])),
-        "delete-files" => asking = Some(Asking::DeleteFiles(vec![id(40)])),
-        "delete-files-many" => asking = Some(Asking::DeleteFiles(vec![id(40), id(41)])),
+        "forget" => removing = Some((vec![12], Asking::Forget)),
+        "forget-many" => removing = Some((vec![12, 13, 40], Asking::Forget)),
+        "forget-sent" => {
+            page = Open::Sent;
+            s.transfers = sent();
+            removing = Some((vec![34], Asking::Forget));
+        }
+        "delete" => removing = Some((vec![41], Asking::Delete)),
+        "delete-both" => removing = Some((vec![10], Asking::Delete)),
+        "delete-message" => removing = Some((vec![13], Asking::Delete)),
+        "delete-many" => removing = Some((vec![40, 41, 13], Asking::Delete)),
         "keeps" => {
             page = Open::Settings;
             asking = Some(Asking::Keeps(90));
@@ -394,6 +403,14 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     plop.wanted = wanted;
     plop.show_scene(s, cx);
     plop.ask(asking, cx);
+    if let Some((items, asking)) = removing {
+        let items = items.into_iter().map(id).collect();
+        let direction = match page {
+            Open::Sent => Direction::Outgoing,
+            _ => Direction::Incoming,
+        };
+        plop.ask_about(items, direction, asking, cx);
+    }
     true
 }
 

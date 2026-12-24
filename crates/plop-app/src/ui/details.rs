@@ -20,12 +20,13 @@ use super::scroll::{reach, scroll};
 use super::shelf::MARGIN;
 use super::tagging::{Tagging, worn_by};
 use super::widgets::{
-    self, big, icon, main_button, plain_button, soft, state, strong, symbol_button, symbol_switch,
-    text_button,
+    self, big, icon, main_button, plain_button, soft, state, strong, symbol_and_words,
+    symbol_button, symbol_switch, text_button,
 };
 use crate::app::{Asking, News, Plop};
 use crate::library::{self, Face, details_of, transfer_of};
 use crate::present::{self, Card, Offer, Part, Tone};
+use crate::removing::{self, DELETE, FORGET, Question};
 use crate::text::{self, plain};
 use crate::theme::{Colors as _, color, em};
 use crate::thumbnails::{Look, Thumbnails};
@@ -96,7 +97,7 @@ fn state_words(state: TransferState, direction: Direction) -> &'static str {
         TransferState::Saving => "Saved",
         TransferState::Sending => "Sending began",
         TransferState::Sent => "Reached your server",
-        TransferState::Declined => "Turned down",
+        TransferState::Declined => "Declined",
         TransferState::Canceled => "Canceled",
         TransferState::Expired => "Expired",
         TransferState::Failed => "Failed",
@@ -262,6 +263,10 @@ impl Details {
             "down" => -60.,
             "pageup" => page * 0.9,
             "pagedown" | "space" => page * -0.9,
+            "delete" => {
+                self.ask_about(removing::main_question, cx);
+                return cx.stop_propagation();
+            }
             "home" => f32::MAX,
             "end" => f32::MIN,
             _ => return,
@@ -273,8 +278,14 @@ impl Details {
         cx.notify();
     }
 
-    fn ask(&self, asking: Asking, cx: &mut Context<Self>) {
-        self.plop.update(cx, |plop, cx| plop.ask(Some(asking), cx));
+    /// Asks about removing it, once it's in the library.
+    fn ask_about(&self, question: fn(Direction) -> Question, cx: &mut Context<Self>) {
+        if let Some(whole) = self.whole.as_ref().filter(|whole| whole.is_over) {
+            let direction = whole.details.item.direction;
+            self.plop.update(cx, |plop, cx| {
+                plop.ask_about(vec![self.id], direction, question(direction), cx);
+            });
+        }
     }
 
     // Drawing
@@ -673,37 +684,28 @@ impl Details {
                 let size = format!("{files}, {}", text::size(item.total_bytes));
                 s.child(fact("Size", words(size)))
             })
-            .children(
-                item.folder
-                    .as_ref()
-                    .filter(|_| item.file_count > 0)
-                    .map(|folder| fact("Saved in", words(folder.display().to_string()))),
-            )
+            .children(item.folder.as_ref().map(|folder| {
+                let place = fact("Saved in", words(folder.display().to_string()));
+                place.debug_selector(|| "saved in".into())
+            }))
             .children(steps)
     }
 
     fn removing(&self, whole: &Whole, cx: &mut Context<Self>) -> AnyElement {
-        let id = self.id;
-        let item = &whole.details.item;
-        let has_files = item.direction == Direction::Incoming
-            && item.file_count > 0
-            && item.state == TransferState::Delivered;
-        let ask = |asking: fn(Vec<Id>) -> Asking, cx: &Context<Self>| {
-            let this = cx.entity();
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                this.update(cx, |this, cx| this.ask(asking(vec![id]), cx));
-            }
-        };
+        let is_received = whole.details.item.direction == Direction::Incoming;
+        let delete = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.ask_about(|_| Asking::Delete, cx);
+        });
+        let forget = cx.listener(|this: &mut Self, _: &ClickEvent, _, cx| {
+            this.ask_about(|_| Asking::Forget, cx);
+        });
         let row = h_flex()
             .flex_wrap()
             .gap(px(20.))
-            .child(text_button("forget", "Remove from the list…").on_click(ask(Asking::Forget, cx)))
-            .when(has_files, |s| {
-                s.child(
-                    text_button("delete-files", "Delete files…")
-                        .on_click(ask(Asking::DeleteFiles, cx)),
-                )
-            });
+            .when(is_received, |s| {
+                s.child(symbol_and_words("delete", "trash", DELETE, cx).on_click(delete))
+            })
+            .child(text_button("forget", FORGET).on_click(forget));
         reach("removing", row).into_any_element()
     }
 

@@ -127,7 +127,7 @@ const QUICK: [&str; 9] = [
     "quick-long",
 ];
 
-const QUESTIONS: [&str; 20] = [
+const QUESTIONS: [&str; 23] = [
     "remove",
     "remove-phone",
     "remove-both",
@@ -141,8 +141,11 @@ const QUESTIONS: [&str; 20] = [
     "sign-out",
     "forget",
     "forget-many",
-    "delete-files",
-    "delete-files-many",
+    "forget-sent",
+    "delete",
+    "delete-both",
+    "delete-message",
+    "delete-many",
     "keeps",
     "tag-new",
     "tag-rename",

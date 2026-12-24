@@ -15,6 +15,7 @@ use crate::app::Plop;
 use crate::library::filter::{KINDS, PERIODS, Part, kind_words, tag_name};
 use crate::preferences::View;
 use crate::present::Tone;
+use crate::removing::{DELETE, FORGET};
 use crate::text::{self, count};
 use crate::theme::{Colors as _, color, em};
 use crate::ui::scroll::{reach, scroll};
@@ -215,15 +216,15 @@ impl Items {
                             this.set_read(chosen, !this.sum().all_read, cx);
                         }))
                     })
-                    .child(act(
-                        "remove",
-                        "trash",
-                        "Remove…",
-                        cx,
-                        |this, chosen, cx| {
+                    .child({
+                        let (symbol, words) = match self.direction {
+                            Direction::Incoming => ("trash", DELETE),
+                            Direction::Outgoing => ("list-x", FORGET),
+                        };
+                        act("remove", symbol, words, cx, |this, chosen, cx| {
                             this.ask_to_remove_all(chosen, cx);
-                        },
-                    ))
+                        })
+                    })
             })
             .child(plain_button("clear", "Clear", cx).on_click(clear))
     }

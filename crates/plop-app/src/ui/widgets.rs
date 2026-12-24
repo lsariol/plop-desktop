@@ -204,6 +204,32 @@ pub fn plain_button(id: impl Into<ElementId>, words: impl Into<SharedString>, cx
     })
 }
 
+pub fn symbol_and_words(
+    id: impl Into<ElementId>,
+    symbol: &'static str,
+    words: &'static str,
+    cx: &App,
+) -> Push {
+    let p = cx.colors();
+    let id = id.into();
+    let button = Button::new(id.clone())
+        .focus_ring(false)
+        .font_weight(FontWeight::SEMIBOLD)
+        .accessibility_label(words)
+        .h(em(40.))
+        .px(px(16.))
+        .rounded(px(12.))
+        .border_1()
+        .border_color(color(p.border))
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .child(icon(symbol, p.muted, 16.))
+                .child(words),
+        );
+    Push { id, button }
+}
+
 /// A button that shows only a symbol, and what it does when the mouse rests on it.
 pub fn symbol_button(
     id: impl Into<ElementId>,

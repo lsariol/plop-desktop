@@ -1637,9 +1637,10 @@ mod tests {
         press("delete", cx);
         let plop = items.read_with(cx, |items, _| items.plop.clone());
         let asked = plop.update(cx, |plop, _| plop.asking.take());
-        let Some(crate::app::Asking::Forget(ids)) = asked else {
+        let Some(crate::app::Asking::Delete(chosen)) = asked else {
             panic!("nothing was asked");
         };
+        let ids = chosen.items;
         assert_eq!(ids.len(), 2);
         plop.update(cx, |plop, cx| {
             plop.run_and_tell(Command::Forget { items: ids }, cx);
@@ -1683,7 +1684,10 @@ mod tests {
         assert_eq!(current(cx), Some(ids[4]));
         press("delete", cx);
         let asking = items.read_with(cx, |items, cx| items.plop.read(cx).asking.clone());
-        assert_eq!(asking, Some(crate::app::Asking::Forget(vec![ids[4]])));
+        let Some(crate::app::Asking::Delete(chosen)) = asking else {
+            panic!("it asks");
+        };
+        assert_eq!(chosen.items, [ids[4]]);
     }
 
     #[gpui::test]

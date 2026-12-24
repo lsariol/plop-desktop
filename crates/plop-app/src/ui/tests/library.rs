@@ -124,7 +124,10 @@ fn removing_asks_first_and_says_what_stays(cx: &mut TestAppContext) {
         wait(cx);
         let photos = with_words(plop, "IMG_2041", cx)[0];
         press("ctrl-f escape right left delete", cx);
-        assert_eq!(asking(plop, cx), Some(Asking::Forget(vec![photos])));
+        let Some(Asking::Delete(chosen)) = asking(plop, cx) else {
+            panic!("it asks");
+        };
+        assert_eq!(chosen.items, [photos]);
         press("escape", cx);
         assert_eq!(asking(plop, cx), None);
         assert!(item(plop, photos, cx).is_some());
@@ -135,14 +138,46 @@ fn removing_asks_first_and_says_what_stays(cx: &mut TestAppContext) {
         // The demo's budget is open in another program.
         let budget = with_words(plop, "budget", cx)[0];
         plop.update(cx, |plop, cx| {
-            plop.ask(Some(Asking::DeleteFiles(vec![budget])), cx);
+            plop.ask_about(vec![budget], Direction::Incoming, Asking::Delete, cx);
         });
         cx.run_until_parked();
         agree(plop, cx);
         assert!(item(plop, budget, cx).is_some());
         let message = plop.read_with(cx, |plop, _| plop.message.clone());
         let (_, words) = message.expect("it says why");
-        assert_eq!(words, "budget 2027.xlsx is open in another program.");
+        assert_eq!(
+            words,
+            "“budget 2027.xlsx” stays in the list. Another program has it open. Try again later."
+        );
+    });
+}
+
+#[gpui::test]
+fn only_what_arrived_can_be_deleted(cx: &mut TestAppContext) {
+    draw("sent", ROOMY, cx, |plop, cx| {
+        wait(cx);
+        // Only the first one is still on its way.
+        press("ctrl-f escape space delete", cx);
+        assert_eq!(asking(plop, cx), None);
+        press("escape end delete", cx);
+        wait(cx);
+        press("delete", cx);
+        assert!(matches!(asking(plop, cx), Some(Asking::Forget(_))));
+        agree(plop, cx);
+        let message = plop.read_with(cx, |plop, _| plop.message.clone());
+        assert_eq!(message.unwrap().1, "Removed from the list.");
+    });
+    // The details have the same key, and say where a message is.
+    draw("details-message", ROOMY, cx, |plop, cx| {
+        wait(cx);
+        assert!(cx.debug_bounds("saved in").is_some());
+        press("delete", cx);
+        assert!(matches!(asking(plop, cx), Some(Asking::Delete(_))));
+    });
+    draw("details-moving", ROOMY, cx, |plop, cx| {
+        wait(cx);
+        press("delete", cx);
+        assert_eq!(asking(plop, cx), None);
     });
 }
 
@@ -215,7 +250,7 @@ fn the_list_is_saved_where_the_person_says(cx: &mut TestAppContext) {
         wait(cx);
         let message = plop.read_with(cx, |plop, _| plop.message.clone());
         let (_, words) = message.expect("it says that it's done");
-        assert!(words.starts_with("The list with "), "{words}");
+        assert!(words.starts_with("The list was saved ("), "{words}");
         // Changing one's mind says nothing.
         plop.update(cx, |plop, cx| {
             plop.message = None;
@@ -263,9 +298,9 @@ fn filters_are_chosen_with_the_keyboard(cx: &mut TestAppContext) {
         assert!(found.size.width > px(0.));
         // Escape closes the filters, and Ctrl+A selects only what was found.
         press("escape ctrl-a delete", cx);
-        let Some(Asking::Forget(items)) = asking(plop, cx) else {
+        let Some(Asking::Delete(chosen)) = asking(plop, cx) else {
             panic!("it asks");
         };
-        assert_eq!(items.len(), photos.items.len());
+        assert_eq!(chosen.items.len(), photos.items.len());
     });
 }

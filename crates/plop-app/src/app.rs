@@ -37,6 +37,7 @@ use crate::present::{self, Part, Stage, Standing, Tone};
 use crate::profile::Profile;
 use crate::quick::{Recording, Shortcut};
 use crate::removal::Removal;
+use crate::removing::Chosen;
 use crate::ui::Shell;
 use crate::updates::{self, Schedule, Update};
 use crate::{health, text, theme, tray};
@@ -91,9 +92,10 @@ pub enum Asking {
     /// Another name for a device.
     Rename(Id),
     Remove(Removal),
-    /// Takes things off the list. Their files stay.
-    Forget(Vec<Id>),
-    DeleteFiles(Vec<Id>),
+    /// Takes things off the list. What was saved of them stays.
+    Forget(Chosen),
+    /// Moves what was saved of them to the Recycle Bin too.
+    Delete(Chosen),
     /// Forgets what's older than so many days, from now on.
     Keeps(u32),
     NewTag,

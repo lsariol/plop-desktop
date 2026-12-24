@@ -4,12 +4,14 @@ use gpui::{
     ClickEvent, Context, DismissEvent, Entity, Focusable as _, Pixels, Point, Subscription, Window,
     point, px,
 };
+use gpui_component::Icon;
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
-use plop_core::{Command, Direction, Id, TransferState};
+use plop_core::{Command, Direction, Id};
 
 use super::{Items, Panel, Placed, Row};
 use crate::app::{Asking, Plop};
 use crate::present::{self, Card, Offer};
+use crate::removing::{self, DELETE, FORGET, Question};
 
 pub(super) struct Menu {
     pub menu: Entity<PopupMenu>,
@@ -51,6 +53,10 @@ impl Items {
                     let this = this.clone();
                     let act = std::rc::Rc::new(act);
                     let item = PopupMenuItem::new(words).disabled(why_not.is_some());
+                    let item = match words {
+                        DELETE => item.icon(Icon::empty().path("icons/trash.svg")),
+                        _ => item,
+                    };
                     menu.item(item.on_click(move |_: &ClickEvent, window, cx| {
                         let act = act.clone();
                         let _ = this.update(cx, |this, cx| act(this, window, cx));
@@ -127,17 +133,14 @@ impl Items {
             }));
         }
         entries.push(None);
-        entries.push(entry("Remove from the list…", move |this, _, cx| {
-            this.ask(Asking::Forget(vec![id]), cx);
-        }));
-        if self.direction == Direction::Incoming
-            && item.file_count > 0
-            && item.state == TransferState::Delivered
-        {
-            entries.push(entry("Delete files…", move |this, _, cx| {
-                this.ask(Asking::DeleteFiles(vec![id]), cx);
+        if self.direction == Direction::Incoming {
+            entries.push(entry(DELETE, move |this, _, cx| {
+                this.ask_about(vec![id], Asking::Delete, cx);
             }));
         }
+        entries.push(entry(FORGET, move |this, _, cx| {
+            this.ask_about(vec![id], Asking::Forget, cx);
+        }));
         entries
     }
 
@@ -160,19 +163,21 @@ impl Items {
             }));
         }
         entries.push(None);
-        entries.push(for_all("Remove from the list…", |this, chosen, cx| {
-            this.ask(Asking::Forget(chosen), cx);
-        }));
         if self.direction == Direction::Incoming {
-            entries.push(for_all("Delete files…", |this, chosen, cx| {
-                this.ask(Asking::DeleteFiles(chosen), cx);
+            entries.push(for_all(DELETE, |this, chosen, cx| {
+                this.ask_about(chosen, Asking::Delete, cx);
             }));
         }
+        entries.push(for_all(FORGET, |this, chosen, cx| {
+            this.ask_about(chosen, Asking::Forget, cx);
+        }));
         entries
     }
 
-    pub(super) fn ask(&self, asking: Asking, cx: &mut Context<Self>) {
-        self.plop.update(cx, |plop, cx| plop.ask(Some(asking), cx));
+    fn ask_about(&self, items: Vec<Id>, asking: Question, cx: &mut Context<Self>) {
+        let direction = self.direction;
+        self.plop
+            .update(cx, |plop, cx| plop.ask_about(items, direction, asking, cx));
     }
 
     pub(super) fn ask_to_remove(&self, id: Id, cx: &mut Context<Self>) {
@@ -187,8 +192,9 @@ impl Items {
         }
     }
 
+    /// What the Delete key and the symbol above the list do.
     pub(super) fn ask_to_remove_all(&self, items: Vec<Id>, cx: &mut Context<Self>) {
-        self.ask(Asking::Forget(items), cx);
+        self.ask_about(items, removing::main_question(self.direction), cx);
     }
 
     pub(super) fn place_for_menu(&self, index: usize) -> Point<Pixels> {

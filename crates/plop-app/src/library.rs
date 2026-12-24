@@ -210,20 +210,28 @@ pub struct Thing {
     pub spoken: String,
 }
 
+/// What something is called where there's no picture beside it.
+pub fn title_alone(item: &Item) -> String {
+    match face(item) {
+        Face::Link { site, .. } => site,
+        Face::Files { .. } if words(item).is_empty() => files_title(item),
+        _ => words(item),
+    }
+}
+
+/// The beginning of its message, on one line.
+fn words(item: &Item) -> String {
+    let words = item.text.as_deref().map(str::trim).unwrap_or_default();
+    plain(&shorten(words, TITLE))
+}
+
 pub fn thing(item: &Item, card: Card, all_tags: &[Tag], now: i64, zone: &TimeZone) -> Thing {
     let face = face(item);
-    let words = item.text.as_deref().map(str::trim).unwrap_or_default();
-    let words = plain(&shorten(words, TITLE));
-    let (title, title_alone) = match &face {
-        Face::Words { .. } => ("Message".to_owned(), words),
-        Face::Link { site, .. } => ("Link".to_owned(), site.clone()),
-        Face::Files { .. } => {
-            let title = match words.is_empty() {
-                true => files_title(item),
-                false => words,
-            };
-            (title.clone(), title)
-        }
+    let title_alone = title_alone(item);
+    let title = match &face {
+        Face::Words { .. } => "Message".to_owned(),
+        Face::Link { .. } => "Link".to_owned(),
+        Face::Files { .. } => title_alone.clone(),
     };
     let is_plain = item.direction == Direction::Incoming && item.state == TransferState::Delivered;
     let kind = match (&face, item.file_count) {

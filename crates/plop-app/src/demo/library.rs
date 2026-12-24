@@ -329,7 +329,7 @@ impl Library {
                     .map(|d| LeftAlone {
                         item: d.item.id,
                         file: Some(d.files[0].name.clone()),
-                        why: format!("{} is open in another program.", d.files[0].name),
+                        why: "Disk: another program has it open. Try again later.".into(),
                     })
                     .collect();
                 let stays = |id: &Id| left.iter().any(|left| left.item == *id);

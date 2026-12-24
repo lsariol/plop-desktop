@@ -258,7 +258,7 @@ fn state(transfer: &Transfer) -> (Tone, String) {
         TransferState::Sending if transfer.done_bytes == 0 => (Tone::Calm, "Preparing"),
         TransferState::Sending => return (Tone::Calm, percent(transfer)),
         TransferState::Sent => (Tone::Calm, "Waiting"),
-        TransferState::Declined => (Tone::Calm, "Turned down"),
+        TransferState::Declined => (Tone::Calm, "Declined"),
         TransferState::Canceled => (Tone::Calm, "Canceled"),
         TransferState::Expired => (Tone::Calm, "Expired"),
         TransferState::Failed if transfer.direction == Direction::Outgoing => {

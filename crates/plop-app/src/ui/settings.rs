@@ -306,7 +306,7 @@ fn library(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
     let meaning = match keeps {
         None => "Plop forgets nothing unless you remove it.",
         Some(_) => {
-            "Older things leave the list. Files stay where they are, and favorites stay in the list."
+            "Older things leave the list as time passes. Favorites stay. Received files and messages stay in the folder."
         }
     };
     let export = plain_button("export", "Save as a file", cx)

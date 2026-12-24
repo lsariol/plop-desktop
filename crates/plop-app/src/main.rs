@@ -17,6 +17,7 @@ mod present;
 mod profile;
 mod quick;
 mod removal;
+mod removing;
 mod text;
 mod theme;
 mod things;

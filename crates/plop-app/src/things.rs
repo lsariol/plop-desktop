@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use futures::FutureExt as _;
 use gpui::{ClipboardItem, Context, PathPromptOptions};
-use plop_core::{Command, Direction, Id, LeftAlone, Reply, Tag, Transfer};
+use plop_core::{Command, Direction, Id, Reply, Tag, Transfer};
 
 use crate::app::{News, Page, Plop};
 use crate::engine::{self, Engine, Found};
 use crate::library;
 use crate::present::{self, Part, Tone};
+use crate::text::count;
 
 const COPIED_SHOWN: Duration = Duration::from_secs(2);
 
@@ -36,19 +37,6 @@ impl Shown {
 fn may_open(path: &Path) -> bool {
     let real = std::fs::canonicalize(path);
     plop_core::may_open(path) && real.is_ok_and(|real| plop_core::may_open(&real))
-}
-
-/// What to tell about things that couldn't be removed.
-fn left_alone_words(left: &[LeftAlone]) -> Option<String> {
-    match left {
-        [] => None,
-        [one] => Some(one.why.clone()),
-        [first, ..] => Some(format!(
-            "{} things are still here. {}",
-            left.len(),
-            first.why
-        )),
-    }
 }
 
 impl Plop {
@@ -308,28 +296,16 @@ impl Plop {
                 return;
             };
             let (tone, words) = match answer.await {
-                Ok(Reply::Exported { items: 1 }) => {
-                    (Tone::Good, "The list with 1 thing was saved.".into())
+                Ok(Reply::Exported { items }) => {
+                    let things = count(items as usize, "thing", "things");
+                    (Tone::Good, format!("The list was saved ({things})."))
                 }
-                Ok(Reply::Exported { items }) => (
-                    Tone::Good,
-                    format!("The list with {items} things was saved."),
-                ),
                 Ok(_) => return,
                 Err(problem) => (Tone::Bad, present::problem_words(&problem)),
             };
             let _ = this.update(cx, |this, cx| this.tell(tone, words, cx));
         })
         .detach();
-    }
-
-    /// Says what a command didn't touch, after something was removed.
-    pub(crate) fn tell_left_alone(&mut self, reply: &Reply, cx: &mut Context<Self>) {
-        if let Reply::LeftAlone(left) = reply
-            && let Some(words) = left_alone_words(left)
-        {
-            self.tell(Tone::Warning, words, cx);
-        }
     }
 
     /// Opens the window with one thing's details.
@@ -349,7 +325,6 @@ pub fn page_of(direction: Direction) -> Page {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::present::tests::id;
 
     #[test]
     fn only_what_cannot_run_is_opened() {
@@ -368,22 +343,5 @@ mod tests {
         }
         assert!(!may_open(&folder.join("gone.jpg")));
         std::fs::remove_dir_all(&folder).unwrap();
-    }
-
-    #[test]
-    fn what_stays_says_why() {
-        let left = |number| LeftAlone {
-            item: id(number),
-            file: None,
-            why: "a.pdf is open in another program.".into(),
-        };
-        assert_eq!(left_alone_words(&[]), None);
-        let one = left_alone_words(&[left(1)]);
-        assert_eq!(one.as_deref(), Some("a.pdf is open in another program."));
-        let two = left_alone_words(&[left(1), left(2)]).unwrap();
-        assert_eq!(
-            two,
-            "2 things are still here. a.pdf is open in another program."
-        );
     }
 }

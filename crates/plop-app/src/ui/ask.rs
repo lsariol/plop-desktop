@@ -12,7 +12,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::radio::RadioGroup;
 use gpui_component::{FocusableExt as _, WindowExt as _, h_flex, v_flex};
-use plop_core::{Command, Private, Problem, ProblemKind, TagChange};
+use plop_core::{Command, Connection, Private, Problem, ProblemKind, TagChange};
 
 use super::scroll::{reach, scroll};
 use super::widgets::{
@@ -21,7 +21,7 @@ use super::widgets::{
 use crate::app::{Asking, Plop};
 use crate::present::{self, Tone};
 use crate::removal::{Choice, Inboxes, Removal};
-use crate::text::{count, keeps_words, plain, shorten};
+use crate::text::{keeps_words, plain, shorten};
 use crate::theme::{Colors as _, color, em};
 
 /// Enter presses the button that has the focus, instead of closing the question.
@@ -143,22 +143,35 @@ impl Ask {
         failed: impl FnOnce(&mut Self, Problem, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
+        let start = move |plop: &Plop, _: &App| {
+            let answer = plop.run(command);
+            async move { answer.await.map(|_| (Tone::Good, done.to_owned())) }
+        };
+        self.carry_out(start, failed, cx);
+    }
+
+    /// Does what `start` begins once, then closes the question and tells what came of it.
+    fn carry_out<F>(
+        &mut self,
+        start: impl FnOnce(&Plop, &App) -> F,
+        failed: impl FnOnce(&mut Self, Problem, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) where
+        F: Future<Output = Result<(Tone, String), Problem>> + 'static,
+    {
         if self.busy {
             return;
         }
         self.busy = true;
         self.error = None;
-        let answer = self.plop.read(cx).run(command);
+        let answer = start(self.plop.read(cx), cx);
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match answer {
-                    Ok(reply) => {
-                        this.plop.update(cx, |plop, cx| {
-                            plop.tell(Tone::Good, done, cx);
-                            plop.tell_left_alone(&reply, cx);
-                        });
+                    Ok((tone, words)) => {
+                        this.plop.update(cx, |plop, cx| plop.tell(tone, words, cx));
                         this.close(cx);
                     }
                     Err(problem) => {
@@ -261,15 +274,15 @@ impl Ask {
 
     /// Runs what was asked about, when that's all there is to it.
     fn go_ahead(&mut self, cx: &mut Context<Self>) {
-        let (command, done) = match &self.plop.read(cx).asking {
-            Some(Asking::Forget(items)) => {
-                let items = items.clone();
-                (Command::Forget { items }, "It's off the list.")
+        let plop = self.plop.read(cx);
+        let (command, done) = match &plop.asking {
+            Some(Asking::Forget(chosen)) => {
+                let chosen = chosen.clone();
+                return self.carry_out(|plop, _| plop.forget(chosen), |_, _, _| {}, cx);
             }
-            Some(Asking::DeleteFiles(items)) => {
-                let items = items.clone();
-                let done = "The files are in the Recycle Bin.";
-                (Command::DeleteFiles { items }, done)
+            Some(Asking::Delete(chosen)) => {
+                let chosen = chosen.clone();
+                return self.carry_out(|plop, cx| plop.delete(chosen, cx), |_, _, _| {}, cx);
             }
             Some(Asking::Keeps(days)) => {
                 let days = Some(*days);
@@ -278,7 +291,7 @@ impl Ask {
             }
             Some(Asking::MergeTag { tag, into }) => {
                 let (tag, into) = (*tag, *into);
-                (Command::MergeTags { tag, into }, "The tags are one now.")
+                (Command::MergeTags { tag, into }, "The tags were merged.")
             }
             Some(Asking::DeleteTag(tag)) => {
                 (Command::DeleteTag { tag: *tag }, "The tag was deleted.")
@@ -299,36 +312,29 @@ impl Ask {
             (name, tag.map_or(0, |tag| tag.count as usize))
         };
         Some(match plop.asking.as_ref()? {
-            Asking::Forget(items) => (
-                match items.len() {
-                    1 => "Remove this from the list?".to_owned(),
-                    many => format!("Remove {many} things from the list?"),
-                },
-                match items.len() {
-                    1 => "Its files stay where they are, but a message is gone for good. Nothing changes on your other devices.",
-                    _ => "Files stay where they are, but messages are gone for good. Nothing changes on your other devices.",
-                }
-                .to_owned(),
-                "Remove",
-            ),
-            Asking::DeleteFiles(items) => (
-                match items.len() {
-                    1 => "Delete the files of this?".to_owned(),
-                    many => format!("Delete the files of {many} things?"),
-                },
-                "Every file that arrived with it goes to the Recycle Bin, where you can still get it back. It also leaves the list, and a message is gone for good.".to_owned(),
-                "Delete files",
-            ),
-            Asking::Keeps(days) => (
-                format!("Keep the list for {}?", keeps_words(*days)),
-                "Plop forgets everything older, now and from then on, in Received and in Sent. Forgotten messages are gone for good. Files stay where they are, and favorites stay in the list.".to_owned(),
-                "Forget older things",
-            ),
+            Asking::Forget(chosen) => {
+                let (title, words) = chosen.forget_question();
+                (title, words, "Remove")
+            }
+            Asking::Delete(chosen) => {
+                let (title, words) = chosen.delete_question();
+                (title, words, "Delete")
+            }
+            Asking::Keeps(days) => {
+                let connection = plop.snapshot.as_ref().map(|s| &s.connection);
+                (
+                    format!("Keep the list for {}?", keeps_words(*days)),
+                    what_keeping_does(connection == Some(&Connection::Online)),
+                    "Remove older things",
+                )
+            }
             Asking::MergeTag { tag: old, into } => {
                 let ((old, _), (into, _)) = (tag(old), tag(into));
                 (
                     format!("Merge {old} into {into}?"),
-                    format!("Everything tagged {old} gets the tag {into} instead, on all your devices. This can't be undone."),
+                    format!(
+                        "Everything tagged {old} gets the tag {into} instead, on all your devices. This can't be undone."
+                    ),
                     "Merge",
                 )
             }
@@ -336,10 +342,10 @@ impl Ask {
                 let (name, things) = tag(id);
                 let things = match things {
                     0 => "It isn't on anything on this PC.".to_owned(),
-                    things => format!(
-                        "It comes off {}. Nothing else about that changes.",
-                        count(things, "thing", "things")
-                    ),
+                    1 => "It's removed from 1 thing. The thing itself stays.".to_owned(),
+                    things => {
+                        format!("It's removed from {things} things. The things themselves stay.")
+                    }
                 };
                 (
                     format!("Delete the tag {name}?"),
@@ -657,7 +663,7 @@ impl Render for Ask {
                     "Your devices stay signed in. You need the new password to add another one.",
                 )
                 .child(field("New password", &self.password, true, cx))
-                .child(field("The same again", &self.again, true, cx)),
+                .child(field("Repeat the password", &self.again, true, cx)),
                 self.buttons("Cancel", "Change password", Self::change_password, cx),
             ),
             Some(Asking::Rename(_)) => (
@@ -679,6 +685,17 @@ impl Render for Ask {
         };
         self.whole(content, buttons, window, cx)
     }
+}
+
+fn what_keeping_does(is_online: bool) -> String {
+    // The server's clock has to agree that they're old.
+    let when = match is_online {
+        true => "now",
+        false => "once this PC is connected again",
+    };
+    format!(
+        "Plop removes older things from Received and Sent, {when} and as time passes. Favorites stay. Received files and messages stay in the folder."
+    )
 }
 
 fn question(title: impl Into<SharedString>, words: impl Into<SharedString>) -> Div {
@@ -710,4 +727,13 @@ pub fn field(
                 .when(secret, Input::mask_toggle),
         ));
     reach(name, field)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn nothing_is_promised_for_now_without_a_connection() {
+        assert!(super::what_keeping_does(true).contains("now and as time passes"));
+        assert!(!super::what_keeping_does(false).contains("now"));
+    }
 }

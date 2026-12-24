@@ -69,7 +69,7 @@ impl Tags {
         let is_open = self.open == Some(id);
         let name = plain(&tag.name);
         let things = match tag.count {
-            0 => "Not on anything here".to_owned(),
+            0 => "Not used on this PC".to_owned(),
             things => count(things as usize, "thing", "things"),
         };
         let spoken = match tag.pinned {
@@ -152,8 +152,8 @@ impl Tags {
             let this = cx.entity();
             picker(
                 "merge",
-                "Merge it into another tag",
-                "Merge into…".to_owned(),
+                "Other tag",
+                "Merge with another tag".to_owned(),
                 others,
                 move |into, cx| {
                     let merging = Asking::MergeTag { tag: id, into };
