@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.3.0 (unreleased)
+## v0.3.0 (2026-12-24)
 
 Received and Sent show what's in them, and everything can be found again. Tags are the same on all
 devices with a server that has Plop v0.7.0.
