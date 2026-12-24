@@ -301,6 +301,26 @@ fn what_deleting_did_is_told_whatever_is_open_by_then(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn it_says_so_when_there_is_nothing_to_ask_about(cx: &mut TestAppContext) {
+    draw("received", ROOMY, cx, |plop, cx| {
+        wait(cx);
+        let ask_about = |id, cx: &mut VisualTestContext| {
+            plop.update(cx, |plop, cx| {
+                plop.ask_about(vec![id], Direction::Incoming, Asking::Delete, cx);
+            });
+            wait(cx);
+            assert_eq!(asking(plop, cx), None);
+            message(plop, cx)
+        };
+        let gone = ask_about(Id::random(), cx);
+        assert_eq!(gone.as_deref(), Some("It isn't in the list any more."));
+        plop.update(cx, |plop, _| plop.engine = None);
+        let unread = ask_about(Id::random(), cx);
+        assert_eq!(unread.as_deref(), Some("Plop is closing."));
+    });
+}
+
+#[gpui::test]
 fn an_answer_after_the_question_was_closed_is_told(cx: &mut TestAppContext) {
     for refuses in [false, true] {
         draw("password", ROOMY, cx, |plop, cx| {

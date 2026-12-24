@@ -8,7 +8,7 @@ use plop_core::{Command, Direction, Id, Item, LeftAlone, MissingFile, Problem, R
 use crate::app::{Asking, Plop};
 use crate::engine;
 use crate::library;
-use crate::present::{SHORT_NAME, Tone};
+use crate::present::{SHORT_NAME, Tone, problem_words};
 use crate::text::{count, plain, shorten};
 
 pub const DELETE: &str = "Delete…";
@@ -259,11 +259,12 @@ impl Plop {
         };
         let found = self.read(|engine| engine.item(only));
         cx.spawn(async move |this, cx| {
-            if let Ok(Some(details)) = found.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.ask_in_turn(asking(Chosen::one(&details.item)), cx);
-                });
-            }
+            let found = found.await;
+            let _ = this.update(cx, |this, cx| match found {
+                Ok(Some(details)) => this.ask_in_turn(asking(Chosen::one(&details.item)), cx),
+                Ok(None) => this.tell(Tone::Warning, "It isn't in the list any more.", cx),
+                Err(problem) => this.tell(Tone::Bad, problem_words(&problem), cx),
+            });
         })
         .detach();
     }
