@@ -674,9 +674,49 @@ impl Details {
         )
     }
 
-    /// Who, when, how much and how it went.
-    fn facts(&self, whole: &Whole, card: &Card, cx: &App) -> Div {
-        let p = cx.colors();
+    /// How it's going or how it went. None for what simply arrived.
+    fn standing(&self, whole: &Whole, card: &Card, cx: &App) -> Option<Div> {
+        let direction = whole.details.item.direction;
+        let (tone, how) = card.state.clone();
+        if tone == Tone::Good && direction == Direction::Incoming {
+            return None;
+        }
+        let shown = state(tone, how, cx)
+            .font_features(steady_digits())
+            .when(tone == Tone::Calm, |s| {
+                s.text_color(color(cx.colors().text))
+            });
+        let progress = card.progress.map(|done| progress(direction, done, cx));
+        // Its place is there all the while something moves, so nothing jumps when it's known.
+        let pace = card.progress.filter(|_| card.why.is_none()).map(|_| {
+            let words = match card.is_paused {
+                true => present::percent(&whole.transfer),
+                false => {
+                    let known = [&card.rate, &card.time_left].into_iter().flatten();
+                    known.cloned().collect::<Vec<_>>().join(", ")
+                }
+            };
+            soft(words, cx)
+                .debug_selector(|| "pace".into())
+                .font_features(steady_digits())
+                .line_height(em(20.))
+                .min_h(em(20.))
+        });
+        let why = card.why.clone();
+        let why = why.map(|why| soft(why, cx).line_height(em(20.)));
+        Some(
+            v_flex()
+                .debug_selector(|| "standing".into())
+                .gap(px(6.))
+                .child(shown)
+                .children(progress)
+                .children(pace)
+                .children(why),
+        )
+    }
+
+    /// Who, when, how much and what happened.
+    fn facts(&self, whole: &Whole, cx: &App) -> Div {
         let item = &whole.details.item;
         let direction = item.direction;
         let fact = |name: &'static str, what: AnyElement| {
@@ -686,9 +726,6 @@ impl Details {
                 .child(what)
         };
         let words = |words: String| div().min_w_0().child(words).into_any_element();
-        let (tone, how) = card.state.clone();
-        let is_plain = tone == Tone::Good && direction == Direction::Incoming;
-        let progress = card.progress.map(|done| progress(direction, done, cx));
         let from = match direction {
             Direction::Incoming => "From",
             Direction::Outgoing => "To",
@@ -707,34 +744,8 @@ impl Details {
                 v_flex().gap(px(2.)).children(rows).into_any_element(),
             )
         });
-        // Its place is there all the while something moves, so nothing jumps when it's known.
-        let pace = card.progress.filter(|_| card.why.is_none()).map(|_| {
-            let words = [&card.rate, &card.time_left].into_iter().flatten().cloned();
-            soft(words.collect::<Vec<_>>().join(", "), cx)
-                .debug_selector(|| "pace".into())
-                .font_features(steady_digits())
-                .line_height(em(20.))
-                .min_h(em(20.))
-        });
         v_flex()
             .gap(px(14.))
-            .when(!is_plain, |s| {
-                let shown = state(tone, how, cx)
-                    .font_features(steady_digits())
-                    .when(tone == Tone::Calm, |s| s.text_color(color(p.text)));
-                s.child(
-                    v_flex()
-                        .gap(px(6.))
-                        .child(shown)
-                        .children(progress)
-                        .children(pace)
-                        .children(
-                            card.why
-                                .clone()
-                                .map(|why| soft(why, cx).line_height(em(20.))),
-                        ),
-                )
-            })
             .child(fact(from, words(plain(&item.peer_name))))
             .child(fact("When", words(day_and_time(item.at))))
             .when(item.file_count > 0, |s| {
@@ -889,17 +900,28 @@ impl Details {
                 .child(strong("Tags"))
                 .child(self.tagging.clone())
         });
+        // What's still on its way is looked at for how it goes, so that never needs scrolling.
+        let is_above = !has_columns && !whole.is_over;
+        let (above, beside) = match self.standing(whole, &card, cx) {
+            standing if is_above => (standing, None),
+            standing => (None, standing),
+        };
+        let facts = v_flex()
+            .gap(px(14.))
+            .children(beside)
+            .child(self.facts(whole, cx));
         let right = v_flex()
             .min_w_0()
             .gap(px(24.))
-            .child(self.facts(whole, &card, cx))
+            .child(facts)
             .children(self.transfer(whole, cx))
             .children(tags)
             .when(whole.is_over, |s| s.child(self.removing(whole, cx)));
         let title = v_flex()
             .gap(px(14.))
             .child(big(title, 22.).line_clamp(2).text_ellipsis())
-            .children(self.actions(whole, &card, cx));
+            .children(self.actions(whole, &card, cx))
+            .children(above);
         let content = v_flex().gap(px(20.)).child(title);
         match has_columns {
             true => content.child(

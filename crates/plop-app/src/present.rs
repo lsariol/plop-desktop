@@ -181,6 +181,8 @@ fn pausing(transfer: &Transfer) -> Option<Offer> {
     match transfer.stage {
         Some(plop_core::Stage::Paused) => Some(Offer::Resume),
         None | Some(plop_core::Stage::Finishing) => None,
+        // What waits for the person stands still already.
+        Some(_) if trouble(transfer).is_some_and(needs_person) => None,
         Some(_) => (moves && transfer.total_bytes > 0).then_some(Offer::Pause),
     }
 }
@@ -349,7 +351,7 @@ fn stage_words(stage: plop_core::Stage) -> Option<&'static str> {
 }
 
 /// Never 100% before it's done.
-fn percent(transfer: &Transfer) -> String {
+pub fn percent(transfer: &Transfer) -> String {
     format!("{:.0}%", (fraction(transfer) * 100.0).floor())
 }
 
@@ -933,8 +935,12 @@ pub mod tests {
             assert_eq!((shown.rate, shown.time_left), (None, None), "{words}");
             assert_eq!(shown.progress, Some(0.5), "{words}");
         }
-        // Whatever was wrong before it was paused.
         transfer.trouble = Some(Trouble::DiskFull { needed: 0, free: 0 });
+        transfer.stage = Some(Waiting);
+        let stuck = card(&transfer, false).offers;
+        assert_eq!(stuck, [Offer::TryAgain, Offer::Decline]);
+        // Whatever was wrong before it was paused.
+        transfer.stage = Some(Paused);
         let paused = card(&transfer, false);
         assert_eq!((paused.state.1.as_str(), paused.why), ("Paused", None));
         assert_eq!(paused.offers, [Offer::Resume, Offer::Decline]);

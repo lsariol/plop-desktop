@@ -580,7 +580,7 @@ enum Act {
 /// A scene, the window's size, the keys pressed in it and the picture's name.
 type InLibrary = (&'static str, (f32, f32), &'static str, &'static str);
 
-const LIBRARY: [InLibrary; 65] = [
+const LIBRARY: [InLibrary; 66] = [
     ("received", (900., 1000.), "", "received-tiles"),
     ("received", (900., 1000.), "end", "received-tiles-end"),
     ("received", (640., 900.), "", "received-tiles-narrow"),
@@ -665,6 +665,12 @@ const LIBRARY: [InLibrary; 65] = [
     ),
     ("details-photos", (900., 1100.), "", "details-photos"),
     ("details-photos", (1300., 900.), "", "details-photos-wide"),
+    (
+        "received",
+        (900., 660.),
+        "right enter wait end wait",
+        "details-photos-end",
+    ),
     ("details-photo", (1300., 900.), "", "details-photo-wide"),
     ("details-photo", (640., 700.), "", "details-photo-narrow"),
     ("details-video", (900., 800.), "", "details-video"),
@@ -1159,4 +1165,16 @@ fn limits_and_direct_connections_are_set_in_settings(cx: &mut TestAppContext) {
         press("tab space", cx);
         assert!(settings(cx).direct);
     });
+}
+
+#[gpui::test]
+fn how_something_goes_is_seen_without_scrolling(cx: &mut TestAppContext) {
+    for scene in ["details-moving", "details-paused", "details-stuck"] {
+        for size in [SMALLEST, USUAL] {
+            draw(scene, size, cx, |_, cx| {
+                let standing = cx.debug_bounds("standing").expect("it isn't over");
+                assert!(standing.bottom() <= size.height, "{scene}: {standing:?}");
+            });
+        }
+    }
 }
