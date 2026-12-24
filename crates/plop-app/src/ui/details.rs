@@ -304,7 +304,8 @@ impl Details {
 
     // Drawing
 
-    fn top(&self, cx: &mut Context<Self>) -> Div {
+    /// What can always be pressed, however far the rest is scrolled.
+    fn bar(&self, cx: &mut Context<Self>) -> Div {
         let go = |to: fn() -> Went, cx: &Context<Self>| {
             let this = cx.entity();
             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -333,8 +334,19 @@ impl Details {
                     },
                 ))
             });
+        let is_scrolled = self.scroll.offset().y < px(0.);
         h_flex()
+            .debug_selector(|| "bar".into())
+            .flex_none()
+            .px(px(MARGIN))
+            .pt(px(20.))
+            .pb(px(12.))
             .gap(px(8.))
+            .border_b_1()
+            .border_color(match is_scrolled {
+                true => color(cx.colors().border),
+                false => gpui::transparent_black(),
+            })
             .child(plain_button("back", "Back", cx).on_click(go(|| Went::Back, cx)))
             .child(div().flex_1())
             .children(favorite)
@@ -858,15 +870,13 @@ impl Render for Details {
                 let width = f32::from(room.width) - 2. * MARGIN;
                 let content = v_flex()
                     .px(px(MARGIN))
-                    .pt(px(24.))
+                    .pt(px(8.))
                     .pb(px(32.))
-                    .gap(px(20.))
-                    .child(reach("top row", this.top(cx)))
                     .child(this.content(width, window, cx));
                 scroll(("details", id), content).handle(this.scroll.clone())
             })
         });
-        div()
+        v_flex()
             .id("details")
             .debug_selector(|| "details".into())
             .size_full()
@@ -874,6 +884,7 @@ impl Render for Details {
             .aria_label("Details")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::press))
-            .child(content)
+            .child(self.bar(cx))
+            .child(div().flex_1().min_h_0().child(content))
     }
 }

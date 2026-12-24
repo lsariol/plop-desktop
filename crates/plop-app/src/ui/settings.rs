@@ -3,7 +3,7 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::radio::RadioGroup;
 use gpui_component::switch::Switch;
@@ -26,9 +26,10 @@ use crate::text::{keeps_words, plain};
 use crate::theme::{Colors as _, color, em};
 use crate::updates::Update;
 
-pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
+pub fn page(plop: &Entity<Plop>, handle: &ScrollHandle, cx: &App) -> AnyElement {
     widgets::page(
         "settings",
+        handle,
         v_flex()
             .child(title("Settings", None).pb(px(20.)))
             .children(

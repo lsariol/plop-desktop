@@ -6,8 +6,8 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ClickEvent, DismissEvent, Div, ElementId, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, img, px, svg,
+    InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, img, px, svg,
 };
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
@@ -549,10 +549,10 @@ pub fn banner(tone: Tone, words: String, cx: &App) -> impl IntoElement + use<> {
 }
 
 /// A page that scrolls when it's longer than the window.
-pub fn page(id: &'static str, content: Div) -> Scroll {
+pub fn page(id: &'static str, handle: &ScrollHandle, content: Div) -> Scroll {
     let content = div()
         .px(px(32.))
         .py(px(28.))
         .child(content.w_full().max_w(em(720.)).pb(px(24.)));
-    scroll(id, content)
+    scroll(id, content).handle(handle.clone())
 }

@@ -17,9 +17,9 @@ use gpui_component::Root;
 use plop_core::{Command, Id, Reply};
 use plop_os::window::ContrastTheme;
 
-use super::{Assets, QuickSend, Shell};
+use super::{Assets, QuickSend, Shell, Tags};
 use crate::app::tests::Taking;
-use crate::app::{Asking, Plop};
+use crate::app::{Asking, InSight, Plop};
 use crate::drafts::{Draft, Place};
 use crate::engine::{Answer, Engine};
 use crate::palette::{DARK, LIGHT, Palette};
@@ -864,5 +864,141 @@ impl Shot {
             window.remove_window();
         })?;
         Ok(())
+    }
+}
+
+/// Clicks the name of a page at the side.
+fn click_page(name: &'static str, cx: &mut VisualTestContext) {
+    let place = cx.debug_bounds(name).expect("every page has a name");
+    // Not the second click of a double-click.
+    cx.simulate_click(place.center(), gpui::Modifiers::none());
+    for _ in 0..4 {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+    }
+}
+
+fn shell(cx: &mut VisualTestContext) -> Entity<Shell> {
+    cx.update(|window, cx| {
+        let root = window
+            .root::<Root>()
+            .flatten()
+            .expect("a window has a root");
+        let shell = root.read(cx).view().clone().downcast::<Shell>();
+        shell.expect("this isn't Quick Send")
+    })
+}
+
+#[gpui::test]
+fn the_name_of_the_page_leads_back_to_the_list_and_then_to_its_top(cx: &mut TestAppContext) {
+    for (scene, name) in [("many", "Received"), ("sent", "Sent")] {
+        let size = gpui::size(USUAL.width, px(400.));
+        draw(scene, size, cx, |plop, cx| {
+            let in_sight = |cx: &mut VisualTestContext| {
+                cx.executor().advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+                plop.read_with(cx, |plop, _| plop.in_sight)
+            };
+            let open_last = |cx: &mut VisualTestContext| {
+                press("ctrl-f escape end", cx);
+                in_sight(cx);
+                press("enter", cx);
+                assert!(matches!(in_sight(cx), InSight::Thing(_)), "{name}");
+            };
+            open_last(cx);
+            click_page(name, cx);
+            assert_eq!(in_sight(cx), InSight::Other, "{name}: where it was");
+            click_page(name, cx);
+            assert_eq!(in_sight(cx), InSight::Newest, "{name}: the top");
+            // The keyboard does the same, and stays at the name.
+            open_last(cx);
+            click_page(name, cx);
+            press("enter", cx);
+            assert_eq!(in_sight(cx), InSight::Newest, "{name}");
+        });
+    }
+}
+
+#[gpui::test]
+fn the_name_of_any_page_closes_what_is_open_there(cx: &mut TestAppContext) {
+    let top = |cx: &mut VisualTestContext| {
+        let shell = shell(cx);
+        shell.read_with(cx, |shell, _| shell.scroll.offset().y)
+    };
+    let scroll_down = |cx: &mut VisualTestContext| {
+        let shell = shell(cx);
+        shell.update(cx, |shell, cx| {
+            let end = shell.scroll.max_offset().y;
+            shell.scroll.set_offset(point(px(0.), -end));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(top(cx) < px(0.));
+    };
+    draw("tags", SMALLEST, cx, |_, cx| {
+        let is_open = |cx: &mut VisualTestContext| {
+            let shell = shell(cx);
+            shell.update(cx, |shell, cx| shell.tags.update(cx, Tags::close))
+        };
+        let open = |cx: &mut VisualTestContext| {
+            let shell = shell(cx);
+            cx.update(|window, cx| shell.read(cx).focus.clone().focus(window, cx));
+            press("tab tab tab tab tab tab tab tab enter", cx);
+        };
+        open(cx);
+        assert!(is_open(cx));
+        open(cx);
+        scroll_down(cx);
+        let before = top(cx);
+        click_page("Tags", cx);
+        assert!(!is_open(cx));
+        assert!(top(cx) >= before);
+        click_page("Tags", cx);
+        assert_eq!(top(cx), px(0.));
+    });
+    draw("invite", SMALLEST, cx, |plop, cx| {
+        scroll_down(cx);
+        click_page("Devices", cx);
+        plop.read_with(cx, |plop, _| {
+            assert!(plop.snapshot.as_ref().unwrap().invite.is_none());
+        });
+        scroll_down(cx);
+        click_page("Devices", cx);
+        assert_eq!(top(cx), px(0.));
+    });
+    draw("settings", SMALLEST, cx, |_, cx| {
+        scroll_down(cx);
+        click_page("Settings", cx);
+        assert_eq!(top(cx), px(0.));
+        // Another page starts at its own top.
+        scroll_down(cx);
+        click_page("Tags", cx);
+        assert_eq!(top(cx), px(0.));
+    });
+    draw("send-long", SMALLEST, cx, |plop, cx| {
+        let before = draft(plop, Place::Page, cx);
+        scroll_down(cx);
+        click_page("Send", cx);
+        assert_eq!(top(cx), px(0.));
+        assert_eq!(draft(plop, Place::Page, cx), before);
+    });
+}
+
+#[gpui::test]
+fn back_is_in_sight_however_far_the_rest_is_scrolled(cx: &mut TestAppContext) {
+    for text in [1., 2.25] {
+        cx.update(|cx| cx.set_global(theme::Forced(LIGHT, text)));
+        draw("details-photos", SMALLEST, cx, |_, cx| {
+            let bar = cx.debug_bounds("bar").expect("there's a bar");
+            let saved = cx.debug_bounds("saved in").unwrap();
+            press("end", cx);
+            assert!(cx.debug_bounds("saved in").unwrap().top() < saved.top());
+            assert_eq!(cx.debug_bounds("bar"), Some(bar));
+            assert!(bar.top() >= px(0.) && bar.bottom() < SMALLEST.height / 2.);
+            let back = bar.origin + point(px(50.), px(40.));
+            cx.simulate_click(back, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("details").is_none());
+        });
     }
 }

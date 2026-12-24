@@ -641,6 +641,13 @@ impl Items {
         }
     }
 
+    /// Whether any of a thing shows in the list.
+    fn is_in_sight(&self, index: usize) -> bool {
+        let page = f32::from(self.scroll.bounds().size.height);
+        let row = self.shelf.row_of(index);
+        row.is_some_and(|row| row.top < self.top() + page && row.top + row.height > self.top())
+    }
+
     /// Goes to the first thing of a day, or of the next earlier one that has any.
     fn jump_to(&mut self, date: Date, window: &mut Window, cx: &mut Context<Self>) {
         let last = self.catalog.len().saturating_sub(1);
@@ -1056,15 +1063,39 @@ impl Items {
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_details(cx);
+        self.focus.focus(window, cx);
+    }
+
+    /// Shows the list again where it was, or where something is that was looked at since.
+    fn close_details(&mut self, cx: &mut Context<Self>) {
         self.details = None;
         self.first_click.wait();
         if let Some(index) = self.going {
             self.go_to(index);
         }
-        if let Some(index) = self.here() {
+        if let Some(index) = self.here().filter(|index| !self.is_in_sight(*index)) {
             self.reveal(index);
         }
-        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Closes what's open in front of the list, and answers whether anything was.
+    pub fn close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.details.is_some() {
+            self.close_details(cx);
+            return true;
+        }
+        let has_panel = self.panel.is_some();
+        self.close_panel();
+        cx.notify();
+        has_panel
+    }
+
+    pub fn go_to_top(&mut self, cx: &mut Context<Self>) {
+        self.scroll_to(0.);
+        // Otherwise the next key would lead back to where the keyboard was.
+        (self.current, self.going) = (None, None);
         cx.notify();
     }
 
@@ -2021,6 +2052,42 @@ mod tests {
         press("right enter", cx);
         let second = items.read_with(cx, |items, _| items.id_of(1).unwrap());
         assert_eq!(in_sight(cx), InSight::Thing(second));
+    }
+
+    #[gpui::test]
+    fn the_list_is_still_where_it_was_after_looking_at_something(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("many", cx);
+        let cx = &mut cx;
+        let top = |cx: &mut VisualTestContext| {
+            wait(cx);
+            items.read_with(cx, |items, _| items.top())
+        };
+        // Of the first thing's row, only the end can be seen.
+        let (first, before) = items.update(cx, |items, cx| {
+            let row = items.shelf.row_of(60).unwrap();
+            items.scroll_to((row.top + row.height - 20.).round());
+            cx.notify();
+            (items.id_of(60).unwrap(), items.top())
+        });
+        assert_eq!(top(cx), before);
+        cx.update(|window, cx| {
+            items.update(cx, |items, cx| {
+                items.open_thing(first, window, cx);
+                assert!(items.close(cx) && !items.close(cx));
+            });
+        });
+        assert_eq!(top(cx), before);
+        items.update(cx, |items, cx| {
+            items.open_panel(Panel::Filters, cx);
+            assert!(items.close(cx) && !items.close(cx));
+            items.go_to_top(cx);
+        });
+        assert_eq!(top(cx), 0.);
+        // The keyboard goes on from there.
+        cx.update(|window, cx| items.update(cx, |items, cx| items.focus.focus(window, cx)));
+        press("down", cx);
+        assert!(state_of(&items, cx).0.unwrap() < 10);
+        assert_eq!(top(cx), 0.);
     }
 
     #[gpui::test]
