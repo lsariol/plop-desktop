@@ -4,6 +4,7 @@ mod copies;
 mod library;
 #[cfg(test)]
 mod library_tests;
+mod moves;
 mod tags;
 #[cfg(test)]
 mod upgrade_tests;
@@ -29,15 +30,17 @@ use crate::view::{
 
 use copies::Copied;
 pub(crate) use library::{Ended, Saved};
+pub(crate) use moves::{Replacing, Tally};
 
 /// What SQL can't work out of a migration. It follows in the same transaction.
 type Rest = fn(&Connection) -> Result<()>;
 
 /// Applied in order, once each. One that was released never changes.
-const MIGRATIONS: [(&str, Rest); 3] = [
+const MIGRATIONS: [(&str, Rest); 4] = [
     (include_str!("001_initial.sql"), nothing_more),
     (include_str!("002_sending.sql"), nothing_more),
     (include_str!("003_library.sql"), library::upgrade),
+    (include_str!("004_moves.sql"), nothing_more),
 ];
 
 fn nothing_more(_: &Connection) -> Result<()> {
@@ -79,6 +82,10 @@ pub(crate) struct StoredTransfer {
     pub view: Transfer,
     pub account: Id,
     pub settled: bool,
+    pub paused: bool,
+    /// The device it goes to instead, once the server gave it back.
+    pub redirect_to: Option<Id>,
+    pub tally: Tally,
     pub root: Option<PathBuf>,
     pub key_no: u64,
     pub manifest_hash: Hash,
@@ -212,14 +219,13 @@ impl Store {
     }
 
     fn upgrade(db: &mut Connection, found: i64) -> Result<()> {
+        let change = db.transaction()?;
         for (at, (sql, rest)) in MIGRATIONS.iter().enumerate().skip(found as usize) {
-            let change = db.transaction()?;
             change.execute_batch(sql)?;
             rest(&change)?;
             change.pragma_update(None, "user_version", at as i64 + 1)?;
-            change.commit()?;
         }
-        Ok(())
+        Ok(change.commit()?)
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -403,6 +409,7 @@ impl Store {
             ),
             [now()],
         )?;
+        change.execute("UPDATE moves SET paused = 0, redirect_to = NULL", [])?;
         change.execute(
             &format!(
                 "UPDATE transfers SET state = 'failed', reason = 'signed_out', finished_at = ?1 WHERE {unfinished}"
@@ -441,52 +448,6 @@ impl Store {
         Ok(())
     }
 
-    /// How often an outgoing transfer was started, counting the ones it replaced.
-    pub fn starts(&self, id: &Id) -> Result<u64> {
-        let count = "SELECT count(*) FROM history WHERE transfer = ?1 AND state = 'sending'";
-        let starts: i64 = self.db().query_row(count, [blob(id)], |row| row.get(0))?;
-        Ok(starts.cast_unsigned())
-    }
-
-    /// Puts a new transfer in the place of an unfinished one, with what the person did to that one.
-    /// False if they canceled it meanwhile.
-    pub fn replace_transfer(&self, old: &Id, new: &NewTransfer<'_>) -> Result<bool> {
-        let mut db = self.db();
-        let change = db.transaction()?;
-        let added_at = change
-            .query_row(
-                "SELECT added_at FROM transfers
-                 WHERE id = ?1 AND state = 'sending' AND finished_at IS NULL",
-                [blob(old)],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(added_at) = added_at else {
-            return Ok(false);
-        };
-        insert_transfer(&change, new, added_at)?;
-        change.execute(
-            "UPDATE history SET transfer = ?2 WHERE transfer = ?1",
-            params![blob(old), blob(&new.id)],
-        )?;
-        change.execute(
-            "UPDATE item_tags SET item = ?2 WHERE item = ?1",
-            params![blob(old), blob(&new.id)],
-        )?;
-        change.execute(
-            "UPDATE transfers SET favorite = (SELECT favorite FROM transfers WHERE id = ?1)
-             WHERE id = ?2",
-            params![blob(old), blob(&new.id)],
-        )?;
-        for table in ["pieces", "files"] {
-            let sql = format!("DELETE FROM {table} WHERE transfer = ?1");
-            change.execute(&sql, [blob(old)])?;
-        }
-        change.execute("DELETE FROM transfers WHERE id = ?1", [blob(old)])?;
-        change.commit()?;
-        Ok(true)
-    }
-
     /// Records a transfer that ended before its manifest could be read.
     pub fn add_unreadable(&self, new: &Unreadable<'_>, reason: &str) -> Result<()> {
         let mut db = self.db();
@@ -520,8 +481,7 @@ impl Store {
         let Some(mut found) = found else {
             return Ok(None);
         };
-        found.view.files = files_of(&db, id)?;
-        found.view.tags = tags::names_of(&db, id)?;
+        complete(&db, &mut found)?;
         Ok(Some(found))
     }
 
@@ -540,10 +500,9 @@ impl Store {
             .query_map([RECENT_TRANSFERS as i64], read_transfer)?
             .collect::<Result<_, _>>()?;
         let mut transfers = Vec::with_capacity(found.len());
-        for StoredTransfer { mut view, .. } in found {
-            view.files = files_of(&db, &view.id)?;
-            view.tags = tags::names_of(&db, &view.id)?;
-            transfers.push(view);
+        for mut found in found {
+            complete(&db, &mut found)?;
+            transfers.push(found.view);
         }
         Ok(transfers)
     }
@@ -637,6 +596,11 @@ impl Store {
         if changed == 0 {
             return Ok(false);
         }
+        change.execute(
+            "UPDATE moves SET paused = 0, redirect_to = CASE WHEN ?2 THEN NULL ELSE redirect_to END
+             WHERE transfer = ?1",
+            params![blob(id), to.is_finished()],
+        )?;
         add_history(&change, id, to, reason)?;
         change.commit()?;
         Ok(true)
@@ -701,11 +665,12 @@ impl Store {
         Ok(())
     }
 
-    /// False if nothing changed. A finished transfer has none.
+    /// False if nothing changed. A finished transfer has none, and neither has a paused one.
     pub fn set_trouble(&self, id: &Id, trouble: Option<&Trouble>) -> Result<bool> {
         let changed = self.db().execute(
             "UPDATE transfers SET trouble = ?2
-             WHERE id = ?1 AND finished_at IS NULL AND trouble IS NOT ?2",
+             WHERE id = ?1 AND finished_at IS NULL AND trouble IS NOT ?2
+                AND NOT EXISTS (SELECT 1 FROM moves WHERE transfer = ?1 AND paused)",
             params![blob(id), trouble.map(to_json)],
         )?;
         Ok(changed > 0)
@@ -752,13 +717,14 @@ impl Store {
     }
 
     /// Notes where a transfer is about to be moved, so a restart in between can tell whether it
-    /// was. False if the person declined it meanwhile.
+    /// was. False if the person declined or paused it meanwhile.
     pub fn begin_saving(&self, id: &Id, folder: &Path, files: &[String]) -> Result<bool> {
         let mut db = self.db();
         let change = db.transaction()?;
         let changed = change.execute(
             "UPDATE transfers SET state = 'saving', folder = ?2, trouble = NULL
-             WHERE id = ?1 AND state IN ('receiving', 'saving')",
+             WHERE id = ?1 AND state IN ('receiving', 'saving')
+                AND NOT EXISTS (SELECT 1 FROM moves WHERE transfer = ?1 AND paused)",
             params![blob(id), to_path(folder)],
         )?;
         if changed == 0 {
@@ -786,12 +752,15 @@ impl Store {
 
     // Pieces
 
+    /// Nothing happens to a transfer that's gone: a piece of it may have been on its way.
     pub fn add_pieces(&self, id: &Id, pieces: &[(u64, Hash)]) -> Result<()> {
         let mut db = self.db();
         let change = db.transaction()?;
         {
-            let mut insert =
-                change.prepare_cached("INSERT OR REPLACE INTO pieces VALUES (?1, ?2, ?3)")?;
+            let mut insert = change.prepare_cached(
+                "INSERT OR REPLACE INTO pieces
+                        SELECT id, ?2, ?3 FROM transfers WHERE id = ?1 AND settled = 0",
+            )?;
             for (chunk, hash) in pieces {
                 insert.execute(params![blob(id), chunk.cast_signed(), blob(hash)])?;
             }
@@ -847,6 +816,7 @@ fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
     };
     let trouble: Option<String> = row.get(7)?;
     let state = text(row, 5)?;
+    let stage = stage_of(state, trouble.is_some());
     Ok(StoredTransfer {
         view: Transfer {
             id: fixed(row, 0)?,
@@ -861,7 +831,7 @@ fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
             files: vec![],
             total_bytes: row.get::<_, i64>(10)?.cast_unsigned(),
             done_bytes: row.get::<_, i64>(11)?.cast_unsigned(),
-            stage: stage_of(state),
+            stage,
             bytes_per_second: None,
             seconds_left: None,
             saved_bytes: 0,
@@ -875,15 +845,47 @@ fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
         },
         account: fixed(row, 2)?,
         settled: row.get(8)?,
+        paused: false,
+        redirect_to: None,
+        tally: Tally::default(),
         root: path(14)?,
         key_no: row.get::<_, i64>(16)?.cast_unsigned(),
         manifest_hash: fixed(row, 17)?,
     })
 }
 
+/// Adds what's in the other tables.
+fn complete(db: &Connection, found: &mut StoredTransfer) -> Result<()> {
+    let view = &mut found.view;
+    let moves = moves::read(db, &view.id)?;
+    view.files = files_of(db, &view.id)?;
+    view.tags = tags::names_of(db, &view.id)?;
+    // Pieces go in order, so this is where each file is, but for the last few.
+    let mut left = view.done_bytes;
+    for file in &mut view.files {
+        file.done_bytes = file.size.min(left);
+        left -= file.done_bytes;
+    }
+    view.saved_bytes = moves.tally.saved_bytes;
+    view.retries = moves.tally.retries;
+    view.route = moves.tally.route();
+    if moves.paused {
+        view.stage = Some(Stage::Paused);
+    }
+    found.paused = moves.paused;
+    found.redirect_to = moves.redirect_to;
+    found.tally = moves.tally;
+    Ok(())
+}
+
 /// What a transfer is doing, as far as its record tells.
-fn stage_of(state: TransferState) -> Option<Stage> {
+fn stage_of(state: TransferState, has_trouble: bool) -> Option<Stage> {
     match state {
+        TransferState::Receiving | TransferState::Sending | TransferState::Saving
+            if has_trouble =>
+        {
+            Some(Stage::Waiting)
+        }
         TransferState::Receiving | TransferState::Sending => Some(Stage::Preparing),
         TransferState::Saving => Some(Stage::Finishing),
         TransferState::Sent => Some(Stage::WaitingForDevice),
@@ -1037,7 +1039,7 @@ mod tests {
             Store::open(&file, |_| Ok(u64::MAX)),
             Err(Error::NewerDatabase {
                 found: 99,
-                known: 3
+                known: 4
             })
         ));
         assert_eq!(std::fs::read(&file).unwrap(), before);

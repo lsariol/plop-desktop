@@ -1,5 +1,6 @@
 //! The engine an interface holds, and the state its parts share.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -14,12 +15,13 @@ use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
 use crate::partial::hex;
+use crate::queue::Traffic;
 use crate::secrets::{SecretStore, Vault};
-use crate::store::{Store, now, remove_copies};
+use crate::store::{Store, StoredTransfer, now, remove_copies};
 use crate::view::{
     Account, Choices, Command, Connection, Cursor, Day, Event, ItemDetails, LOWEST_LIMIT, Limits,
-    MissingFile, Notice, Page, Problem, Query, Reply, Sending, Settings, Snapshot, Tag, Transfer,
-    Trouble,
+    MissingFile, Notice, Page, Problem, Progress, Query, Reply, Sending, Settings, Snapshot, Stage,
+    Tag, Transfer, TransferState, Trouble,
 };
 use crate::{account, devices, export, library, pairing, tags, transfers};
 
@@ -360,8 +362,12 @@ async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
         C::Cancel { transfer } => transfers::cancel(core, transfer).await?,
         C::Decline { transfer } => transfers::decline(core, transfer).await?,
         C::Retry { transfer } => transfers::retry(core, transfer)?,
-        C::Pause { .. } | C::Resume { .. } | C::Redirect { .. } => {
-            return Err(Error::refused("This version of Plop can't do that yet."));
+        C::Pause { transfer } => transfers::pause(core, transfer)?,
+        C::Resume { transfer } => transfers::resume(core, transfer)?,
+        C::Redirect { transfer, to } => {
+            if let Some(id) = transfers::redirect(core, transfer, to).await? {
+                return Ok(Reply::Sending(id));
+            }
         }
         C::SetLimits { up, down } => core.set_limits(Limits { up, down })?,
         C::SetDirect { on } => core.set_direct(on)?,
@@ -428,7 +434,10 @@ pub(crate) struct Core {
     pub vault: Vault,
     /// The folder for this Plop's unfinished transfers in a receive folder that others may share.
     pub partials: String,
+    pub traffic: Traffic,
     view: Mutex<View>,
+    /// How far the transfers are that something is being done for. It's newer than what's recorded.
+    live: Mutex<HashMap<Id, Progress>>,
     session: Mutex<Option<Arc<crate::account::Session>>>,
     /// How often the database failed since it last worked. None while it works.
     database_failures: Mutex<Option<u64>>,
@@ -474,6 +483,8 @@ impl Core {
             database_problem: None,
         };
         Ok(Arc::new(Self {
+            traffic: Traffic::new(snapshot.settings.limits),
+            live: Mutex::default(),
             vault: Vault(options.secrets.clone()),
             options,
             store,
@@ -497,15 +508,20 @@ impl Core {
     /// Changes the snapshot and tells the interface, in the same order for everyone.
     pub fn emit(&self, event: Event) {
         let mut view = self.view();
-        let news = match &event {
-            Event::Devices(devices) => view.snapshot.devices != *devices,
-            Event::Connection(connection) => view.snapshot.connection != *connection,
-            Event::Invite(invite) => view.snapshot.invite != *invite,
-            Event::Comparison(comparison) => view.snapshot.comparison != *comparison,
-            Event::Sending(sending) => view.snapshot.sending != *sending,
-            Event::DatabaseProblem(problem) => view.snapshot.database_problem != *problem,
-            _ => true,
-        };
+        let news =
+            match &event {
+                Event::Devices(devices) => view.snapshot.devices != *devices,
+                Event::Connection(connection) => view.snapshot.connection != *connection,
+                Event::Invite(invite) => view.snapshot.invite != *invite,
+                Event::Comparison(comparison) => view.snapshot.comparison != *comparison,
+                Event::Sending(sending) => view.snapshot.sending != *sending,
+                Event::DatabaseProblem(problem) => view.snapshot.database_problem != *problem,
+                // One that was paused or is over only just before doesn't move any more.
+                Event::Progress(progress) => view.snapshot.transfers.iter().any(|t| {
+                    t.id == progress.transfer && t.stage.is_some_and(|s| s != Stage::Paused)
+                }),
+                _ => true,
+            };
         if news {
             view.snapshot.apply(&event);
             // No receivers is fine: nobody is looking.
@@ -541,6 +557,48 @@ impl Core {
         Ok(())
     }
 
+    /// Shows how far a transfer is, until `end_progress`.
+    pub fn show_progress(&self, progress: Progress) {
+        let mut live = lock(&self.live);
+        if live.get(&progress.transfer) == Some(&progress) {
+            return;
+        }
+        live.insert(progress.transfer, progress.clone());
+        // Before the lock is gone, so nothing older is shown later.
+        self.emit(Event::Progress(Box::new(progress)));
+    }
+
+    /// Shows what's being done for a transfer whose pieces don't move.
+    pub fn show_stage(&self, transfer: &Transfer, stage: Stage) {
+        let known = lock(&self.live).get(&transfer.id).cloned();
+        let mut progress = known.unwrap_or_else(|| transfer.progress());
+        (progress.bytes_per_second, progress.seconds_left) = (None, None);
+        progress.stage = Some(stage);
+        self.show_progress(progress);
+    }
+
+    pub fn end_progress(&self, id: &Id) {
+        lock(&self.live).remove(id);
+    }
+
+    /// Shows a transfer as it was recorded, with its progress as far as that's newer.
+    fn show_found(&self, found: StoredTransfer) {
+        let live = lock(&self.live);
+        let mut view = found.view;
+        let is_moving = matches!(
+            view.state,
+            TransferState::Receiving | TransferState::Sending
+        );
+        if is_moving
+            && view.trouble.is_none()
+            && !found.paused
+            && let Some(progress) = live.get(&view.id)
+        {
+            view.apply(progress);
+        }
+        self.emit(Event::Transfer(Box::new(view)));
+    }
+
     /// Shows a transfer as it's recorded now, also in the library once it belongs there.
     pub fn show(&self, id: &Id) -> Result<()> {
         let Some(found) = self.store.transfer(id)? else {
@@ -549,7 +607,7 @@ impl Core {
         let known = |t: &&Transfer| t.id == *id;
         let before = self.view().snapshot.transfers.iter().find(known).cloned();
         let change = library::change(before.as_ref(), &found);
-        self.emit(Event::Transfer(Box::new(found.view)));
+        self.show_found(found);
         if let Some(change) = change {
             self.emit(Event::Library(change));
         }
@@ -571,7 +629,7 @@ impl Core {
             if let Some(found) = self.store.transfer(&id)?
                 && found.view.tags != tags
             {
-                self.emit(Event::Transfer(Box::new(found.view)));
+                self.show_found(found);
             }
         }
         self.emit(Event::Tags);
@@ -612,6 +670,7 @@ impl Core {
             )));
         }
         self.store.set(LIMITS, &limits)?;
+        self.traffic.set_limits(limits);
         self.change_settings(|settings| settings.limits = limits);
         Ok(())
     }

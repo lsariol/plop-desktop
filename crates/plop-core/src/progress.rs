@@ -1,0 +1,376 @@
+//! How far a transfer is and how fast it goes: counted by its pieces while they move, and shown
+//! now and then.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use plop_protocol::{Id, Piece, SEAL_OVERHEAD};
+use tokio::time::{Instant, Interval, MissedTickBehavior};
+
+use crate::engine::{Core, lock};
+use crate::error::Result;
+use crate::pace::{self, Pace};
+use crate::queue::Class;
+use crate::store::{StoredTransfer, Tally};
+use crate::view::{Progress, Stage};
+
+/// How often progress is shown.
+const INTERVAL: Duration = Duration::from_millis(500);
+/// The rate is what moved in this long, and nothing until it's known for a while.
+const WINDOW: Duration = Duration::from_secs(5);
+const LEAST: Duration = Duration::from_secs(1);
+/// How long nothing may move before it's shown as waiting.
+const STILL: Duration = Duration::from_secs(3);
+/// How often progress is recorded while uploading. It's only for what's shown after a restart.
+const RECORDED: Duration = Duration::from_secs(5);
+
+/// Counts what a transfer's pieces do.
+pub(crate) struct Meter(Mutex<Counts>);
+
+struct Counts {
+    /// Bytes of finished pieces, of each file.
+    files: Vec<u64>,
+    /// Pieces that have their turn, by chunk.
+    moving: HashMap<u64, Part>,
+    tally: Tally,
+    /// What went over the network since this began.
+    over_network: u64,
+    moved_at: Option<Instant>,
+}
+
+struct Part {
+    file: usize,
+    size: u64,
+    /// How many bytes of it go over the network. None until that's known.
+    sealed: Option<u64>,
+    moved: u64,
+}
+
+impl Part {
+    fn done(&self) -> u64 {
+        let sealed = self.sealed.filter(|sealed| *sealed > 0);
+        sealed.map_or(0, |sealed| self.size * self.moved.min(sealed) / sealed)
+    }
+}
+
+impl Meter {
+    pub fn new(files: Vec<u64>, tally: Tally) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Counts {
+            files,
+            moving: HashMap::new(),
+            tally,
+            over_network: 0,
+            moved_at: None,
+        })))
+    }
+
+    /// Counts a piece from the moment it has its turn.
+    pub fn begin(self: &Arc<Self>, chunk: u64, piece: &Piece) -> Carried {
+        let part = Part {
+            file: piece.place.file as usize,
+            size: piece.size,
+            sealed: None,
+            moved: 0,
+        };
+        lock(&self.0).moving.insert(chunk, part);
+        Carried {
+            meter: self.clone(),
+            chunk,
+        }
+    }
+
+    pub fn retry(&self) {
+        lock(&self.0).tally.retries += 1;
+    }
+
+    pub fn tally(&self) -> Tally {
+        lock(&self.0).tally
+    }
+
+    /// Bytes of finished pieces.
+    pub fn done(&self) -> u64 {
+        lock(&self.0).files.iter().sum()
+    }
+
+    /// When something last moved.
+    pub fn moved_at(&self) -> Option<Instant> {
+        lock(&self.0).moved_at
+    }
+}
+
+/// A piece on its way. Dropped before it's finished, what moved of it doesn't count.
+pub(crate) struct Carried {
+    meter: Arc<Meter>,
+    chunk: u64,
+}
+
+impl Carried {
+    fn change(&self, change: impl FnOnce(&mut Counts, &mut Part)) {
+        let mut counts = lock(&self.meter.0);
+        if let Some(mut part) = counts.moving.remove(&self.chunk) {
+            change(&mut counts, &mut part);
+            counts.moving.insert(self.chunk, part);
+        }
+    }
+
+    /// Says how much of it goes over the network.
+    pub fn sealed(&self, bytes: usize) {
+        self.change(|_, part| part.sealed = Some(bytes as u64));
+    }
+
+    pub fn moved(&self, bytes: usize) {
+        self.change(|counts, part| {
+            part.moved += bytes as u64;
+            counts.over_network += bytes as u64;
+            counts.moved_at = Some(Instant::now());
+        });
+    }
+
+    /// It's where it belongs.
+    pub fn finish(&self) {
+        let mut counts = lock(&self.meter.0);
+        if let Some(part) = counts.moving.remove(&self.chunk) {
+            counts.files[part.file] += part.size;
+            counts.tally.server_bytes += part.size;
+            let stored = part.size + SEAL_OVERHEAD as u64 + 1;
+            counts.tally.saved_bytes += part.sealed.map_or(0, |s| stored.saturating_sub(s));
+        }
+    }
+}
+
+impl Drop for Carried {
+    fn drop(&mut self) {
+        lock(&self.meter.0).moving.remove(&self.chunk);
+    }
+}
+
+/// How a piece's bytes go: as fast as they may, and counted.
+pub(crate) struct Flow {
+    pace: Arc<Pace>,
+    class: Class,
+    carried: Arc<Carried>,
+    _moving: pace::Moving,
+}
+
+impl Flow {
+    pub fn new(pace: &Arc<Pace>, class: Class, carried: &Arc<Carried>) -> Self {
+        Self {
+            pace: pace.clone(),
+            class,
+            carried: carried.clone(),
+            _moving: pace.begin(class),
+        }
+    }
+
+    pub fn sealed(&self, bytes: usize) {
+        self.carried.sealed(bytes);
+    }
+
+    /// Waits until so many bytes may go.
+    pub fn pass(&self, bytes: usize) -> impl Future<Output = ()> + Send + use<> {
+        let (pace, class) = (self.pace.clone(), self.class);
+        async move { pace.pass(class, bytes).await }
+    }
+
+    pub fn moved(&self, bytes: usize) {
+        self.carried.moved(bytes);
+    }
+}
+
+/// Shows a transfer's progress while its pieces move.
+pub(crate) struct Live<'a> {
+    core: &'a Core,
+    id: Id,
+    total: u64,
+    pub meter: Arc<Meter>,
+    samples: VecDeque<Sample>,
+    recorded_at: Instant,
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    at: Instant,
+    over_network: u64,
+    done: u64,
+}
+
+impl<'a> Live<'a> {
+    /// `files` says how much of each file is done already.
+    pub fn new(core: &'a Core, known: &StoredTransfer, files: Vec<u64>) -> Self {
+        Self {
+            core,
+            id: known.view.id,
+            total: known.view.total_bytes,
+            meter: Meter::new(files, known.tally),
+            samples: VecDeque::new(),
+            recorded_at: Instant::now(),
+        }
+    }
+
+    pub fn ticks() -> Interval {
+        let mut ticks = tokio::time::interval(INTERVAL);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ticks
+    }
+
+    /// Shows how it is now. To be called at every tick while pieces move.
+    pub fn tick(&mut self) {
+        let now = Instant::now();
+        let (sample, stage) = {
+            let counts = lock(&self.meter.0);
+            let moved = counts.moved_at.is_some_and(|at| now - at < STILL);
+            let stage = match counts.moving.is_empty() {
+                _ if moved => Stage::Moving,
+                true => Stage::Waiting,
+                false => Stage::Connecting,
+            };
+            (counts.sample(now), stage)
+        };
+        self.samples.push_back(sample);
+        while self.samples.get(1).is_some_and(|s| now - s.at >= WINDOW) {
+            self.samples.pop_front();
+        }
+        self.show_as(stage);
+    }
+
+    /// Shows what isn't about moving pieces.
+    pub fn show(&mut self, stage: Stage) {
+        self.samples.clear();
+        self.show_as(stage);
+    }
+
+    fn show_as(&self, stage: Stage) {
+        let (bytes_per_second, seconds_left) = self.rate();
+        let progress = {
+            let counts = lock(&self.meter.0);
+            let mut files = counts.files.clone();
+            for part in counts.moving.values() {
+                files[part.file] += part.done();
+            }
+            Progress {
+                transfer: self.id,
+                stage: Some(stage),
+                done_bytes: files.iter().sum(),
+                files,
+                bytes_per_second,
+                seconds_left,
+                saved_bytes: counts.tally.saved_bytes,
+                retries: counts.tally.retries,
+                route: counts.tally.route(),
+            }
+        };
+        self.core.show_progress(progress);
+    }
+
+    fn rate(&self) -> (Option<u64>, Option<u64>) {
+        let (Some(first), Some(last)) = (self.samples.front(), self.samples.back()) else {
+            return (None, None);
+        };
+        rate(first, last, self.total)
+    }
+
+    /// Records progress now and then.
+    pub fn record_sometimes(&mut self) -> Result<()> {
+        if self.recorded_at.elapsed() < RECORDED {
+            return Ok(());
+        }
+        self.recorded_at = Instant::now();
+        self.record()
+    }
+
+    pub fn record(&self) -> Result<()> {
+        let (done, tally) = (self.meter.done(), self.meter.tally());
+        self.core.store.set_progress(&self.id, done, &tally)
+    }
+}
+
+impl Counts {
+    fn sample(&self, at: Instant) -> Sample {
+        let partly: u64 = self.moving.values().map(Part::done).sum();
+        Sample {
+            at,
+            over_network: self.over_network,
+            done: self.files.iter().sum::<u64>() + partly,
+        }
+    }
+}
+
+/// Bytes a second over the network, and the seconds left. None while they say nothing.
+fn rate(first: &Sample, last: &Sample, total: u64) -> (Option<u64>, Option<u64>) {
+    let time = last.at - first.at;
+    if time < LEAST {
+        return (None, None);
+    }
+    let a_second = |bytes: u64| bytes as f64 / time.as_secs_f64();
+    let speed = a_second(last.over_network - first.over_network) as u64;
+    // A piece that has to move again takes it back.
+    let done = a_second(last.done.saturating_sub(first.done));
+    let left = total.saturating_sub(last.done) as f64;
+    (
+        (speed > 0).then_some(speed),
+        (done >= 1.0).then(|| (left / done).ceil() as u64),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use plop_protocol::Place;
+
+    use super::*;
+    use crate::view::TransferRoute;
+
+    fn piece(file: u64, size: u64) -> Piece {
+        Piece {
+            place: Place {
+                chunk: 0,
+                file,
+                piece: 0,
+                last: true,
+            },
+            offset: 0,
+            size,
+        }
+    }
+
+    #[test]
+    fn pieces_count_while_they_move_and_for_good_once_they_are_there() {
+        let meter = Meter::new(vec![0, 100], Tally::default());
+        let done = |meter: &Meter| lock(&meter.0).sample(Instant::now()).done;
+        let one = meter.begin(0, &piece(0, 1000));
+        assert_eq!(done(&meter), 100);
+        one.sealed(500);
+        one.moved(250);
+        assert_eq!((done(&meter), meter.done()), (600, 100));
+        // One that failed moves again from its start.
+        drop(one);
+        meter.retry();
+        assert_eq!(done(&meter), 100);
+        let one = meter.begin(0, &piece(0, 1000));
+        one.sealed(500);
+        one.moved(500);
+        one.finish();
+        assert_eq!((done(&meter), meter.done()), (1100, 1100));
+        let tally = meter.tally();
+        assert_eq!((tally.retries, tally.saved_bytes), (1, 529));
+        assert_eq!(tally.route(), Some(TransferRoute::Server));
+    }
+
+    #[test]
+    fn the_time_left_counts_what_is_left_before_compression() {
+        let start = Instant::now();
+        let at = |ms, over_network, done| Sample {
+            at: start + Duration::from_millis(ms),
+            over_network,
+            done,
+        };
+        let begun = at(0, 0, 0);
+        assert_eq!(rate(&begun, &at(900, 90, 90), 1000), (None, None));
+        let half = rate(&begun, &at(2000, 100, 400), 1000);
+        assert_eq!(half, (Some(50), Some(3)));
+        assert_eq!(rate(&begun, &at(5000, 0, 0), 1000), (None, None));
+        // What moved can be lost again.
+        let less = rate(&at(0, 0, 500), &at(2000, 100, 300), 1000);
+        assert_eq!(less, (Some(50), None));
+    }
+}

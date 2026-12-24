@@ -17,15 +17,15 @@ use zeroize::Zeroizing;
 
 use crate::chunks::Range;
 use crate::error::{Error, Result};
+use crate::progress::Flow;
 use crate::tags::rules::Change;
+use crate::upload::Upload;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// For requests other than chunks.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a transfer may go without a byte before it's tried again.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
-/// The slowest upload that isn't given up, in bytes a second.
-const SLOWEST_UPLOAD: u64 = 8 << 10;
 /// The largest answer that isn't a chunk.
 const MAX_ANSWER: usize = 32 << 20;
 
@@ -704,20 +704,30 @@ impl Api {
         self.call(Method::GET, &path, NOTHING).await
     }
 
-    pub async fn put_chunk(&self, id: &Id, chunk: u64, sealed: Vec<u8>, hash: &Hash) -> Result<()> {
-        let size = sealed.len() as u64;
+    pub async fn put_chunk(
+        &self,
+        id: &Id,
+        chunk: u64,
+        sealed: Vec<u8>,
+        hash: &Hash,
+        flow: Flow,
+    ) -> Result<()> {
+        let (body, signs) = Upload::new(sealed, flow);
         let request = self
             .request(Method::PUT, &format!("transfers/{id}/chunks/{chunk}"))
             .header("content-type", "application/octet-stream")
             .header("content-digest", content_digest(hash))
-            .timeout(STALL_TIMEOUT + Duration::from_secs(size / SLOWEST_UPLOAD))
-            .body(sealed);
-        checked(request.send().await.map_err(network)?).await?;
+            .body(reqwest::Body::wrap(body));
+        let response = tokio::select! {
+            response = request.send() => response.map_err(network)?,
+            () = signs.stall(STALL_TIMEOUT) => return Err(stalled()),
+        };
+        checked(response).await?;
         Ok(())
     }
 
     /// Fetches a sealed chunk and checks that it arrived as the server has it.
-    pub async fn get_chunk(&self, id: &Id, chunk: u64) -> Result<Chunk> {
+    pub async fn get_chunk(&self, id: &Id, chunk: u64, flow: &Flow) -> Result<Chunk> {
         let request = self.request(Method::GET, &format!("transfers/{id}/chunks/{chunk}"));
         let response = tokio::time::timeout(STALL_TIMEOUT, request.send())
             .await
@@ -735,7 +745,7 @@ impl Api {
             }
             other => other?,
         };
-        let sealed = read_body(response, MAX_SEALED_CHUNK as usize).await?;
+        let sealed = read_parts(response, MAX_SEALED_CHUNK as usize, Some(flow)).await?;
         let digest = digest.as_ref().and_then(|d| d.to_str().ok());
         if let Some(expected) = digest.and_then(parse_content_digest) {
             let (hash, back) =
@@ -963,14 +973,21 @@ fn retry_delay(value: &str) -> Option<Duration> {
     Some(Duration::from_secs(seconds.min(3600)))
 }
 
-/// Reads a body in pieces, giving up if it stalls or grows past `limit`.
-async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+async fn read_body(response: Response, limit: usize) -> Result<Vec<u8>> {
+    read_parts(response, limit, None).await
+}
+
+/// Reads a body in parts, giving up if it stalls or grows past `limit`.
+async fn read_parts(mut response: Response, limit: usize, flow: Option<&Flow>) -> Result<Vec<u8>> {
     let too_long = || Error::BadAnswer("an answer longer than allowed".into());
     let length = response.content_length().unwrap_or(0) as usize;
     if length > limit {
         return Err(too_long());
     }
     let mut body = Vec::with_capacity(length);
+    if let Some(flow) = flow {
+        flow.sealed(length);
+    }
     loop {
         let part = tokio::time::timeout(STALL_TIMEOUT, response.chunk())
             .await
@@ -981,6 +998,10 @@ async fn read_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
             return Err(too_long());
         }
         body.extend_from_slice(&part);
+        if let Some(flow) = flow {
+            flow.pass(part.len()).await;
+            flow.moved(part.len());
+        }
     }
 }
 

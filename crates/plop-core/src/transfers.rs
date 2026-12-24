@@ -4,12 +4,13 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use plop_protocol::Id;
 use plop_protocol::limits::MAX_TAGS;
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 
 use crate::account::Session;
 use crate::api::{Code, ServerState};
@@ -17,7 +18,9 @@ use crate::devices::retire_keys;
 use crate::engine::{Backoff, Core, lock};
 use crate::error::{Error, Result, disk_words};
 use crate::events::retry_after;
-use crate::view::{Direction, Event, Notice, TransferState, Trouble};
+use crate::progress::Meter;
+use crate::store::StoredTransfer;
+use crate::view::{Direction, Notice, TransferState, Trouble};
 use crate::{receive, send, tags};
 
 /// How often a transfer may be looked at again at once, before waiting in between.
@@ -26,10 +29,8 @@ const LOOKS_AT_ONCE: u32 = 5;
 const DISAPPEARANCES: u32 = 3;
 /// How many chunks of one transfer move at once, if the budget for all of them allows.
 const AT_ONCE: usize = 8;
-/// How long the others may go on after one of them failed.
+/// How long nothing of the others may move after one of them failed, before they're given up too.
 const LAST_CHUNKS: Duration = Duration::from_secs(15);
-/// How often progress is shown.
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Why a transfer's work stopped before its end.
 pub(crate) enum Stop {
@@ -43,6 +44,8 @@ pub(crate) enum Stop {
     Failed(&'static str),
     /// The server says it's over, or the person decided so: look again.
     Changed,
+    /// The person asked for something else, such as a pause: look again, however often that is.
+    Asked,
     Error(Error),
 }
 
@@ -93,10 +96,13 @@ fn disk_trouble(path: PathBuf, error: &std::io::Error) -> Trouble {
     }
 }
 
-/// News for a running transfer: the last state an event gave, if there was one.
+/// News for a running transfer.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Hint {
+    /// The last one an event gave, if there was one.
     pub state: Option<ServerState>,
+    /// Goes up with news that isn't from an event: a new connection, or something the person did.
+    pub looks: u32,
 }
 
 struct Running {
@@ -106,16 +112,32 @@ struct Running {
 
 /// The running transfers of a session.
 #[derive(Default)]
-pub(crate) struct Transfers(Mutex<HashMap<Id, Running>>);
+pub(crate) struct Transfers {
+    running: Mutex<HashMap<Id, Running>>,
+    /// Who waits to hear what came of sending one to another device.
+    redirects: Mutex<HashMap<Id, oneshot::Sender<Redirected>>>,
+}
+
+/// What came of sending a transfer to another device.
+pub(crate) enum Redirected {
+    To(Id),
+    /// The first device had it already.
+    Delivered,
+    /// It ended some other way before.
+    Over,
+    /// The server can't be reached. It happens once it can.
+    Later,
+}
 
 impl Transfers {
     /// Wakes a transfer to look at how things are now. False if it isn't running.
     pub fn hint(&self, id: &Id, state: Option<ServerState>) -> bool {
-        match lock(&self.0).get(id) {
+        match lock(&self.running).get(id) {
             Some(running) => {
-                running
-                    .hint
-                    .send_modify(|hint| hint.state = state.or(hint.state));
+                running.hint.send_modify(|hint| match state {
+                    Some(_) => hint.state = state,
+                    None => hint.looks += 1,
+                });
                 true
             }
             None => false,
@@ -123,17 +145,17 @@ impl Transfers {
     }
 
     pub fn hint_all(&self) {
-        for running in lock(&self.0).values() {
-            running.hint.send_modify(|_| {});
+        for running in lock(&self.running).values() {
+            running.hint.send_modify(|hint| hint.looks += 1);
         }
     }
 
     fn is_running(&self, id: &Id) -> bool {
-        lock(&self.0).contains_key(id)
+        lock(&self.running).contains_key(id)
     }
 
     pub fn start(core: &Arc<Core>, session: &Arc<Session>, id: Id, direction: Direction) {
-        let mut running = lock(&session.transfers.0);
+        let mut running = lock(&session.transfers.running);
         if running.contains_key(&id) {
             return;
         }
@@ -145,7 +167,8 @@ impl Transfers {
 
     /// Stops a transfer's task and waits until it's gone.
     async fn stop(&self, id: &Id) {
-        let running = lock(&self.0).remove(id);
+        self.redirected(id, Redirected::Over);
+        let running = lock(&self.running).remove(id);
         if let Some(Running { task, .. }) = running {
             task.abort();
             let _ = task.await;
@@ -153,8 +176,17 @@ impl Transfers {
     }
 
     pub fn stop_all(&self) {
-        for (_, running) in lock(&self.0).drain() {
+        for (_, running) in lock(&self.running).drain() {
             running.task.abort();
+        }
+        lock(&self.redirects).clear();
+    }
+
+    /// Tells who waits for it what came of sending a transfer to another device.
+    pub fn redirected(&self, id: &Id, how: Redirected) {
+        if let Some(waits) = lock(&self.redirects).remove(id) {
+            // Whoever asked may have stopped waiting.
+            let _ = waits.send(how);
         }
     }
 }
@@ -178,6 +210,7 @@ async fn run(
             }
             Direction::Outgoing => send::work(&core, &session, id, &mut hint).await,
         };
+        core.end_progress(&id);
         let Err(stop) = ended else { break };
         let done = core.store.transfer(&id).ok().flatten();
         let done = done.map_or(0, |t| t.view.done_bytes);
@@ -204,6 +237,7 @@ async fn run(
             stop => stop,
         };
         let (trouble, wait) = match stop {
+            Stop::Asked => continue,
             // Looking again at once is right a few times, but never forever.
             Stop::Changed | Stop::Failed(_) | Stop::Vanished(_) => {
                 changes += 1;
@@ -254,13 +288,24 @@ async fn run(
         }
     }
     let missed = {
-        let mut running = lock(&session.transfers.0);
+        let mut running = lock(&session.transfers.running);
         // Hints need the same lock, so this sees every one that came too late.
         let is_news = hint.has_changed().unwrap_or(false);
         let state = hint.borrow_and_update().state;
         running.remove(&id);
         state.filter(|_| is_news)
     };
+    // Only now, since who asked before it was gone waits for this task.
+    let ended = core.store.transfer(&id).ok().flatten();
+    session.transfers.redirected(
+        &id,
+        match ended.map(|ended| ended.view.state) {
+            Some(TransferState::Delivered) => Redirected::Delivered,
+            Some(_) => Redirected::Over,
+            // The one in its place goes to the other device.
+            None => Redirected::Later,
+        },
+    );
     if let Some(state) = missed {
         session.work.transfer(id, state);
     }
@@ -286,8 +331,8 @@ fn fail(core: &Core, id: &Id, reason: &str) -> Result<()> {
 /// The chunks of one transfer that are moving now.
 pub(crate) struct Moving<T> {
     running: JoinSet<Result<T, Stop>>,
-    /// Why no more are started, and how long the others may take to finish.
-    stopped: Option<(Stop, tokio::time::Instant)>,
+    /// Why no more are started, and since when.
+    stopped: Option<(Stop, Instant)>,
 }
 
 impl<T: Send + 'static> Moving<T> {
@@ -296,6 +341,11 @@ impl<T: Send + 'static> Moving<T> {
             running: JoinSet::new(),
             stopped: None,
         }
+    }
+
+    /// Whether there's nothing to wait for.
+    pub fn is_empty(&self) -> bool {
+        self.stopped.is_none() && self.running.is_empty()
     }
 
     pub fn has_room(&self) -> bool {
@@ -307,13 +357,18 @@ impl<T: Send + 'static> Moving<T> {
     }
 
     /// The next one that's done. When something temporary stops one of them, the others still
-    /// finish first: on a slow connection, what they already moved is worth keeping.
-    pub async fn next(&mut self) -> Option<Result<T, Stop>> {
+    /// finish first, for as long as their bytes move: on a slow connection those are worth keeping.
+    pub async fn next(&mut self, meter: &Meter) -> Option<Result<T, Stop>> {
         loop {
             let next = match &self.stopped {
-                Some((_, until)) => {
-                    let next = tokio::time::timeout_at(*until, self.running.join_next()).await;
-                    next.unwrap_or(None)
+                Some((_, since)) => {
+                    let moved_at = || meter.moved_at().map_or(*since, |at| at.max(*since));
+                    let until = moved_at() + LAST_CHUNKS;
+                    match tokio::time::timeout_at(until, self.running.join_next()).await {
+                        Ok(next) => next,
+                        Err(_) if moved_at() + LAST_CHUNKS > Instant::now() => continue,
+                        Err(_) => None,
+                    }
                 }
                 None => self.running.join_next().await,
             };
@@ -322,57 +377,11 @@ impl<T: Send + 'static> Moving<T> {
             };
             match next.expect("moving a chunk doesn't panic") {
                 Err(stop @ Stop::Wait(..)) => {
-                    let until = tokio::time::Instant::now() + LAST_CHUNKS;
-                    self.stopped.get_or_insert((stop, until));
+                    self.stopped.get_or_insert((stop, Instant::now()));
                 }
                 done => return Some(done),
             }
         }
-    }
-}
-
-/// Shows progress now and then, not for every chunk.
-pub(crate) struct Progress<'a> {
-    core: &'a Core,
-    id: Id,
-    pub done: u64,
-    shown: Instant,
-}
-
-impl<'a> Progress<'a> {
-    pub fn new(core: &'a Core, id: Id, done: u64) -> Self {
-        let progress = Self {
-            core,
-            id,
-            done,
-            shown: Instant::now(),
-        };
-        progress.show();
-        progress
-    }
-
-    pub fn add(&mut self, bytes: u64) {
-        self.done += bytes;
-        if self.shown.elapsed() >= PROGRESS_INTERVAL {
-            self.shown = Instant::now();
-            self.show();
-        }
-    }
-
-    /// Shows where it stands now, however recently it was shown.
-    pub fn show(&self) {
-        self.core
-            .emit(Event::Progress(Box::new(crate::view::Progress {
-                transfer: self.id,
-                stage: Some(crate::view::Stage::Moving),
-                done_bytes: self.done,
-                files: vec![],
-                bytes_per_second: None,
-                seconds_left: None,
-                saved_bytes: 0,
-                retries: 0,
-                route: None,
-            })));
     }
 }
 
@@ -501,9 +510,7 @@ async fn end_by_person(
     ended: bool,
 ) -> Result<()> {
     if !ended {
-        return Err(Error::refused(
-            "It's too late: the transfer is already over.",
-        ));
+        return Err(too_late());
     }
     // It's recorded, so work that starts from here on already knows.
     session.transfers.stop(&id).await;
@@ -512,15 +519,81 @@ async fn end_by_person(
     Ok(())
 }
 
+/// Stops a transfer from moving until it's resumed, also over a restart.
+pub(crate) fn pause(core: &Arc<Core>, transfer: Id) -> Result<()> {
+    find_any(core, &transfer)?;
+    if !core.store.pause(&transfer)? {
+        return Err(Error::refused(
+            "It's too late to pause it: everything has arrived already.",
+        ));
+    }
+    core.show(&transfer)?;
+    if let Ok(session) = core.session() {
+        session.transfers.hint(&transfer, None);
+    }
+    Ok(())
+}
+
+pub(crate) fn resume(core: &Arc<Core>, transfer: Id) -> Result<()> {
+    find_any(core, &transfer)?;
+    core.store.resume(&transfer)?;
+    core.show(&transfer)?;
+    if let Ok(session) = core.session() {
+        session.transfers.hint(&transfer, None);
+    }
+    Ok(())
+}
+
+/// Sends to another device what nobody received yet. The new transfer's ID, or none if the server
+/// can't be reached: it's recorded then, and happens once it can.
+pub(crate) async fn redirect(core: &Arc<Core>, transfer: Id, to: Id) -> Result<Option<Id>> {
+    let session = core.session()?;
+    let known = find(core, &transfer, Direction::Outgoing)?;
+    let (core2, session2) = (core.clone(), session.clone());
+    let check = move || send::check_redirect(&core2, &session2, &known, &to);
+    let checked = tokio::task::spawn_blocking(check).await;
+    checked.expect("checking files doesn't panic")?;
+
+    let (waits, answer) = oneshot::channel();
+    lock(&session.transfers.redirects).insert(transfer, waits);
+    if !core.store.redirect(&transfer, &to)? {
+        lock(&session.transfers.redirects).remove(&transfer);
+        return Err(too_late());
+    }
+    if !session.transfers.hint(&transfer, None) {
+        Transfers::start(core, &session, transfer, Direction::Outgoing);
+    }
+    match answer.await {
+        Ok(Redirected::To(id)) => Ok(Some(id)),
+        Ok(Redirected::Delivered) => Err(Error::Delivered),
+        Ok(Redirected::Over) => Err(too_late()),
+        // Signing out or closing Plop ends the wait too.
+        Ok(Redirected::Later) | Err(_) => Ok(None),
+    }
+}
+
 pub(crate) fn retry(core: &Arc<Core>, transfer: Id) -> Result<()> {
     let session = core.session()?;
     session.transfers.hint(&transfer, None);
     Ok(())
 }
 
-fn find(core: &Core, id: &Id, direction: Direction) -> Result<crate::store::StoredTransfer> {
-    core.store
-        .transfer(id)?
-        .filter(|t| t.view.direction == direction)
-        .ok_or_else(|| Error::refused("There's no such transfer."))
+fn too_late() -> Error {
+    Error::refused("It's too late: the transfer is already over.")
+}
+
+fn find(core: &Core, id: &Id, direction: Direction) -> Result<StoredTransfer> {
+    let found = find_any(core, id)?;
+    match found.view.direction == direction {
+        true => Ok(found),
+        false => Err(no_such_transfer()),
+    }
+}
+
+fn find_any(core: &Core, id: &Id) -> Result<StoredTransfer> {
+    core.store.transfer(id)?.ok_or_else(no_such_transfer)
+}
+
+fn no_such_transfer() -> Error {
+    Error::refused("There's no such transfer.")
 }

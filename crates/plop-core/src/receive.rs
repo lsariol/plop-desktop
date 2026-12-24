@@ -1,5 +1,6 @@
 //! Receiving a transfer: from the server's hint to the signed receipt.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,16 +15,18 @@ use crate::account::Session;
 use crate::api::{Chunk, Code, ServerState, TransferRecord};
 use crate::chunks::{ChunkSet, to_ranges};
 use crate::devices;
-use crate::engine::Core;
+use crate::engine::{Backoff, Core};
 use crate::error::{Error, Result};
 use crate::partial::{
     Content, Partial, file_names, finish_files, partial_folder, prepare, reason, remove_partial,
     resume_saving,
 };
+use crate::progress::{Flow, Live, Meter};
+use crate::queue::{Class, Lane, Need};
 use crate::store::{Ended, NewTransfer, StoredTransfer, Unreadable};
 use crate::tags;
-use crate::transfers::{Hint, Moving, Progress, Stop};
-use crate::view::{Notice, TransferState, Trouble};
+use crate::transfers::{Hint, Moving, Stop};
+use crate::view::{Notice, Stage, Transfer, TransferState, Trouble};
 
 /// Received pieces are flushed to disk and reported after this much, or this long.
 const CHECKPOINT_BYTES: u64 = 64 << 20;
@@ -47,6 +50,7 @@ pub(crate) async fn work(
             let (core, known) = (core.clone(), known.clone());
             return blocking(move || resume_saving(&core, &known)).await;
         }
+        Some(known) if known.paused => return rest(core, session, known, hint).await,
         Some(_) => {}
         None => {
             // One the person removed is never received again, whatever the server still has.
@@ -68,12 +72,7 @@ pub(crate) async fn work(
     };
     if record.state.is_final() {
         let Some(known) = known else { return Ok(()) };
-        let (state, reason) = match record.state {
-            ServerState::Canceled => (TransferState::Canceled, None),
-            ServerState::Expired => (TransferState::Expired, None),
-            _ => (TransferState::Failed, record.reason.as_deref()),
-        };
-        return ended(core, &known, state, reason).await;
+        return ended_there(core, &known, &record).await;
     }
     if record.destination_id != session.me || record.sender_id == session.me {
         return Ok(());
@@ -101,6 +100,37 @@ pub(crate) async fn work(
         sender: record.sender_id,
     };
     receiving.run(&known, content, hint, checked).await
+}
+
+/// Does nothing until the person resumes it. Once, and after each new connection, it asks whether
+/// the sender or the server ended it meanwhile.
+async fn rest(
+    core: &Core,
+    session: &Session,
+    known: &StoredTransfer,
+    hint: &mut watch::Receiver<Hint>,
+) -> Result<(), Stop> {
+    let mut looks = None;
+    while core.store.is_asked(&known.view.id)? {
+        let news = *hint.borrow_and_update();
+        if looks != Some(news.looks) || news.state.is_some_and(ServerState::is_final) {
+            looks = Some(news.looks);
+            match session.api.transfer(&known.view.id).await {
+                Ok(record) if record.state.is_final() => {
+                    return ended_there(core, known, &record).await;
+                }
+                Err(error) if error.is(Code::NotFound) => {
+                    return ended(core, known, TransferState::Expired, None).await;
+                }
+                // Nothing hurries: the next connection asks again.
+                _ => {}
+            }
+        }
+        if hint.changed().await.is_err() {
+            break;
+        }
+    }
+    Err(Stop::Asked)
 }
 
 /// Nothing is opened for a device this one doesn't trust.
@@ -250,6 +280,19 @@ async fn answer(core: &Core, session: &Session, known: &Ended) -> Result<(), Sto
     Ok(())
 }
 
+async fn ended_there(
+    core: &Core,
+    known: &StoredTransfer,
+    record: &TransferRecord,
+) -> Result<(), Stop> {
+    let (state, reason) = match record.state {
+        ServerState::Canceled => (TransferState::Canceled, None),
+        ServerState::Expired => (TransferState::Expired, None),
+        _ => (TransferState::Failed, record.reason.as_deref()),
+    };
+    ended(core, known, state, reason).await
+}
+
 /// Records that the server ended a transfer. There's nobody to send a receipt to.
 async fn ended(
     core: &Core,
@@ -297,14 +340,15 @@ impl Receiving<'_> {
         hint: &mut watch::Receiver<Hint>,
         checked: &mut bool,
     ) -> Result<(), Stop> {
-        let (core, known, check) = (self.core.clone(), known.clone(), !*checked);
-        let prepare = move || prepare(&core, &known, content, check);
+        let (core, stored, check) = (self.core.clone(), known.clone(), !*checked);
+        let prepare = move || prepare(&core, &stored, content, check);
         let partial = Arc::new(blocking(prepare).await?);
         *checked = true;
 
-        self.fetch(&partial, hint).await?;
+        self.fetch(known, &partial, hint).await?;
         self.core.set_trouble(&self.id, None)?;
-        let trailer = self.trailer(&partial, hint).await?;
+        let trailer = self.trailer(&known.view, &partial, hint).await?;
+        self.core.show_stage(&known.view, Stage::Finishing);
         self.check_digests(&partial, &trailer)?;
 
         // The last look at who is trusted, just before anything becomes visible.
@@ -317,83 +361,121 @@ impl Receiving<'_> {
     /// Fetches every chunk that isn't here yet, also while the sender is still uploading.
     async fn fetch(
         &self,
+        known: &StoredTransfer,
         partial: &Arc<Partial>,
         hint: &mut watch::Receiver<Hint>,
     ) -> Result<(), Stop> {
-        let total = partial.content.manifest.chunks();
-        let mut here = ChunkSet::new(total);
-        let mut done = 0;
+        let mut here = ChunkSet::new(partial.content.manifest.chunks());
+        let mut files = vec![0; known.view.files.len()];
         for (chunk, _) in self.core.store.pieces(&self.id)? {
             here.insert(chunk);
-            done += partial.piece(chunk).size;
+            let piece = partial.piece(chunk);
+            files[piece.place.file as usize] += piece.size;
         }
-        let mut batch = Batch::new(self, partial, Progress::new(self.core, self.id, done));
+        let mut live = Live::new(self.core, known, files);
+        let mut batch = Batch::new(self, partial, live.meter.clone(), here.clone());
+        let fetched = self
+            .fetch_all(partial, here, &mut batch, &mut live, hint)
+            .await;
+        // What arrived counts, whatever stopped the rest.
+        batch.checkpoint().await?;
+        fetched?;
+        live.show(Stage::Finishing);
+        Ok(())
+    }
+
+    /// Keeps chunks moving, and asks the server for more whenever there may be some.
+    async fn fetch_all(
+        &self,
+        partial: &Arc<Partial>,
+        mut here: ChunkSet,
+        batch: &mut Batch<'_>,
+        live: &mut Live<'_>,
+        hint: &mut watch::Receiver<Hint>,
+    ) -> Result<(), Stop> {
+        let fetching = Arc::new(Fetching {
+            core: self.core.clone(),
+            session: self.session.clone(),
+            partial: partial.clone(),
+            id: self.id,
+            class: Class::of(partial.content.manifest.total_size()),
+            meter: live.meter.clone(),
+        });
+        let mut on_way = ChunkSet::new(partial.content.manifest.chunks());
+        let mut ready = VecDeque::new();
+        let mut may_have_more = true;
+        let mut moving = Moving::new();
+        let mut ticks = Live::ticks();
         loop {
-            let status = self.session.api.chunks(&self.id).await?;
-            let stored = ChunkSet::from_ranges(total, &status.stored);
-            let received = ChunkSet::from_ranges(total, &status.received);
-            // The server may have deleted these, believing they were safe here.
-            if here
-                .missing()
-                .any(|c| received.contains(c) && !stored.contains(c))
-            {
-                return Err(Stop::Failed("chunks_lost"));
-            }
-            self.core.set_trouble(&self.id, None)?;
-            // A lost report is made again, or the server would keep these for nothing.
-            let unreported = (0..total)
-                .filter(|c| here.contains(*c) && stored.contains(*c) && !received.contains(*c));
-            let unreported = to_ranges(unreported);
-            if !unreported.is_empty() {
-                self.session
-                    .api
-                    .report_received(&self.id, &unreported)
-                    .await?;
+            if may_have_more && ready.is_empty() {
+                let stored = self.look(&here, &batch.recorded).await?;
+                let next = here.missing();
+                ready.extend(next.filter(|c| stored.contains(*c) && !on_way.contains(*c)));
+                may_have_more = false;
             }
             if here.is_full() {
                 return Ok(());
             }
-            let ready: Vec<u64> = here.missing().filter(|c| stored.contains(*c)).collect();
-            if ready.is_empty() {
-                self.wait_for_news(hint).await?;
-                continue;
+            while moving.has_room()
+                && let Some(chunk) = ready.pop_front()
+            {
+                on_way.insert(chunk);
+                moving.start(fetching.clone().one(chunk));
             }
-            let fetched = self
-                .fetch_all(partial, ready, &mut here, &mut batch, hint)
-                .await;
-            // What arrived counts, whatever stopped the rest.
-            batch.checkpoint().await?;
-            fetched?;
+            let is_idle = moving.is_empty();
+            if is_idle {
+                // The server may need the room of what's here for what's missing.
+                batch.checkpoint().await?;
+                live.show(Stage::WaitingForDevice);
+            }
+            tokio::select! {
+                next = moving.next(&live.meter), if !is_idle => match next {
+                    Some(fetched) => {
+                        let (chunk, hash) = fetched?;
+                        on_way.remove(chunk);
+                        may_have_more |= hash.is_none() || moving.is_empty();
+                        if let Some(hash) = hash {
+                            here.insert(chunk);
+                            batch.add(chunk, hash).await?;
+                        }
+                    }
+                    None => may_have_more = true,
+                },
+                news = hint.changed() => {
+                    self.heed(news.is_ok(), hint)?;
+                    may_have_more = true;
+                }
+                _ = ticks.tick(), if !is_idle => live.tick(),
+                () = tokio::time::sleep(self.core.options.timing.poll), if is_idle => {
+                    may_have_more = true;
+                }
+            }
         }
     }
 
-    async fn fetch_all(
-        &self,
-        partial: &Arc<Partial>,
-        ready: Vec<u64>,
-        here: &mut ChunkSet,
-        batch: &mut Batch<'_>,
-        hint: &mut watch::Receiver<Hint>,
-    ) -> Result<(), Stop> {
-        let mut ready = ready.into_iter();
-        let mut moving = Moving::new();
-        loop {
-            while moving.has_room()
-                && let Some(chunk) = ready.next()
-            {
-                let (session, partial) = (self.session.clone(), partial.clone());
-                moving.start(fetch_one(session, partial, self.id, chunk));
-            }
-            tokio::select! {
-                next = moving.next() => {
-                    let Some(next) = next else { return Ok(()) };
-                    let Some((chunk, hash, size)) = next? else { continue };
-                    here.insert(chunk);
-                    batch.add(chunk, hash, size).await?;
-                }
-                news = hint.changed() => self.heed(news.is_ok(), hint)?,
-            }
+    /// Asks which chunks the server has, and tells it again which are here if it didn't hear.
+    async fn look(&self, here: &ChunkSet, recorded: &ChunkSet) -> Result<ChunkSet, Stop> {
+        let total = here.total();
+        let status = self.session.api.chunks(&self.id).await?;
+        let stored = ChunkSet::from_ranges(total, &status.stored);
+        let received = ChunkSet::from_ranges(total, &status.received);
+        // The server may have deleted these, believing they were safe here.
+        if here
+            .missing()
+            .any(|c| received.contains(c) && !stored.contains(c))
+        {
+            return Err(Stop::Failed("chunks_lost"));
         }
+        self.core.set_trouble(&self.id, None)?;
+        // A lost report is made again, or the server would keep these for nothing.
+        let unreported = (0..total)
+            .filter(|c| recorded.contains(*c) && stored.contains(*c) && !received.contains(*c));
+        let unreported = to_ranges(unreported);
+        if !unreported.is_empty() {
+            let api = &self.session.api;
+            api.report_received(&self.id, &unreported).await?;
+        }
+        Ok(stored)
     }
 
     /// Stops when the server ended the transfer, or the sender isn't trusted any more.
@@ -401,6 +483,9 @@ impl Receiving<'_> {
         let state = hint.borrow_and_update().state;
         if !is_open || state.is_some_and(ServerState::is_final) {
             return Err(Stop::Changed);
+        }
+        if self.core.store.is_asked(&self.id)? {
+            return Err(Stop::Asked);
         }
         check_sender(self.session, &self.sender)
     }
@@ -415,6 +500,7 @@ impl Receiving<'_> {
     /// Waits until the sender is finished, and opens the files' digests.
     async fn trailer(
         &self,
+        shown: &Transfer,
         partial: &Partial,
         hint: &mut watch::Receiver<Hint>,
     ) -> Result<Trailer, Stop> {
@@ -434,6 +520,7 @@ impl Receiving<'_> {
                     })
                 });
             }
+            self.core.show_stage(shown, Stage::WaitingForDevice);
             self.wait_for_news(hint).await?;
         }
     }
@@ -454,34 +541,65 @@ impl Receiving<'_> {
     }
 }
 
-/// Fetches and writes one chunk. None if it isn't on the server yet.
-async fn fetch_one(
+/// What fetching each chunk of a transfer needs.
+struct Fetching {
+    core: Arc<Core>,
     session: Arc<Session>,
     partial: Arc<Partial>,
     id: Id,
-    chunk: u64,
-) -> Result<Option<(u64, Hash, u64)>, Stop> {
-    let size = partial.piece(chunk).size;
-    let budget = session.chunk_budget.clone();
-    let permit = budget.acquire_many_owned(size.div_ceil(1 << 10) as u32);
-    let _permit = permit.await.expect("the budget is never closed");
-    let sealed = match session.api.get_chunk(&id, chunk).await? {
-        Chunk::Here(sealed) => sealed,
-        Chunk::NotYet(wait) => {
-            drop(_permit);
-            tokio::time::sleep(wait).await;
-            return Ok(None);
+    class: Class,
+    meter: Arc<Meter>,
+}
+
+impl Fetching {
+    /// Fetches and writes one chunk. It has no hash if the server doesn't have it yet.
+    async fn one(self: Arc<Self>, chunk: u64) -> Result<(u64, Option<Hash>), Stop> {
+        let piece = self.partial.piece(chunk);
+        let traffic = &self.core.traffic;
+        let mut backoff = Backoff::new(&self.core.options.timing);
+        loop {
+            let turn = traffic.queue.turn(Need {
+                transfer: self.id,
+                class: self.class,
+                lane: Lane::Download,
+                bytes: piece.size,
+            });
+            let turn = turn.await;
+            let carried = Arc::new(self.meter.begin(chunk, &piece));
+            let flow = Flow::new(&traffic.down, self.class, &carried);
+            let sealed = match self.session.api.get_chunk(&self.id, chunk, &flow).await {
+                Ok(Chunk::Here(sealed)) => sealed,
+                Ok(Chunk::NotYet(wait)) => {
+                    drop((flow, carried, turn));
+                    tokio::time::sleep(wait).await;
+                    return Ok((chunk, None));
+                }
+                Err(error) => {
+                    self.meter.retry();
+                    if traffic.heed(Lane::Download, &error, &mut backoff) {
+                        continue;
+                    }
+                    return Err(error.into());
+                }
+            };
+            drop(flow);
+            traffic.queue.learn(Lane::Download, true);
+            let partial = self.partial.clone();
+            let hash = blocking(move || partial.write(chunk, sealed)).await?;
+            carried.finish();
+            return Ok((chunk, Some(hash)));
         }
-    };
-    let (hash, size) = blocking(move || partial.write(chunk, sealed)).await?;
-    Ok(Some((chunk, hash, size)))
+    }
 }
 
 /// Pieces that are written but not yet flushed, recorded and reported.
 struct Batch<'a> {
     receiving: &'a Receiving<'a>,
     partial: &'a Arc<Partial>,
-    progress: Progress<'a>,
+    meter: Arc<Meter>,
+    /// Those that a restart wouldn't lose.
+    recorded: ChunkSet,
+    done: u64,
     pieces: Vec<(u64, Hash)>,
     bytes: u64,
     since: Instant,
@@ -491,22 +609,24 @@ impl<'a> Batch<'a> {
     fn new(
         receiving: &'a Receiving<'a>,
         partial: &'a Arc<Partial>,
-        progress: Progress<'a>,
+        meter: Arc<Meter>,
+        recorded: ChunkSet,
     ) -> Self {
         Self {
             receiving,
             partial,
-            progress,
+            done: meter.done(),
+            meter,
+            recorded,
             pieces: vec![],
             bytes: 0,
             since: Instant::now(),
         }
     }
 
-    async fn add(&mut self, chunk: u64, hash: Hash, size: u64) -> Result<(), Stop> {
+    async fn add(&mut self, chunk: u64, hash: Hash) -> Result<(), Stop> {
         self.pieces.push((chunk, hash));
-        self.bytes += size;
-        self.progress.add(size);
+        self.bytes += self.partial.piece(chunk).size;
         if self.bytes >= CHECKPOINT_BYTES || self.since.elapsed() >= CHECKPOINT_TIME {
             self.checkpoint().await?;
         }
@@ -522,15 +642,17 @@ impl<'a> Batch<'a> {
         let partial = self.partial.clone();
         blocking(move || partial.flush()).await?;
         let mut pieces = std::mem::take(&mut self.pieces);
-        self.bytes = 0;
         pieces.sort_unstable_by_key(|(chunk, _)| *chunk);
         let Receiving {
             core, session, id, ..
         } = self.receiving;
         core.store.add_pieces(id, &pieces)?;
-        core.store.set_done(id, self.progress.done)?;
-        self.progress.show();
-        let ranges = to_ranges(pieces.iter().map(|(chunk, _)| *chunk));
+        self.done += std::mem::take(&mut self.bytes);
+        let tally = self.meter.tally();
+        core.store.set_progress(id, self.done, &tally)?;
+        let pieces = pieces.iter().map(|(chunk, _)| *chunk);
+        pieces.clone().for_each(|chunk| self.recorded.insert(chunk));
+        let ranges = to_ranges(pieces);
         session.api.report_received(id, &ranges).await?;
         Ok(())
     }

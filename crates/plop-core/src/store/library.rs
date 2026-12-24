@@ -9,8 +9,8 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params, params_from_iter};
 
 use super::{
-    SELECT_TRANSFER, Store, blob, copies, fixed, json, now, read_transfer, tags, text, to_path,
-    to_text,
+    SELECT_TRANSFER, Store, blob, copies, fixed, json, moves, now, read_transfer, tags, text,
+    to_path, to_text,
 };
 use crate::error::{Error, Result};
 use crate::kinds;
@@ -296,15 +296,16 @@ impl Store {
             return Ok(None);
         };
         let history = read_history(&db, id)?;
+        let tally = moves::read(&db, id)?.tally;
         let files = read_files(&db, id, item.shows_paths())?;
         Ok(Some(ItemDetails {
             item,
             text,
             files,
             history,
-            route: None,
-            saved_bytes: 0,
-            retries: 0,
+            route: tally.route(),
+            saved_bytes: tally.saved_bytes,
+            retries: tally.retries,
         }))
     }
 
@@ -441,6 +442,7 @@ impl Store {
                     "DELETE FROM pieces WHERE transfer = ?1",
                     "DELETE FROM history WHERE transfer = ?1",
                     "DELETE FROM files WHERE transfer = ?1",
+                    "DELETE FROM moves WHERE transfer = ?1",
                     "DELETE FROM transfers WHERE id = ?1",
                 ] {
                     change.prepare_cached(sql)?.execute([blob(id)])?;

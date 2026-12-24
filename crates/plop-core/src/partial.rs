@@ -232,8 +232,8 @@ impl Partial {
         self.folder.join(&self.names[file])
     }
 
-    /// Opens a chunk, checks it, and writes it where it belongs. Returns its hash and size.
-    pub fn write(&self, chunk: u64, mut sealed: Vec<u8>) -> Result<(Hash, u64), Stop> {
+    /// Opens a chunk, checks it, and writes it where it belongs. Returns its hash.
+    pub fn write(&self, chunk: u64, mut sealed: Vec<u8>) -> Result<Hash, Stop> {
         let piece = self.piece(chunk);
         let wrong = |error| Stop::Failed(reason(&error));
         let coded = self.content.sealer.open_chunk(&piece.place, &mut sealed);
@@ -246,7 +246,7 @@ impl Partial {
         write_at(&self.files[file], &data, piece.offset).map_err(Error::disk(&self.path(file)))?;
         // Only now: a flush in between would leave out what was written after it.
         self.unflushed[file].store(true, Ordering::Release);
-        Ok((piece_hash(&data), piece.size))
+        Ok(piece_hash(&data))
     }
 
     pub fn flush(&self) -> Result<()> {
