@@ -20,6 +20,9 @@ use crate::thumbnails::helper::ending;
 pub const MOST_PICTURES: usize = 4;
 /// Lines and characters of a message that can fit on a tile.
 const WORDS: (usize, usize) = (9, 260);
+/// Characters of a message that's still on its way in which links are looked for. It can be long,
+/// and this happens each time it's drawn.
+const LINKS_WITHIN: usize = 4000;
 /// A message up to this long is written large.
 const FEW_WORDS: usize = 48;
 /// Characters of a message as a title, more than a line has room for.
@@ -61,7 +64,7 @@ pub fn item_of(transfer: &Transfer) -> Item {
         at: transfer.added_at,
         text: Some(text.chars().take(ITEM_TEXT).collect()).filter(|t: &String| !t.is_empty()),
         text_is_cut: text.chars().nth(ITEM_TEXT).is_some(),
-        links: plop_core::links(text, 1),
+        links: plop_core::links(beginning(text), 1),
         file_count: files.len() as u32,
         files,
         total_bytes: transfer.total_bytes,
@@ -70,6 +73,17 @@ pub fn item_of(transfer: &Transfer) -> Item {
         favorite: false,
         read: true,
         folder: transfer.folder.clone(),
+    }
+}
+
+/// The part of a text that's looked through, without a word that's cut off.
+fn beginning(text: &str) -> &str {
+    match text.char_indices().nth(LINKS_WITHIN) {
+        Some((end, _)) => {
+            let last = text[..end].rfind(char::is_whitespace);
+            &text[..last.unwrap_or(0)]
+        }
+        None => text,
     }
 }
 
@@ -413,6 +427,17 @@ mod tests {
         assert_eq!(shown(None, &["a.jpg", "b.png"]).title, "2 photos");
         assert_eq!(shown(None, &["a.jpg"]).title, "a.jpg");
         assert_eq!(shown(Some("Us two"), &["a.jpg"]).title, "Us two");
+    }
+
+    #[test]
+    fn links_are_looked_for_only_at_the_beginning() {
+        let links = |text: &str| item_of(&arrived(1, Some(text), &[])).links;
+        let before = "word ".repeat(790);
+        assert_eq!(links(&format!("{before} https://example.com/a")).len(), 1);
+        // Half an address is another address.
+        let cut = format!("{before} https://example.com/{}", "a".repeat(200));
+        assert!(links(&cut).is_empty());
+        assert!(links(&format!("{before}{before} https://example.com")).is_empty());
     }
 
     #[test]

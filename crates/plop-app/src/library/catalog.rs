@@ -1,6 +1,7 @@
 //! What the engine's pages brought so far. How many things each day has is known from the start, so
 //! everything has its place at once, and only the parts that are looked at are read.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use jiff::Timestamp;
@@ -239,6 +240,7 @@ impl Catalog {
     }
 
     pub fn remove(&mut self, gone: &[Id]) {
+        let gone: HashSet<&Id> = gone.iter().collect();
         for section in &mut self.sections {
             let before = section.items.len();
             section.items.retain(|item| !gone.contains(&item.id));
@@ -380,6 +382,22 @@ mod tests {
         read(&mut catalog, &items, 0..8);
         assert_eq!(catalog.len(), 5);
         assert!((0..5).all(|at| catalog.get(at) == Some(&items[at])));
+    }
+
+    #[test]
+    fn removing_thousands_takes_no_time() {
+        let items = library(&[50_000]);
+        let mut catalog = Catalog::default();
+        catalog.set_days(&days(&items));
+        let gone: Vec<Id> = items[1..].iter().map(|item| item.id).collect();
+        let wanted = catalog.wanted(0..1, &TimeZone::UTC).unwrap();
+        let next = None;
+        catalog.take(&wanted, Page { items, next }, &TimeZone::UTC);
+        let start = std::time::Instant::now();
+        catalog.remove(&gone);
+        let took = start.elapsed();
+        assert!(took.as_millis() < 1000, "{took:?}");
+        assert_eq!(catalog.len(), 1);
     }
 
     #[test]
