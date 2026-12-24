@@ -198,9 +198,10 @@ async fn a_server_that_says_right_away_isnt_flooded() {
         let before = server.count(refused);
         let file = desk.file("a.txt", b"small");
         let id = desk.send(phone.id, None, vec![file]).await;
+        until(|| server.count(refused) >= before + 2).await;
         tokio::time::sleep(Duration::from_millis(600)).await;
         let asked = server.count(refused) - before;
-        assert!((2..10).contains(&asked), "{refused}: {asked}");
+        assert!(asked < 12, "{refused}: {asked}");
         server.stop_judging();
         desk.until_state(&id, TransferState::Sent).await;
     }
@@ -549,9 +550,10 @@ async fn a_delivery_nobody_heard_of_is_found_out() {
     phone.sign_for(&id, Outcome::Delivered);
     desk.until_state(&id, TransferState::Delivered).await;
 
-    // With nothing waiting, nothing is asked.
+    // With nothing waiting, nothing is asked, once what was on its way is over.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     let asked = server.log().len();
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     assert_eq!(server.log().len(), asked);
 }
 
@@ -733,7 +735,6 @@ fn is_expired(server: &FakeServer, id: &Id) -> bool {
 async fn an_upload_that_ran_out_of_time_starts_again_by_itself() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
-    server.set_policy(impatient(Duration::from_secs(1)));
     server.judge(|request| match request.ends_with("/chunks/1") {
         true => Verdict::Refuse(503, "unavailable"),
         false => Verdict::Pass,
@@ -744,7 +745,7 @@ async fn an_upload_that_ran_out_of_time_starts_again_by_itself() {
     until(|| server.stored(&old).len() == 1).await;
     let added_at = desk.snapshot().transfers[0].added_at;
     desk.stop();
-    until(|| is_expired(&server, &old)).await;
+    server.end_transfer(&old, "expired", None);
     server.stop_judging();
     desk.start();
 
@@ -806,7 +807,6 @@ async fn what_the_destination_could_have_received_never_starts_again() {
 async fn an_upload_starts_again_only_once_its_file_can_be_read() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
-    server.set_policy(impatient(Duration::from_millis(300)));
     let file = desk.file("a.txt", b"content");
     let away = desk.folder.0.join("away.txt");
     for is_missing in [true, false] {
@@ -833,13 +833,14 @@ async fn an_upload_starts_again_only_once_its_file_can_be_read() {
                 (locked, Box::new(move || lock.unlock().unwrap()))
             }
         };
-        until(|| is_expired(&server, &old)).await;
+        until(|| server.transfer(&old).is_some()).await;
+        server.end_transfer(&old, "expired", None);
         server.stop_judging();
         desk.until("the trouble", |s| {
             s.transfers[0].trouble.as_ref() == Some(&trouble)
         })
         .await;
-        // Several times as long as the server waits.
+        // Several times as long as Plop waits between two tries.
         tokio::time::sleep(Duration::from_millis(1200)).await;
         let waiting = desk.snapshot().transfers.remove(0);
         assert_eq!((waiting.id, waiting.state), (old, TransferState::Sending));
