@@ -508,6 +508,29 @@ async fn an_old_note_whose_file_isnt_known_isnt_said_to_be_deleted() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn nothing_goes_into_plops_own_folder_however_its_written() {
+    let (_server, desk) = start().await;
+    let own = desk.options.data_folder.clone();
+    let mirror = desk.folder.0.join("mirror");
+    link(&mirror, &own);
+    let shouted = PathBuf::from(own.to_str().unwrap().to_uppercase());
+    let around = desk.folder.0.join("nothing").join("..").join("MIRROR");
+    let before = names(&own);
+    for folder in [own, shouted, mirror, around] {
+        let (path, new) = (folder.join("library.json"), folder.join("a").join("b"));
+        for refused in [
+            Command::ExportLibrary { path },
+            Command::SetReceiveFolder { folder: new },
+            Command::SetReceiveFolder { folder },
+        ] {
+            let problem = desk.engine().run(refused.clone()).await.unwrap_err();
+            assert!(problem.message.contains("own data"), "{refused:?}");
+        }
+    }
+    assert_eq!(names(&desk.options.data_folder), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_drive_that_is_away_isnt_an_empty_one() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;

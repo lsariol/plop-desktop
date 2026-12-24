@@ -56,11 +56,7 @@ pub(crate) fn library(core: &Core, path: &Path) -> Result<u64> {
             "Choose a file to export to, by its full path.",
         ));
     }
-    if path.starts_with(&core.options.data_folder) {
-        return Err(Error::refused(
-            "That folder holds Plop's own data. Choose another one.",
-        ));
-    }
+    core.check_isnt_own(path)?;
     let mut unfinished = path.as_os_str().to_owned();
     unfinished.push(format!(".{}.part", hex(&Id::random().0[..4])));
     let unfinished = PathBuf::from(unfinished);

@@ -1,5 +1,6 @@
 //! The engine an interface holds, and the state its parts share.
 
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -596,17 +597,27 @@ impl Core {
         self.view().snapshot.settings.receive_folder.clone()
     }
 
+    /// Refuses a path the person chose if it's in the folder of Plop's own data.
+    pub fn check_isnt_own(&self, path: &Path) -> Result<()> {
+        // Where it really is, since links and other cases lead there too.
+        let own = fs::canonicalize(&self.options.data_folder)
+            .map_err(Error::disk(&self.options.data_folder))?;
+        let mut nearest = path.ancestors().filter_map(|at| fs::canonicalize(at).ok());
+        match nearest.next().is_some_and(|there| there.starts_with(&own)) {
+            true => Err(Error::refused(
+                "That folder holds Plop's own data. Choose another one.",
+            )),
+            false => Ok(()),
+        }
+    }
+
     fn set_receive_folder(&self, folder: PathBuf) -> Result<()> {
         if !folder.is_absolute() {
             return Err(Error::refused(
                 "The folder must be a full path, like C:\\Users\\You\\Documents\\Plop.",
             ));
         }
-        if folder.starts_with(&self.options.data_folder) {
-            return Err(Error::refused(
-                "That folder holds Plop's own data. Choose another one.",
-            ));
-        }
+        self.check_isnt_own(&folder)?;
         if folder.to_str().is_none() {
             return Err(Error::refused(
                 "That folder's name can't be written as text.",
