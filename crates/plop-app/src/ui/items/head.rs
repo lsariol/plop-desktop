@@ -388,6 +388,7 @@ impl Items {
         };
         let found = div()
             .id("found")
+            .debug_selector(|| "found".into())
             .role(gpui::Role::Status)
             .aria_label(found.clone())
             .child(strong(found));

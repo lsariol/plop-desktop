@@ -80,6 +80,7 @@ pub enum News {
 impl EventEmitter<News> for Plop {}
 
 /// A question in front of everything else.
+#[derive(Clone, Debug, PartialEq)]
 pub enum Asking {
     /// Quitting would interrupt a transfer.
     Quit,

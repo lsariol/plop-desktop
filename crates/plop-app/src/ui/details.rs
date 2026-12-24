@@ -448,8 +448,12 @@ impl Details {
             _ => vec![],
         };
         let offers = card.offers.iter().enumerate();
-        // A single file's own buttons know whether it's still there.
-        let offers = offers.filter(|(_, offer)| !is_one || **offer != Offer::ShowInFolder);
+        let offers = offers.filter(|(_, offer)| match offer {
+            // A single file's own buttons know whether it's still there.
+            Offer::ShowInFolder => !is_one,
+            Offer::Copy(Part::Photos) => self.missing.is_empty(),
+            _ => true,
+        });
         let copied = self.plop.read(cx).copied;
         buttons.extend(offers.map(|(n, offer)| {
             let words = match offer {
@@ -848,6 +852,7 @@ impl Render for Details {
         });
         div()
             .id("details")
+            .debug_selector(|| "details".into())
             .size_full()
             .role(gpui::Role::Group)
             .aria_label("Details")

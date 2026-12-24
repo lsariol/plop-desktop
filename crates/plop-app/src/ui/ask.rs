@@ -1,9 +1,11 @@
 //! Questions in front of everything else: about devices, the library, tags and the account, and
 //! ending Plop while something is arriving.
 
+use std::mem::discriminant;
+
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Div, Entity, Focusable as _,
+    AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, KeyBinding, NoAction, ParentElement as _, Render,
     SharedString, Styled as _, Subscription, Window, div, px,
 };
@@ -33,6 +35,8 @@ pub struct Ask {
     again: Entity<InputState>,
     /// A device's or a tag's name.
     name: Entity<InputState>,
+    /// Has the keyboard when one question leads to another.
+    focus: FocusHandle,
     busy: bool,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -63,7 +67,13 @@ impl Ask {
                 .border_color(color(p.border))
                 .rounded(px(16.))
                 // Room for the ring around the control that has the focus.
-                .child(div().p(px(4.)).key_context("Ask").child(ask.clone()))
+                .child(
+                    div()
+                        .p(px(4.))
+                        .key_context("Ask")
+                        .track_focus(&ask.read(cx).focus)
+                        .child(ask.clone()),
+                )
                 .on_ok(|_, _, _| false)
                 .on_close(move |_, _, cx| plop.update(cx, |plop, cx| plop.ask(None, cx)))
         });
@@ -84,7 +94,15 @@ impl Ask {
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
         let mut secret = || cx.new(|cx| InputState::new(window, cx).masked(true));
         let (password, again) = (secret(), secret());
-        let mut subscriptions = vec![cx.observe(&plop, |_, _, cx| cx.notify())];
+        let mut kind = plop.read(cx).asking.as_ref().map(discriminant);
+        let follow = cx.observe_in(&plop, window, move |this, plop, window, cx| {
+            let now = plop.read(cx).asking.as_ref().map(discriminant);
+            if std::mem::replace(&mut kind, now) != now && now.is_some() {
+                this.focus.focus(window, cx);
+            }
+            cx.notify();
+        });
+        let mut subscriptions = vec![follow];
         for field in [&password, &again, &name] {
             subscriptions.push(cx.subscribe(field, |this, field, event: &InputEvent, cx| {
                 if !matches!(event, InputEvent::PressEnter { .. }) {
@@ -106,6 +124,7 @@ impl Ask {
             password,
             again,
             name,
+            focus: cx.focus_handle(),
             busy: false,
             error: None,
             _subscriptions: subscriptions,
@@ -476,7 +495,7 @@ impl Ask {
             .children(below);
         let buttons = self.buttons("Cancel", "Remove", Self::remove, cx);
         if is_large {
-            return whole(content, buttons, window, cx);
+            return self.whole(content, buttons, window, cx);
         }
         let all = v_flex().gap(px(16.)).child(content).child(buttons);
         all.into_any_element()
@@ -551,6 +570,28 @@ impl Ask {
     }
 }
 
+impl Ask {
+    /// A question whose buttons stay in sight, however large the text and small the window.
+    fn whole(
+        &self,
+        content: Div,
+        buttons: impl IntoElement,
+        window: &Window,
+        cx: &App,
+    ) -> AnyElement {
+        let lines = if self.error.is_some() { 120. } else { 60. };
+        let taken = px(65. + lines * cx.text_scale());
+        let most = (window.viewport_size().height - taken).max(px(80.));
+        // Room for the ring around the control that has the focus.
+        let content = scroll("question", content.p(px(4.))).max_height(most);
+        v_flex()
+            .gap(px(12.))
+            .child(div().m(px(-4.)).child(content))
+            .child(buttons)
+            .into_any_element()
+    }
+}
+
 impl Render for Ask {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let removal = match &self.plop.read(cx).asking {
@@ -562,7 +603,7 @@ impl Render for Ask {
         }
         if let Some((title, words, go)) = self.about_things(cx) {
             let buttons = self.buttons("Cancel", go, Self::go_ahead, cx);
-            return whole(question(title, words), buttons, window, cx);
+            return self.whole(question(title, words), buttons, window, cx);
         }
         let (content, buttons) = match &self.plop.read(cx).asking {
             Some(Asking::Quit) => (
@@ -636,7 +677,7 @@ impl Render for Ask {
             ),
             _ => return div().into_any_element(),
         };
-        whole(content, buttons, window, cx)
+        self.whole(content, buttons, window, cx)
     }
 }
 
@@ -645,19 +686,6 @@ fn question(title: impl Into<SharedString>, words: impl Into<SharedString>) -> D
         .gap(px(16.))
         .child(big(title, 21.))
         .child(div().line_height(em(22.)).child(words.into()))
-}
-
-/// A question whose buttons stay in sight, however large the text and small the window.
-fn whole(content: Div, buttons: impl IntoElement, window: &Window, cx: &App) -> AnyElement {
-    let taken = px(130. + 60. * cx.text_scale());
-    let most = (window.viewport_size().height - taken).max(px(80.));
-    // Room for the ring around the control that has the focus.
-    let content = scroll("question", content.p(px(4.))).max_height(most);
-    v_flex()
-        .gap(px(12.))
-        .child(div().m(px(-4.)).child(content))
-        .child(buttons)
-        .into_any_element()
 }
 
 /// A text box with its name above it.

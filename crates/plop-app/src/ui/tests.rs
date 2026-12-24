@@ -1,5 +1,7 @@
 //! Draws every scene of the demo in windows that exist only in memory, or into picture files.
 
+mod library;
+
 use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
