@@ -178,6 +178,8 @@ mod tests {
             "Ctrl+Shift+Q",
             "Alt+Shift+E",
             "Ctrl+Alt+F7",
+            "Ctrl+Alt+F24",
+            "F5",
         ] {
             assert!(!is_typed(free, german), "{free}");
         }
@@ -202,6 +204,9 @@ mod tests {
         for shortcut in ["Ctrl+Alt+P", "Ctrl+Shift+7", "Alt+F9", "Ctrl+Alt+Shift+Z"] {
             assert!(is_shortcut(shortcut), "{shortcut}");
         }
+        let keys: Vec<_> = (1..=24).map(|n| parse(&format!("F{n}"))).collect();
+        assert!(keys.iter().all(Option::is_some));
+        assert!((1..24).all(|n| keys[n - 1] != keys[n]));
         for not in ["", "Ctrl+", "Ctrl+Alt", "Ctrl+Alt+PQ"] {
             assert!(!is_shortcut(not), "{not}");
         }

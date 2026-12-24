@@ -111,11 +111,7 @@ pub fn shortcut_of(pressed: &gpui::Keystroke) -> Result<String, &'static str> {
     let modifiers = &pressed.modifiers;
     let key = pressed.key.to_ascii_uppercase();
     let is_letter = key.len() == 1 && key.chars().all(|c| c.is_ascii_alphanumeric());
-    // Windows keeps F12 for debuggers.
-    let is_function = key
-        .strip_prefix('F')
-        .and_then(|number| number.parse().ok())
-        .is_some_and(|number: u8| (1..12).contains(&number));
+    let function = function_key(&key);
     let held: Vec<&str> = [
         (modifiers.control, "Ctrl"),
         (modifiers.alt, "Alt"),
@@ -124,14 +120,43 @@ pub fn shortcut_of(pressed: &gpui::Keystroke) -> Result<String, &'static str> {
     .into_iter()
     .filter_map(|(is_held, name)| is_held.then_some(name))
     .collect();
-    if !is_letter && !is_function {
-        return Err("Use a letter, a digit or F1 to F11.");
+    match function {
+        _ if modifiers.platform => {
+            return Err("Windows keeps its own key for itself. Use Ctrl, Alt and Shift.");
+        }
+        Some(12) => return Err("Windows keeps F12 for itself. Choose another key."),
+        Some(4) if held == ["Alt"] => {
+            return Err("Alt+F4 closes windows. Choose another one.");
+        }
+        Some(_) => {}
+        None if !is_letter => {
+            return Err("Use an F key, or a letter or digit with two of Ctrl, Alt and Shift.");
+        }
+        None if !modifiers.control && !modifiers.alt => {
+            return Err(
+                "You couldn't type that any more. Hold two of Ctrl, Alt and Shift with it, or use an F key.",
+            );
+        }
+        None if held.len() < 2 => {
+            return Err(
+                "Other programs would miss that one. Hold two of Ctrl, Alt and Shift, or use an F key.",
+            );
+        }
+        None => {}
     }
-    // With one of them, every other program would lose a shortcut such as Ctrl+C.
-    if modifiers.platform || held.len() < 2 {
-        return Err("Hold at least two of Ctrl, Alt and Shift.");
-    }
-    Ok(format!("{}+{key}", held.join("+")))
+    let keys: Vec<&str> = held.into_iter().chain([&key[..]]).collect();
+    Ok(keys.join("+"))
+}
+
+/// The number of an F key, from 1 to 24.
+fn function_key(key: &str) -> Option<u8> {
+    let number = key.strip_prefix('F')?.parse().ok()?;
+    (1..=24).contains(&number).then_some(number)
+}
+
+/// Whether a shortcut is a single key that many programs use, such as F5.
+pub fn is_missed_elsewhere(shortcut: &str) -> bool {
+    function_key(shortcut).is_some_and(|number| number < 12)
 }
 
 /// Why received files can't go to a folder, if they can't: an update or an uninstall empties
@@ -182,13 +207,40 @@ mod tests {
         assert_eq!(of("ctrl-alt-p").as_deref(), Ok("Ctrl+Alt+P"));
         assert_eq!(of("ctrl-shift-7").as_deref(), Ok("Ctrl+Shift+7"));
         assert_eq!(of("ctrl-alt-shift-f9").as_deref(), Ok("Ctrl+Alt+Shift+F9"));
-        for not in ["ctrl-c", "p", "shift-a", "ctrl-alt-f12", "ctrl-alt-enter"] {
+        for not in ["p", "7", "shift-a"] {
+            assert!(of(not).unwrap_err().contains("type"), "{not}");
+        }
+        for not in [
+            "ctrl-c",
+            "alt-x",
+            "f12",
+            "ctrl-alt-f12",
+            "alt-f4",
+            "win-f5",
+            "f25",
+            "ctrl-alt-enter",
+        ] {
             assert!(of(not).is_err(), "{not}");
         }
         for keys in ["ctrl-alt-p", "alt-shift-f1", "ctrl-shift-0"] {
             assert!(plop_os::hotkey::is_shortcut(&of(keys).unwrap()));
         }
         assert!(SHORTCUTS.iter().all(|s| plop_os::hotkey::is_shortcut(s)));
+    }
+
+    #[test]
+    fn an_f_key_can_be_the_whole_shortcut() {
+        let of = |keys: &str| shortcut_of(&gpui::Keystroke::parse(keys).unwrap()).unwrap();
+        for number in (1..=24).filter(|number| *number != 12) {
+            let alone = of(&format!("f{number}"));
+            assert_eq!(alone, format!("F{number}"));
+            assert!(plop_os::hotkey::is_shortcut(&alone));
+            assert_eq!(is_missed_elsewhere(&alone), number < 12, "{alone}");
+            let held = of(&format!("shift-f{number}"));
+            assert_eq!(held, format!("Shift+F{number}"));
+            assert!(!is_missed_elsewhere(&held));
+        }
+        assert_eq!(of("ctrl-alt-shift-f24"), "Ctrl+Alt+Shift+F24");
     }
 
     #[test]

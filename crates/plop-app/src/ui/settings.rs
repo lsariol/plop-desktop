@@ -19,7 +19,7 @@ use super::widgets::{
 };
 use crate::app::{Asking, Plop};
 use crate::outbox;
-use crate::preferences::{OnClose, SHORTCUTS};
+use crate::preferences::{OnClose, SHORTCUTS, is_missed_elsewhere};
 use crate::present::{self, Tone};
 use crate::quick::{Recording, Shortcut};
 use crate::text::{keeps_words, plain};
@@ -197,6 +197,8 @@ fn quick_send(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
         ),
         Shortcut::Off | Shortcut::Works(_) => None,
     };
+    let missed = (works && is_missed_elsewhere(shortcut))
+        .then(|| format!("Other programs don't get {shortcut} while Plop runs."));
     let change = match &this.recording {
         Some(recording) => record(plop, recording, cx).into_any_element(),
         None => h_flex()
@@ -219,6 +221,7 @@ fn quick_send(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
             cx,
         ))
         .children(refused.map(|words| status_line(Tone::Warning, words, cx)))
+        .children(missed.map(|words| status_line(Tone::Calm, words, cx)))
         .when(on, |s| s.child(change))
 }
 
