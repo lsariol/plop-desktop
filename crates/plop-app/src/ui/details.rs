@@ -245,6 +245,9 @@ impl Details {
 
     fn press(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if event.is_held && matches!(key, "escape" | "delete") {
+            return cx.stop_propagation();
+        }
         if key == "escape" {
             cx.emit(Went::Back);
             return cx.stop_propagation();

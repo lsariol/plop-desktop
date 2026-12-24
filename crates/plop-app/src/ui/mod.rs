@@ -43,7 +43,7 @@ pub use quick::QuickSend;
 use scroll::scroll;
 use tags::Tags;
 use welcome::Welcome;
-use widgets::{banner, big, icon, logo, main_button, plain_button, soft, status_line};
+use widgets::{FirstClick, banner, big, icon, logo, main_button, plain_button, soft, status_line};
 
 /// Plop's own logo, and the toolkit's icons.
 pub struct Assets;
@@ -85,6 +85,8 @@ pub struct Shell {
     tags: Entity<Tags>,
     thumbnails: Entity<Thumbnails>,
     asks: bool,
+    page: Page,
+    first_click: FirstClick,
     was_signed_in: bool,
     /// Without a focus somewhere in the window, the Tab key does nothing.
     focus: FocusHandle,
@@ -111,6 +113,10 @@ impl Shell {
             cx.observe_in(&plop, window, |this, _, window, cx| {
                 this.follow_question(window, cx);
                 this.follow_account(window, cx);
+                let page = this.plop.read(cx).page;
+                if std::mem::replace(&mut this.page, page) != page {
+                    this.first_click.wait();
+                }
                 cx.notify();
             }),
             cx.observe_window_appearance(window, |_, window, cx| look_like_plop(window, cx)),
@@ -140,6 +146,8 @@ impl Shell {
             thumbnails,
             plop,
             asks: false,
+            page: Page::default(),
+            first_click: FirstClick::default(),
             was_signed_in: false,
             focus,
             _subscriptions: subscriptions,
@@ -159,6 +167,7 @@ impl Shell {
             let plop = self.plop.clone();
             cx.defer_in(window, move |_, window, cx| Ask::open(plop, window, cx));
         } else {
+            self.first_click.wait();
             cx.defer_in(window, |_, window, cx| window.close_all_dialogs(cx));
         }
     }
@@ -387,7 +396,8 @@ impl Render for Shell {
             }
             Stage::Main => self.main(window, cx),
         };
-        div()
+        self.first_click
+            .guard(div())
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Find, window, cx| {
                 let library = match this.plop.read(cx).page {

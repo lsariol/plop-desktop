@@ -9,7 +9,7 @@ mod selection;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::future::try_join;
 use gpui::prelude::FluentBuilder as _;
@@ -34,8 +34,8 @@ use super::details::{Details, Went};
 use super::shelf::{Placed, Row, Shelf, Step, TITLE};
 use super::tagging::Tagging;
 use super::tile::{self, Marks};
-use super::widgets::{big, logo, main_button, plain_button, soft, strong};
-use crate::app::{News, Page, Plop};
+use super::widgets::{FirstClick, big, logo, main_button, plain_button, soft, strong};
+use crate::app::{DOUBLE_CLICK, News, Page, Plop};
 use crate::library::catalog::{Catalog, Spot, cursor};
 use crate::library::filter::Filter;
 use crate::library::{self, Group, Thing, transfer_of};
@@ -138,6 +138,7 @@ pub struct Items {
     direction: Direction,
     thumbnails: Entity<Thumbnails>,
     focus: FocusHandle,
+    first_click: FirstClick,
     scroll: ScrollHandle,
     /// On their way, and above everything else.
     way: Vec<Cursor>,
@@ -146,6 +147,8 @@ pub struct Items {
     filter: Filter,
     search: Entity<InputState>,
     typing: Option<Task<()>>,
+    /// When Enter led from the search to the list.
+    left_search: Option<Instant>,
     choices: Choices,
     shows_all_tags: bool,
     panel: Option<Panel>,
@@ -220,7 +223,10 @@ impl Items {
             cx.observe(&thumbnails, |_, _, cx| cx.notify()),
             cx.subscribe_in(&search, window, |this, _, event, window, cx| match event {
                 InputEvent::Change => this.typed(cx),
-                InputEvent::PressEnter { .. } => this.focus.focus(window, cx),
+                InputEvent::PressEnter { .. } => {
+                    this.left_search = Some(cx.background_executor().now());
+                    this.focus.focus(window, cx);
+                }
                 _ => {}
             }),
         ];
@@ -230,6 +236,7 @@ impl Items {
             direction,
             thumbnails,
             focus: cx.focus_handle().tab_stop(true),
+            first_click: FirstClick::default(),
             scroll: ScrollHandle::new(),
             way: Vec::new(),
             catalog: Catalog::default(),
@@ -245,6 +252,7 @@ impl Items {
             filter: Filter::default(),
             search,
             typing: None,
+            left_search: None,
             choices: Choices::default(),
             shows_all_tags: false,
             panel: None,
@@ -862,6 +870,14 @@ impl Items {
         if held.alt || held.platform || self.count() == 0 {
             return;
         }
+        let is_move = matches!(
+            event.keystroke.key.as_str(),
+            "left" | "right" | "up" | "down" | "pageup" | "pagedown" | "home" | "end"
+        );
+        if event.is_held && !is_move {
+            // It may have been pressed for what showed before.
+            return cx.stop_propagation();
+        }
         let step = match event.keystroke.key.as_str() {
             "left" => Some(Step::Left),
             "right" => Some(Step::Right),
@@ -912,7 +928,14 @@ impl Items {
         };
         let id = place.thing.id;
         match key {
-            "enter" => self.show(id, window, cx),
+            "enter" => {
+                let now = cx.background_executor().now();
+                let is_search = |left: Instant| now.duration_since(left) < DOUBLE_CLICK;
+                // Pressed twice in the search, it still only leads to the list.
+                if !self.left_search.is_some_and(is_search) {
+                    self.open_thing(id, window, cx);
+                }
+            }
             "space" => self.toggle(place.index, cx),
             "delete" => self.ask_to_remove(id, cx),
             _ => self.open_menu(id, None, window, cx),
@@ -933,7 +956,7 @@ impl Items {
         };
         self.go_to(index);
         match pressed(event.modifiers(), event.click_count()) {
-            Pressed::Open => self.show(id, window, cx),
+            Pressed::Open => self.open_thing(id, window, cx),
             Pressed::Select => self.select(Some((thing, thing)), cx),
             Pressed::Toggle => self.toggle(index, cx),
             Pressed::Extend => self.select_to(thing, cx),
@@ -970,6 +993,11 @@ impl Items {
 
     // One thing by itself
 
+    fn open_thing(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+        self.first_click.wait();
+        self.show(id, window, cx);
+    }
+
     fn show(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
         let in_list = self.index_of(&id).and_then(|index| self.place_at(index));
         self.current = in_list.or_else(|| {
@@ -1004,7 +1032,7 @@ impl Items {
             && direction == self.direction
         {
             self.plop.update(cx, |plop, _| plop.wanted = None);
-            self.show(id, window, cx);
+            self.open_thing(id, window, cx);
         }
     }
 
@@ -1029,6 +1057,7 @@ impl Items {
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.details = None;
+        self.first_click.wait();
         if let Some(index) = self.going {
             self.go_to(index);
         }
@@ -1337,7 +1366,8 @@ impl Render for Items {
             self.arrange(cx);
         }
         if let Some(details) = &self.details {
-            return details.clone().into_any_element();
+            let page = div().size_full().child(details.clone());
+            return self.first_click.guard(page).into_any_element();
         }
         let this = cx.entity();
         let content = container_query(move |room, window, cx| {
@@ -1369,8 +1399,8 @@ impl Render for Items {
                     .child(menu),
             )
         });
-        div()
-            .size_full()
+        self.first_click
+            .guard(div().size_full())
             .key_context("Library")
             .on_action(cx.listener(|this, _: &LeaveSearch, window, cx| {
                 // The other field is in the panel with the tags.
@@ -1887,7 +1917,7 @@ mod tests {
         let engine = Held::put_into(&items, cx);
         press("home", cx);
         wait(cx);
-        click(&items, 5, Modifiers::control(), cx);
+        press("right right right right right", cx);
         engine.is_held.set(true);
         press("shift-end", cx);
         // Everything moves up while it's still being read.

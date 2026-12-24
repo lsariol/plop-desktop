@@ -87,7 +87,7 @@ impl Items {
         };
         let card = self.card(&item, cx);
         let mut entries = vec![entry("Details", move |this, window, cx| {
-            this.show(id, window, cx);
+            this.open_thing(id, window, cx);
         })];
         if let [file] = &item.files[..]
             && file.may_open

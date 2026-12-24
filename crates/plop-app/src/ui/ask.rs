@@ -16,7 +16,8 @@ use plop_core::{Command, Connection, Private, Problem, ProblemKind, TagChange};
 
 use super::scroll::{reach, scroll};
 use super::widgets::{
-    big, choice as choice_button, main_button, plain_button, ringed, row, soft, status_line, strong,
+    FirstClick, big, choice as choice_button, main_button, plain_button, ringed, row, soft,
+    status_line, strong,
 };
 use crate::app::{Asking, Plop};
 use crate::present::{self, Tone};
@@ -37,6 +38,7 @@ pub struct Ask {
     name: Entity<InputState>,
     /// Has the keyboard when one question leads to another.
     focus: FocusHandle,
+    first_click: FirstClick,
     busy: bool,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -68,7 +70,9 @@ impl Ask {
                 .rounded(px(16.))
                 // Room for the ring around the control that has the focus.
                 .child(
-                    div()
+                    ask.read(cx)
+                        .first_click
+                        .guard(div())
                         .p(px(4.))
                         .key_context("Ask")
                         .track_focus(&ask.read(cx).focus)
@@ -98,6 +102,7 @@ impl Ask {
         let follow = cx.observe_in(&plop, window, move |this, plop, window, cx| {
             let now = plop.read(cx).asking.as_ref().map(discriminant);
             if std::mem::replace(&mut kind, now) != now && now.is_some() {
+                this.first_click.wait();
                 this.focus.focus(window, cx);
             }
             cx.notify();
@@ -125,6 +130,7 @@ impl Ask {
             again,
             name,
             focus: cx.focus_handle(),
+            first_click: FirstClick::default(),
             busy: false,
             error: None,
             _subscriptions: subscriptions,

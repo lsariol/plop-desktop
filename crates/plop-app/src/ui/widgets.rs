@@ -1,5 +1,6 @@
 //! The small parts every page is made of.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
@@ -132,6 +133,29 @@ impl RenderOnce for Ringed {
             .track_focus(&focus)
             .child(self.control)
             .children(ring)
+    }
+}
+
+/// Tells a click on what shows now from the second one of a double-click, which was meant for what
+/// was there before.
+#[derive(Clone, Default)]
+pub struct FirstClick(Rc<Cell<bool>>);
+
+impl FirstClick {
+    /// Something else shows now.
+    pub fn wait(&self) {
+        self.0.set(false);
+    }
+
+    pub fn guard<E: gpui::InteractiveElement>(&self, content: E) -> E {
+        let has_come = self.0.clone();
+        content.capture_any_mouse_down(move |event, _, cx| {
+            if event.click_count < 2 {
+                has_come.set(true);
+            } else if !has_come.get() {
+                cx.stop_propagation();
+            }
+        })
     }
 }
 

@@ -1,7 +1,10 @@
 //! The library's pages and questions, used as a person would.
 
 use futures::FutureExt as _;
-use gpui::{Entity, TestAppContext, VisualTestContext, size};
+use gpui::{
+    Entity, MouseButton, MouseDownEvent, MouseUpEvent, TestAppContext, VisualTestContext, point,
+    size,
+};
 use plop_core::{Direction, Id, ItemDetails, Kind, Query};
 
 use super::*;
@@ -149,6 +152,87 @@ fn removing_asks_first_and_says_what_stays(cx: &mut TestAppContext) {
             words,
             "“budget 2027.xlsx” stays in the list. Another program has it open. Try again later."
         );
+    });
+}
+
+/// Clicks as Windows tells it: `click_count` is 2 for the second of a double-click.
+fn click(position: gpui::Point<Pixels>, click_count: usize, cx: &mut VisualTestContext) {
+    let button = MouseButton::Left;
+    cx.simulate_event(MouseDownEvent {
+        position,
+        button,
+        click_count,
+        ..MouseDownEvent::default()
+    });
+    cx.simulate_event(MouseUpEvent {
+        position,
+        button,
+        click_count,
+        ..MouseUpEvent::default()
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_double_click_only_opens_the_details(cx: &mut TestAppContext) {
+    let mut opened = 0;
+    for x in (240..880).step_by(160) {
+        for y in (180..880).step_by(35) {
+            let at = point(px(x as f32), px(y as f32));
+            draw("received", ROOMY, cx, |plop, cx| {
+                wait(cx);
+                click(at, 1, cx);
+                click(at, 2, cx);
+                assert_eq!(cx.opened_url(), None, "{at:?}");
+                assert_eq!(asking(plop, cx), None, "{at:?}");
+                if cx.debug_bounds("details").is_none() {
+                    return;
+                }
+                opened += 1;
+                // A click of its own counts again.
+                press("escape", cx);
+                assert!(cx.debug_bounds("details").is_none());
+            });
+        }
+    }
+    assert!(opened > 25, "{opened}");
+}
+
+#[gpui::test]
+fn the_second_click_does_not_reach_what_was_below(cx: &mut TestAppContext) {
+    draw("received", ROOMY, cx, |_, cx| {
+        wait(cx);
+        let at = point(px(330.), px(260.));
+        click(at, 1, cx);
+        assert!(cx.debug_bounds("details").is_some());
+        // "Back" is clicked twice, and the second time the list is there again.
+        let back = point(px(270.), px(45.));
+        click(back, 1, cx);
+        assert!(cx.debug_bounds("details").is_none());
+        click(at, 2, cx);
+        assert!(cx.debug_bounds("details").is_none());
+        click(at, 1, cx);
+        assert!(cx.debug_bounds("details").is_some());
+    });
+}
+
+#[gpui::test]
+fn enter_in_the_search_only_leads_to_the_list(cx: &mut TestAppContext) {
+    draw("received", ROOMY, cx, |_, cx| {
+        wait(cx);
+        press("ctrl-f enter enter", cx);
+        assert!(cx.debug_bounds("details").is_none());
+        let keystroke = gpui::Keystroke::parse("enter").unwrap();
+        cx.executor().advance_clock(crate::app::DOUBLE_CLICK);
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke,
+            is_held: true,
+            prefer_character_input: false,
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("details").is_none(), "it's still held");
+        press("enter", cx);
+        assert!(cx.debug_bounds("details").is_some());
     });
 }
 

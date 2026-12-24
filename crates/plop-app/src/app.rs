@@ -46,7 +46,7 @@ use crate::{health, text, theme, tray};
 const GATHER: Duration = Duration::from_millis(400);
 const LOOK_AROUND: Duration = Duration::from_secs(60);
 /// A second click this soon is part of the first.
-const DOUBLE_CLICK: Duration = Duration::from_secs(1);
+pub const DOUBLE_CLICK: Duration = Duration::from_secs(1);
 
 /// Something from outside GPUI: the tray, a notification, or another start of Plop.
 pub enum Ask {
