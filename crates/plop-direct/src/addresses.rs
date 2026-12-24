@@ -12,8 +12,9 @@ pub enum Addresses {
     These(Vec<IpAddr>),
 }
 
+/// Of each kind, IPv4 and IPv6.
 const PER_ADAPTER: usize = 3;
-const ALL: usize = 8;
+const ALL: usize = 4;
 
 impl Addresses {
     pub(crate) fn list(&self) -> Result<Vec<IpAddr>, Error> {
@@ -32,18 +33,31 @@ fn adapters() -> Result<Vec<IpAddr>, Error> {
 
     let adapters = ipconfig::get_adapters()
         .map_err(|e| Error::Setup(format!("the network adapters can't be listed: {e}")))?;
-    let mut found = Vec::new();
-    for adapter in adapters {
-        let leads_somewhere = adapter.oper_status() == OperStatus::IfOperStatusUp
+    let leading = adapters.iter().filter(|adapter| {
+        adapter.oper_status() == OperStatus::IfOperStatusUp
             && adapter.if_type() != IfType::SoftwareLoopback
-            && adapter.gateways().iter().any(|to| !to.is_unspecified());
-        if leads_somewhere {
-            let own = adapter.ip_addresses().iter().copied();
-            found.extend(own.filter(|ip| reachable(*ip, false)).take(PER_ADAPTER));
+            && adapter.gateways().iter().any(|to| !to.is_unspecified())
+    });
+    Ok(choose(leading.map(|adapter| adapter.ip_addresses())))
+}
+
+/// Counts IPv4 and IPv6 apart: Windows lists every IPv6 address of an adapter first, and there can be
+/// many.
+fn choose<'a>(adapters: impl Iterator<Item = &'a [IpAddr]>) -> Vec<IpAddr> {
+    let mut chosen = Vec::new();
+    let mut all = [0; 2];
+    for addresses in adapters {
+        let mut own = [0; 2];
+        for ip in addresses.iter().filter(|ip| reachable(**ip, false)) {
+            let kind = usize::from(ip.is_ipv4());
+            if own[kind] < PER_ADAPTER && all[kind] < ALL {
+                own[kind] += 1;
+                all[kind] += 1;
+                chosen.push(*ip);
+            }
         }
     }
-    found.truncate(ALL);
-    Ok(found)
+    chosen
 }
 
 #[cfg(not(windows))]
@@ -156,6 +170,17 @@ pub(crate) fn split_description(sdp: &str) -> Result<(String, Vec<&str>), Error>
             "a session description that isn't for one data channel",
         ));
     }
+    // Others would let a certificate in that nobody checks this way.
+    let proof = "a=fingerprint:sha-256 ";
+    let is_proof = |line: &&str| {
+        let start = line.get(..proof.len());
+        start.is_some_and(|start| start.eq_ignore_ascii_case(proof))
+    };
+    if !rest.iter().any(is_proof) {
+        return Err(Error::Violation(
+            "a session description without a SHA-256 fingerprint",
+        ));
+    }
     let mut clean = rest.join("\r\n");
     clean.push_str("\r\n");
     Ok((clean, ways))
@@ -214,14 +239,21 @@ mod tests {
 
     #[test]
     fn a_description_is_for_one_channel_and_loses_its_candidates() {
-        let sdp = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=candidate:1 x\r\na=mid:0\r\na=end-of-candidates\r\n";
+        let sdp = "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 00\r\na=candidate:1 x\r\na=mid:0\r\na=end-of-candidates\r\n";
         let (clean, ways) = split_description(sdp).unwrap();
         assert_eq!(
             clean,
-            "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:0\r\n"
+            "v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:sha-256 00\r\na=mid:0\r\n"
         );
         assert_eq!(ways, ["a=candidate:1 x", "a=end-of-candidates"]);
-        for bad in ["", "v=0\r\n", "m=audio 9 x\r\n", &format!("{sdp}{sdp}")] {
+        let unproven = "m=application 9 x\r\na=fingerprint:sha-512 00\r\n";
+        for bad in [
+            "",
+            "v=0\r\n",
+            unproven,
+            "m=audio 9 x\r\n",
+            &format!("{sdp}{sdp}"),
+        ] {
             assert!(split_description(bad).is_err());
         }
         assert!(split_description(&sdp.repeat(400)).is_err());
@@ -232,7 +264,28 @@ mod tests {
     #[test]
     fn the_adapters_can_be_listed() {
         let found = Addresses::Adapters.list().unwrap();
-        assert!(found.len() <= ALL);
+        assert!(found.len() <= 2 * ALL);
         assert!(found.iter().all(|ip| reachable(*ip, false)));
+    }
+
+    /// As Windows lists them: every IPv6 address of an adapter before its IPv4 ones.
+    #[test]
+    fn neither_kind_of_address_crowds_out_the_other() {
+        let v6 = |last: u16| IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, last]);
+        let v4 = |last: u8| IpAddr::from([192, 168, 1, last]);
+        let link_local = "fe80::1".parse().unwrap();
+        let main = [v6(1), v6(2), v6(3), link_local, v4(1)];
+        assert_eq!(
+            choose([&main[..]].into_iter()),
+            [v6(1), v6(2), v6(3), v4(1)]
+        );
+        let long: Vec<IpAddr> = (1..=9).map(v6).chain((1..=9).map(v4)).collect();
+        let more = [v6(10), v6(11), v4(10)];
+        let chosen = choose([&long[..], &main[..], &more[..]].into_iter());
+        let count = |is: fn(&IpAddr) -> bool| chosen.iter().filter(|ip| is(ip)).count();
+        assert_eq!(count(IpAddr::is_ipv4), 4);
+        assert_eq!(count(IpAddr::is_ipv6), 4);
+        // The second adapter has a turn.
+        assert!(chosen.contains(&v4(1)));
     }
 }

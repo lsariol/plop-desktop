@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use bytes::{Bytes, BytesMut};
 use tokio::sync::{Semaphore, mpsc};
@@ -39,7 +40,8 @@ impl Outgoing {
     }
 
     /// Begins a sealed chunk, once fewer than 16 are waiting to be confirmed. Its parts must all be
-    /// sent before the next one: a chunk left halfway ends the connection.
+    /// sent before the next one: a chunk left halfway ends the connection. A chunk may only be sent
+    /// again after its `got`.
     pub async fn begin(&mut self, chunk: u32, sealed: Bytes) -> Result<Parts<'_>, Error> {
         if self.torn {
             return Err(Error::Ended);
@@ -136,6 +138,12 @@ pub(crate) struct Rules {
     unconfirmed: BTreeSet<u32>,
     room: Arc<Semaphore>,
     gots: mpsc::UnboundedSender<u32>,
+    /// The app still has parts of the chunk it began.
+    halfway: bool,
+    /// Something was sent or confirmed since the last look.
+    news: bool,
+    unsent: usize,
+    quiet_since: Instant,
 }
 
 impl Rules {
@@ -151,12 +159,33 @@ impl Rules {
             unconfirmed: BTreeSet::new(),
             room: room.clone(),
             gots,
+            halfway: false,
+            news: false,
+            unsent: 0,
+            quiet_since: Instant::now(),
         };
         (rules, have, room, heard)
     }
 
-    pub fn sent(&mut self, chunk: u32) {
-        self.unconfirmed.insert(chunk);
+    pub fn sent(&mut self, chunk: u32, last: bool) {
+        self.news = true;
+        self.halfway = !last;
+        if last {
+            self.unconfirmed.insert(chunk);
+        }
+    }
+
+    /// Since when the destination takes and confirms nothing, though it's its turn. While the app
+    /// holds back the rest of a chunk and all before it left, it's the app's. `unsent` is what
+    /// hasn't arrived yet.
+    pub fn quiet_since(&mut self, now: Instant, unsent: usize) -> Option<Instant> {
+        let waits = unsent > 0 || (!self.unconfirmed.is_empty() && !self.halfway);
+        let moved = std::mem::take(&mut self.news) || unsent != self.unsent;
+        self.unsent = unsent;
+        if moved || !waits {
+            self.quiet_since = now;
+        }
+        waits.then_some(self.quiet_since)
     }
 
     pub fn hear(&mut self, message: Message) -> Result<(), Error> {
@@ -164,6 +193,7 @@ impl Rules {
             Message::Have(ranges) => self.hear_have(&ranges),
             Message::Got(chunk) if self.unconfirmed.remove(&chunk) => {
                 self.any_got = true;
+                self.news = true;
                 self.room.add_permits(1);
                 // Nobody has to listen.
                 let _ = self.gots.send(chunk);
@@ -183,6 +213,10 @@ impl Rules {
         self.ranges += ranges.len();
         if self.ranges > have.len() {
             return Err(Error::Violation("more ranges than the transfer has chunks"));
+        }
+        let rise = |pair: &[Range]| pair[1].0.checked_sub(pair[0].1).is_some_and(|gap| gap > 1);
+        if !ranges.windows(2).all(rise) {
+            return Err(Error::Violation("ranges that don't rise, or touch"));
         }
         for (first, last) in ranges {
             let range = have.get_mut(*first as usize..=*last as usize);
@@ -236,7 +270,7 @@ mod tests {
         let (mut rules, _, room, mut gots) = Rules::new(4);
         room.try_acquire().unwrap().forget();
         assert!(refused(rules.hear(Message::Got(1))));
-        rules.sent(1);
+        rules.sent(1, true);
         rules.hear(Message::Got(1)).unwrap();
         assert_eq!(gots.try_recv(), Ok(1));
         assert_eq!(room.available_permits(), UNCONFIRMED);
@@ -250,5 +284,47 @@ mod tests {
         };
         assert!(refused(rules.hear(part)));
         assert_eq!(rules.hear(Message::End), Err(Error::Ended));
+    }
+
+    #[test]
+    fn ranges_rise_and_dont_touch() {
+        for bad in [
+            vec![(4, 5), (0, 1)],
+            vec![(0, 3), (2, 5)],
+            vec![(0, 3), (4, 5)],
+            vec![(1, 1), (1, 1)],
+        ] {
+            let (mut rules, ..) = Rules::new(10);
+            assert!(refused(rules.hear(Message::Have(bad.clone()))), "{bad:?}");
+        }
+        let (mut rules, ..) = Rules::new(10);
+        rules.hear(Message::Have(vec![(0, 3), (5, 9)])).unwrap();
+    }
+
+    #[test]
+    fn only_the_destinations_silence_counts() {
+        let (mut rules, ..) = Rules::new(9);
+        let start = Instant::now();
+        let at = |seconds| start + std::time::Duration::from_secs(seconds);
+        assert_eq!(rules.quiet_since(at(100), 0), None, "nothing was sent");
+        // A chunk goes out slowly, since the app holds back its parts.
+        rules.sent(0, false);
+        assert_eq!(rules.quiet_since(at(200), 500), Some(at(200)));
+        assert_eq!(rules.quiet_since(at(210), 500), Some(at(200)), "it's stuck");
+        assert_eq!(rules.quiet_since(at(220), 400), Some(at(220)), "some left");
+        assert_eq!(rules.quiet_since(at(300), 0), None, "all left");
+        rules.sent(0, true);
+        assert_eq!(rules.quiet_since(at(400), 0), Some(at(400)));
+        assert_eq!(rules.quiet_since(at(410), 0), Some(at(400)), "no got");
+        // The app holds back the next one, halfway.
+        rules.sent(1, false);
+        assert_eq!(rules.quiet_since(at(500), 0), None);
+        assert_eq!(rules.quiet_since(at(600), 0), None);
+        rules.sent(1, true);
+        assert_eq!(rules.quiet_since(at(700), 0), Some(at(700)));
+        rules.hear(Message::Got(1)).unwrap();
+        assert_eq!(rules.quiet_since(at(720), 0), Some(at(720)), "one came");
+        rules.hear(Message::Got(0)).unwrap();
+        assert_eq!(rules.quiet_since(at(800), 0), None, "nothing waits");
     }
 }

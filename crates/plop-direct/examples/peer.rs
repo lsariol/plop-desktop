@@ -11,7 +11,7 @@ use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use plop_direct::{Addresses, Config, Inbox, Signal, Signals, answer, offer};
+use plop_direct::{Addresses, Chunks, Config, Inbox, Signal, Signals, answer, offer};
 use plop_protocol::{Attempt, Fixed, Identity, sha256};
 use tokio::sync::mpsc;
 
@@ -100,8 +100,21 @@ async fn main() -> Fallible {
         let first = arriving.recv().await.ok_or("no offer came")?;
         let piece = move |chunk| (chunk < chunks).then_some(CHUNK as u64);
         let key = sender.sign_pub();
-        let (opening, signals) =
-            answer(&config, attempt, &destination, &key, &first, vec![], piece)?;
+        let chunks = Chunks {
+            have: vec![],
+            piece_size: Box::new(piece),
+        };
+        // Each run is a transfer of its own, so no session comes twice.
+        let first_use = |_: &_| true;
+        let (opening, signals) = answer(
+            &config,
+            attempt,
+            &destination,
+            &key,
+            &first,
+            first_use,
+            chunks,
+        )?;
         pass_on(signals, opening.inbox(), arriving);
         let (mut incoming, stored) = opening.opened().await?;
         opened = begin.elapsed();

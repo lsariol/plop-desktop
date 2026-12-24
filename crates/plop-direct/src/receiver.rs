@@ -8,7 +8,7 @@ use tokio::sync::mpsc;
 
 use crate::message::Message;
 use crate::sender::Command;
-use crate::{Error, Line, Range, UNCONFIRMED};
+use crate::{Chunks, Error, Line, Range, UNCONFIRMED};
 
 /// What a sealed chunk has more than its piece: the seal, and the byte that names the compression.
 const OVERHEAD: u64 = SEAL_OVERHEAD as u64 + 1;
@@ -25,7 +25,8 @@ pub struct Chunk {
 pub struct Arrived {
     /// How many bytes it had. Whoever limits the speed waits for this many before taking the next.
     pub bytes: usize,
-    /// The chunk, if this was its last part.
+    /// The chunk, if this was its last part. One that's stored already isn't given again: it's
+    /// confirmed without asking.
     pub chunk: Option<Chunk>,
 }
 
@@ -39,7 +40,8 @@ pub struct Incoming {
 
 impl Incoming {
     /// The next part, or nothing if the sender ended the connection. Giving up waiting loses
-    /// nothing.
+    /// nothing. When the connection is gone, what arrived before still comes, except what's more
+    /// than 16 MiB behind.
     pub async fn next(&mut self) -> Result<Option<Arrived>, Error> {
         let Some(part) = self.parts.recv().await else {
             return match self.line.why() {
@@ -47,11 +49,13 @@ impl Incoming {
                 why => Err(why),
             };
         };
-        if self.sealed.is_empty() {
-            self.sealed.reserve_exact(part.total);
+        if part.is_new {
+            if self.sealed.is_empty() {
+                self.sealed.reserve_exact(part.total);
+            }
+            self.sealed.extend_from_slice(&part.bytes);
         }
-        self.sealed.extend_from_slice(&part.bytes);
-        let chunk = part.last.then(|| Chunk {
+        let chunk = (part.is_new && part.last).then(|| Chunk {
             number: part.chunk,
             sealed: std::mem::take(&mut self.sealed),
         });
@@ -85,42 +89,56 @@ impl Stored {
 /// A checked part of a chunk, which follows the one before it.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Part {
-    chunk: u32,
+    pub chunk: u32,
     total: usize,
-    last: bool,
+    pub last: bool,
+    /// The chunk isn't stored yet.
+    pub is_new: bool,
     bytes: Bytes,
 }
 
 struct Current {
+    is_new: bool,
     chunk: u32,
     received: u32,
     total: u32,
 }
 
-type PieceSize = Box<dyn Fn(u32) -> Option<u64> + Send>;
-
 /// What the sender may say, and when.
 pub(crate) struct Rules {
-    pub have: Vec<Range>,
-    piece_size: PieceSize,
+    pub chunks: Chunks,
     current: Option<Current>,
     /// Chunks that arrived whole and aren't confirmed yet.
     unconfirmed: BTreeSet<u32>,
+    /// Chunks confirmed on this connection.
+    confirmed: BTreeSet<u32>,
 }
 
 impl Rules {
-    pub fn new(have: Vec<Range>, piece_size: PieceSize) -> Self {
+    pub fn new(mut chunks: Chunks) -> Self {
+        chunks.have = in_order(chunks.have);
         Self {
-            have,
-            piece_size,
+            chunks,
             current: None,
             unconfirmed: BTreeSet::new(),
+            confirmed: BTreeSet::new(),
         }
+    }
+
+    fn has(&self, chunk: u32) -> bool {
+        let have = &self.chunks.have;
+        let after = have.partition_point(|(first, _)| *first <= chunk);
+        let had = after > 0 && chunk <= have[after - 1].1;
+        had || self.confirmed.contains(&chunk)
     }
 
     /// Whether this chunk waited to be confirmed. The sender only expects a `got` for one that did.
     pub fn confirm(&mut self, chunk: u32) -> bool {
-        self.unconfirmed.remove(&chunk)
+        let waited = self.unconfirmed.remove(&chunk);
+        if waited {
+            self.confirmed.insert(chunk);
+        }
+        waited
     }
 
     pub fn hear(&mut self, message: Message) -> Result<Part, Error> {
@@ -157,9 +175,10 @@ impl Rules {
             return Err(Error::Violation("a part of a wrong size"));
         }
         let last = bytes.len() == left;
-        if last {
+        let is_new = current.is_new;
+        if last && is_new {
             self.unconfirmed.insert(chunk);
-        } else {
+        } else if !last {
             current.received += u32::try_from(bytes.len()).expect("less than what's left");
             self.current = Some(current);
         }
@@ -167,12 +186,13 @@ impl Rules {
             chunk,
             total: total as usize,
             last,
+            is_new,
             bytes,
         })
     }
 
     fn begin(&self, chunk: u32, total: u32) -> Result<Current, Error> {
-        let size = (self.piece_size)(chunk)
+        let size = (self.chunks.piece_size)(chunk)
             .ok_or(Error::Violation("a chunk the transfer doesn't have"))?;
         if u64::from(total) > size + OVERHEAD {
             return Err(Error::Violation("a chunk that's too large"));
@@ -184,11 +204,26 @@ impl Rules {
             return Err(Error::Violation("more chunks than may be unconfirmed"));
         }
         Ok(Current {
+            is_new: !self.has(chunk),
             chunk,
             received: 0,
             total,
         })
     }
+}
+
+/// Ranges as the protocol wants them: rising, and not touching each other.
+fn in_order(mut ranges: Vec<Range>) -> Vec<Range> {
+    ranges.retain(|(first, last)| first <= last);
+    ranges.sort_unstable();
+    let mut joined: Vec<Range> = Vec::with_capacity(ranges.len());
+    for (first, last) in ranges {
+        match joined.last_mut() {
+            Some((_, end)) if first <= end.saturating_add(1) => *end = last.max(*end),
+            _ => joined.push((first, last)),
+        }
+    }
+    joined
 }
 
 #[cfg(test)]
@@ -201,7 +236,12 @@ mod tests {
 
     /// A transfer of 20 chunks of 1000 bytes.
     fn rules() -> Rules {
-        Rules::new(vec![], Box::new(|chunk| (chunk < 20).then_some(PIECE)))
+        having(vec![])
+    }
+
+    fn having(have: Vec<Range>) -> Rules {
+        let piece_size = Box::new(|chunk| (chunk < 20).then_some(PIECE));
+        Rules::new(Chunks { have, piece_size })
     }
 
     fn part(chunk: u32, offset: u32, total: u32, size: usize) -> Message {
@@ -264,6 +304,30 @@ mod tests {
         assert!(matches!(too_many, Err(Error::Violation(_))));
         assert!(rules.confirm(5));
         rules.hear(part(16, 0, 1, 1)).unwrap();
+    }
+
+    #[test]
+    fn a_chunk_it_has_isnt_given_again() {
+        let mut rules = having(vec![(4, 6)]);
+        assert!(rules.hear(part(3, 0, 1, 1)).unwrap().is_new);
+        assert!(matches!(
+            rules.hear(part(3, 0, 1, 1)),
+            Err(Error::Violation(_))
+        ));
+        assert!(rules.confirm(3));
+        for chunk in 3..=6 {
+            assert!(!rules.hear(part(chunk, 0, 2, 1)).unwrap().is_new);
+            assert!(!rules.hear(part(chunk, 1, 2, 1)).unwrap().is_new);
+            assert!(!rules.confirm(chunk));
+        }
+        assert!(rules.hear(part(7, 0, 1, 1)).unwrap().is_new);
+    }
+
+    #[test]
+    fn what_it_has_is_told_in_order() {
+        let mixed = vec![(8, 9), (0, 2), (3, 3), (5, 4), (1, 1), (6, 6), (12, 20)];
+        assert_eq!(in_order(mixed), [(0, 3), (6, 6), (8, 9), (12, 20)]);
+        assert_eq!(in_order(vec![(0, u32::MAX), (7, 7)]), [(0, u32::MAX)]);
     }
 
     proptest! {

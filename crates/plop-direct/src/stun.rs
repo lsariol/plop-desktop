@@ -7,6 +7,7 @@ use rtc::stun::attributes::ATTR_XORMAPPED_ADDRESS;
 use rtc::stun::message::{BINDING_REQUEST, BINDING_SUCCESS, Message, TransactionId};
 use rtc::stun::xoraddr::XorMappedAddress;
 
+const MOST_SERVERS: usize = 4;
 const AGAIN: Duration = Duration::from_millis(500);
 
 struct Question {
@@ -76,8 +77,20 @@ impl Stun {
     }
 }
 
+/// The servers to ask, of those listed.
+pub(crate) fn server_addresses(urls: &[String]) -> Vec<(String, u16)> {
+    let known = urls.iter().filter_map(|url| {
+        let address = server_address(url);
+        if address.is_none() {
+            tracing::debug!(url, "not a STUN server");
+        }
+        address
+    });
+    known.take(MOST_SERVERS).collect()
+}
+
 /// `host:port` from a server as `GET /server` lists it: `stun:host` or `stun:host:port`.
-pub(crate) fn server_address(url: &str) -> Option<(String, u16)> {
+fn server_address(url: &str) -> Option<(String, u16)> {
     let rest = url.strip_prefix("stun:")?;
     let rest = rest.split('?').next()?;
     let (host, port) = match rest.rsplit_once(':') {
@@ -135,5 +148,13 @@ mod tests {
         assert_eq!(stun.read(&answer.raw, server), seen);
         assert_eq!(stun.read(&answer.raw, server), None);
         assert!(stun.due(now + AGAIN * 2).is_empty());
+    }
+
+    #[test]
+    fn only_the_first_4_servers_are_asked() {
+        let urls = ["turn:x", "stun:a", "stun:b", "stun:c", "stun:d", "stun:e"];
+        let hosts = server_addresses(&urls.map(String::from));
+        let hosts: Vec<_> = hosts.iter().map(|(host, _)| host.as_str()).collect();
+        assert_eq!(hosts, ["a", "b", "c", "d"]);
     }
 }

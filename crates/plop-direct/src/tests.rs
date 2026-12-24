@@ -14,6 +14,7 @@ use plop_protocol::{Attempt, Fixed, Id, Identity, random, sign_answer, sign_offe
 use serde_json::{Value, json};
 
 use self::link::{Link, Weather};
+use crate::driver::{Settings, Times};
 use crate::sender::Command;
 use crate::*;
 
@@ -27,7 +28,22 @@ fn id() -> Id {
     Fixed(random())
 }
 
+/// Long enough for the slowest computer. What's tested never waits for it.
+const TIMES: Times = Times {
+    silence: Duration::from_secs(120),
+    last_words: Duration::from_secs(120),
+    patience: Duration::from_secs(120),
+};
+
+fn chunks(have: Vec<Range>) -> Chunks {
+    Chunks {
+        have,
+        piece_size: Box::new(|chunk| (chunk < CHUNKS).then_some(PIECE)),
+    }
+}
+
 struct Pair {
+    times: Times,
     attempt: Attempt,
     sender: Identity,
     destination: Identity,
@@ -44,6 +60,7 @@ impl Pair {
             destination: destination.device_id(),
         };
         Self {
+            times: TIMES,
             attempt,
             sender,
             destination,
@@ -56,7 +73,11 @@ impl Pair {
 
     fn offer_with(&self, config: &Config) -> (Opening<SenderEnd>, Signals) {
         let key = self.destination.sign_pub();
-        offer(config, self.attempt, &self.sender, key, CHUNKS).unwrap()
+        let settings = Settings {
+            config,
+            times: self.times,
+        };
+        driver::offer(settings, self.attempt, &self.sender, key, CHUNKS).unwrap()
     }
 
     fn answer(&self, offer: &Signal) -> Result<(Opening<DestinationEnd>, Signals), Error> {
@@ -69,17 +90,13 @@ impl Pair {
         offer: &Signal,
         have: Vec<Range>,
     ) -> Result<(Opening<DestinationEnd>, Signals), Error> {
-        let size = |chunk| (chunk < CHUNKS).then_some(PIECE);
-        let key = self.sender.sign_pub();
-        answer(
+        let settings = Settings {
             config,
-            self.attempt,
-            &self.destination,
-            &key,
-            offer,
-            have,
-            size,
-        )
+            times: self.times,
+        };
+        let (me, key) = (&self.destination, self.sender.sign_pub());
+        let rules = receiver::Rules::new(chunks(have));
+        driver::answer(settings, self.attempt, me, &key, offer, |_| true, rules)
     }
 }
 
@@ -118,7 +135,15 @@ async fn connect_with(
     have: Vec<Range>,
     link: Option<Arc<Link>>,
 ) -> (Result<SenderEnd, Error>, Result<DestinationEnd, Error>) {
-    let pair = Pair::new();
+    connect_pair(Pair::new(), config, have, link).await
+}
+
+async fn connect_pair(
+    pair: Pair,
+    config: &Config,
+    have: Vec<Range>,
+    link: Option<Arc<Link>>,
+) -> (Result<SenderEnd, Error>, Result<DestinationEnd, Error>) {
     let (sender, mut from_sender) = pair.offer_with(config);
     let offer = from_sender.next().await.unwrap();
     let (destination, from_destination) = pair.answer_with(config, &offer, have).unwrap();
@@ -233,7 +258,9 @@ async fn the_sender_knows_what_the_destination_has() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cut_line_breaks_both_ends() {
     let link = Arc::new(Link::new(Weather::default()).await);
-    let (sender, destination) = connect_with(&config(), vec![], Some(link.clone())).await;
+    let mut pair = Pair::new();
+    pair.times.silence = Times::default().silence;
+    let (sender, destination) = connect_pair(pair, &config(), vec![], Some(link.clone())).await;
     let ((mut outgoing, mut gots), (mut incoming, _stored)) =
         (sender.unwrap(), destination.unwrap());
     send(&mut outgoing, 0, 1000).await.unwrap();
@@ -303,9 +330,17 @@ async fn an_offer_must_be_the_senders_own() {
     );
 
     // The key itself must be the one of the device the transfer names.
-    let size = |_| Some(PIECE);
+
     let (me, key) = (&pair.destination, thief.sign_pub());
-    let answered = answer(&config(), pair.attempt, me, &key, &offer, vec![], size);
+    let answered = answer(
+        &config(),
+        pair.attempt,
+        me,
+        &key,
+        &offer,
+        |_| true,
+        chunks(vec![]),
+    );
     assert!(matches!(answered.err(), Some(Error::Refused(_))));
     // The same offer for another transfer or in another session.
     for attempt in [
@@ -321,7 +356,15 @@ async fn an_offer_must_be_the_senders_own() {
         let mut signal = offer.clone();
         signal.session = attempt.session;
         let key = pair.sender.sign_pub();
-        let answered = answer(&config(), attempt, me, &key, &signal, vec![], size);
+        let answered = answer(
+            &config(),
+            attempt,
+            me,
+            &key,
+            &signal,
+            |_| true,
+            chunks(vec![]),
+        );
         assert!(matches!(answered.err(), Some(Error::Refused(_))));
     }
     assert!(pair.answer(&offer).is_ok());
@@ -648,4 +691,250 @@ async fn the_address_a_stun_server_sees_is_told() {
             break;
         }
     }
+}
+
+/// The destination's addresses can overtake its answer. Here they're the only way: the destination
+/// isn't told the sender's, as when a firewall keeps out whoever the PC didn't write to first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_may_come_before_the_answer() {
+    let pair = Pair::new();
+    let (sender, mut from_sender) = pair.offer();
+    let offer = from_sender.next().await.unwrap();
+    let (destination, mut from_destination) = pair.answer(&offer).unwrap();
+    let answer = from_destination.next().await.unwrap();
+    let candidate = from_destination.next().await.unwrap();
+    assert_eq!(candidate.kind, SignalKind::Candidate);
+    sender.inbox().put(candidate.clone());
+    sender.inbox().put(answer);
+    sender.inbox().put(candidate);
+    let (sender, destination) = tokio::join!(sender.opened(), destination.opened());
+    deliver(sender.unwrap(), destination.unwrap(), vec![(0, 1000)]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_offer_is_answered_once() {
+    let pair = Pair::new();
+    let (_opening, mut signals) = pair.offer();
+    let offer = signals.next().await.unwrap();
+    let (config, key) = (config(), pair.sender.sign_pub());
+    let mut seen = Vec::new();
+    let mut answered = |signal: &Signal| {
+        let first_use = |session: &Id| {
+            let is_new = !seen.contains(session);
+            seen.push(*session);
+            is_new
+        };
+        let me = &pair.destination;
+        answer(
+            &config,
+            pair.attempt,
+            me,
+            &key,
+            signal,
+            first_use,
+            chunks(vec![]),
+        )
+        .err()
+    };
+    // A forged one doesn't count, or the server could use up a session before the real offer comes.
+    let forged = Signal {
+        sig: None,
+        ..offer.clone()
+    };
+    assert!(matches!(answered(&forged), Some(Error::Refused(_))));
+    assert_eq!(answered(&offer), None);
+    assert_eq!(answered(&offer), Some(Error::UsedBefore));
+    assert_eq!(seen, [pair.attempt.session; 2]);
+}
+
+fn with_fingerprints(sdp: &str, how: &str) -> String {
+    let own = sdp
+        .lines()
+        .find(|line| line.starts_with("a=fingerprint:"))
+        .unwrap();
+    let wrong = |kind: &str, bytes| format!("a=fingerprint:{kind} {}", vec!["00"; bytes].join(":"));
+    let (wrong_256, wrong_512) = (wrong("sha-256", 32), wrong("sha-512", 64));
+    let lines = match how {
+        "wrong" => vec![wrong_256.as_str()],
+        "none" => vec![],
+        "only sha-512" => vec![wrong_512.as_str()],
+        "wrong and right" => vec![wrong_256.as_str(), own],
+        "right and sha-512" => vec![own, wrong_512.as_str()],
+        _ => vec![own],
+    };
+    let lines: String = lines.iter().map(|line| format!("{line}\r\n")).collect();
+    sdp.replace(&format!("{own}\r\n"), &lines)
+}
+
+type Ends = (Result<(), Error>, Result<(), Error>);
+
+/// Connects two ends that each sign a description with other fingerprints than they gave.
+async fn connect_changed(offered: &str, answered: &str) -> Result<Ends, Error> {
+    let limited = Config {
+        open_within: Duration::from_secs(3),
+        ..config()
+    };
+    // Those that must open have all the time they need.
+    let must_open = [offered, answered].iter().all(|how| how.contains("right"));
+    let config = if must_open { config() } else { limited };
+    let pair = Pair::new();
+    let (sender, mut from_sender) = pair.offer_with(&config);
+    let offer = from_sender.next().await.unwrap();
+    let offer_sdp = offer.data.as_str().unwrap();
+    let sdp = with_fingerprints(offer_sdp, offered);
+    let sig = Some(sign_offer(&pair.sender, &pair.attempt, &sdp));
+    let changed = Signal {
+        sig,
+        data: json!(sdp),
+        ..offer.clone()
+    };
+    let (destination, mut from_destination) = pair.answer_with(&config, &changed, vec![])?;
+    let answer = from_destination.next().await.unwrap();
+    let sdp = with_fingerprints(answer.data.as_str().unwrap(), answered);
+    let sig = Some(sign_answer(
+        &pair.destination,
+        &pair.attempt,
+        offer_sdp,
+        &sdp,
+    ));
+    sender.inbox().put(Signal {
+        sig,
+        data: json!(sdp),
+        ..answer
+    });
+    pass_on(from_sender, destination.inbox(), None);
+    pass_on(from_destination, sender.inbox(), None);
+    let (sender, destination) = tokio::join!(sender.opened(), destination.opened());
+    Ok((sender.map(|_| ()), destination.map(|_| ())))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_certificate_that_was_signed_gets_in() {
+    for how in ["wrong", "none", "only sha-512"] {
+        let (offered, answered) =
+            tokio::join!(connect_changed(how, "right"), connect_changed("right", how));
+        if how == "wrong" {
+            for ends in [offered, answered] {
+                assert!(matches!(ends, Ok((Err(_), Err(_)))), "{ends:?}");
+            }
+        } else {
+            // Not even tried.
+            assert!(
+                matches!(offered, Err(Error::Violation(_))),
+                "{how}: {offered:?}"
+            );
+            assert!(
+                matches!(answered, Ok((Err(Error::Violation(_)), Err(_)))),
+                "{how}: {answered:?}"
+            );
+        }
+    }
+    let opened = Ok((Ok(()), Ok(())));
+    for how in ["right", "wrong and right", "right and sha-512"] {
+        assert_eq!(connect_changed(how, "right").await, opened, "{how}");
+        assert_eq!(connect_changed("right", how).await, opened, "{how}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn everything_confirmed_is_heard_when_the_destination_lets_go() {
+    for _ in 0..10 {
+        let ((mut outgoing, mut gots), (mut incoming, stored)) = connect().await;
+        for chunk in 0..6 {
+            send(&mut outgoing, chunk, 1000).await.unwrap();
+            receive(&mut incoming).await.unwrap().unwrap();
+        }
+        for chunk in 0..6 {
+            stored.got(chunk).await.unwrap();
+        }
+        drop(incoming);
+        drop(stored);
+        for chunk in 0..6 {
+            assert_eq!(gots.next().await, Ok(chunk));
+        }
+        assert_eq!(gots.next().await, Err(Error::Ended));
+    }
+}
+
+/// The last chunks may still be on their way to the disk when nobody reads anymore.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chunks_can_be_confirmed_after_the_reader_is_gone() {
+    let ((mut outgoing, mut gots), (mut incoming, stored)) = connect().await;
+    for chunk in 0..3 {
+        send(&mut outgoing, chunk, 1000).await.unwrap();
+        receive(&mut incoming).await.unwrap().unwrap();
+    }
+    drop(incoming);
+    for chunk in 0..3 {
+        stored.got(chunk).await.unwrap();
+        assert_eq!(gots.next().await, Ok(chunk));
+    }
+    drop(stored);
+    assert_eq!(gots.next().await, Err(Error::Ended));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nothing_is_accepted_once_the_end_was_waited_for() {
+    for _ in 0..30 {
+        let ((outgoing, _gots), (incoming, stored)) = connect().await;
+        incoming.close().await;
+        assert_eq!(stored.got(9).await, Err(Error::Ended));
+        drop(outgoing);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_arrived_can_be_read_after_the_sender_is_gone() {
+    let mut pair = Pair::new();
+    pair.times.silence = Times::default().silence;
+    let (sender, destination) = connect_pair(pair, &config(), vec![], None).await;
+    let ((mut outgoing, _gots), (mut incoming, stored)) = (sender.unwrap(), destination.unwrap());
+    // Far more than the queue to the app holds, and less than the 256 messages `rtc` keeps.
+    let size = 900_000;
+    for chunk in 0..16 {
+        send(&mut outgoing, chunk, size).await.unwrap();
+    }
+    outgoing.close().await;
+    // Nothing can be confirmed anymore once the destination noticed.
+    while stored.got(CHUNKS - 1).await.is_ok() {
+        tokio::task::yield_now().await;
+    }
+    for number in 0..16 {
+        let chunk = receive(&mut incoming).await.unwrap().unwrap();
+        assert!(chunk.number == number && chunk.sealed == sealed(number, size));
+    }
+    assert!(receive(&mut incoming).await.unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_destination_that_confirms_nothing_is_given_up() {
+    let mut pair = Pair::new();
+    pair.times.patience = Duration::from_millis(300);
+    let (sender, destination) = connect_pair(pair, &config(), vec![], None).await;
+    let ((mut outgoing, mut gots), (mut incoming, _stored)) =
+        (sender.unwrap(), destination.unwrap());
+    send(&mut outgoing, 0, 1000).await.unwrap();
+    assert_eq!(gots.next().await, Err(Error::Stalled));
+    assert_eq!(send(&mut outgoing, 1, 10).await, Err(Error::Stalled));
+    // The other side hears that it was ended.
+    while incoming.next().await.unwrap().is_some() {}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chunk_it_has_is_dropped_and_confirmed_again() {
+    let (sender, destination) = connect_with(&config(), vec![(5, 5)], None).await;
+    let ((mut outgoing, mut gots), (mut incoming, stored)) =
+        (sender.unwrap(), destination.unwrap());
+    let part = LONGEST_MESSAGE;
+    send(&mut outgoing, 0, 3 * part).await.unwrap();
+    assert_eq!(receive(&mut incoming).await.unwrap().unwrap().number, 0);
+    stored.got(0).await.unwrap();
+    assert_eq!(gots.next().await, Ok(0));
+    for chunk in [0, 5] {
+        send(&mut outgoing, chunk, 3 * part).await.unwrap();
+        assert_eq!(gots.next().await, Ok(chunk));
+    }
+    send(&mut outgoing, 1, 1000).await.unwrap();
+    let chunk = receive(&mut incoming).await.unwrap().unwrap();
+    assert!(chunk.number == 1 && chunk.sealed == sealed(1, 1000));
 }

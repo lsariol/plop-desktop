@@ -19,7 +19,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use plop_protocol::{Attempt, Identity, PublicKey};
+use plop_protocol::{Attempt, Id, Identity, PublicKey};
 use tokio::sync::{Notify, mpsc, watch};
 
 pub use addresses::Addresses;
@@ -47,6 +47,10 @@ pub enum Error {
     Broken,
     #[error("Direct route: it was ended")]
     Ended,
+    #[error("Direct route: the other device stopped taking or confirming chunks")]
+    Stalled,
+    #[error("Direct route: this offer was used before; the sender has to make a new one")]
+    UsedBefore,
     #[error("Direct route: the other device couldn't be proven to be the right one: {0}")]
     Refused(plop_protocol::Error),
     #[error("Direct route: the other device sent {0}")]
@@ -166,22 +170,49 @@ pub fn offer(
     destination: PublicKey,
     chunks: u32,
 ) -> Result<(Opening<(Outgoing, Gots)>, Signals), Error> {
-    driver::offer(config, attempt, sender, destination, chunks)
+    let times = driver::Times::default();
+    let settings = driver::Settings { config, times };
+    driver::offer(settings, attempt, sender, destination, chunks)
 }
 
-/// Answers a sender's offer. Before this, the transfer's own signature must be checked and its
-/// sender must be trusted: an answer tells it this computer's addresses. `have` is what's stored
-/// already, and `piece_size` gives the size of a chunk before sealing, or nothing if the transfer
-/// has no such chunk. Call it inside a Tokio runtime.
+/// What the destination knows of the transfer's chunks.
+pub struct Chunks {
+    /// Those that are stored already.
+    pub have: Vec<Range>,
+    /// A chunk's size before sealing, or nothing if the transfer has no such chunk.
+    pub piece_size: Box<dyn Fn(u32) -> Option<u64> + Send>,
+}
+
+/// Answers a sender's offer. An answer tells the sender this computer's addresses, so the caller
+/// first makes sure that
+/// - the transfer's own signature is valid and its sender is trusted, and
+/// - no other attempt for this transfer is going on.
+///
+/// `first_use` records the attempt's session with the transfer, where a restart doesn't lose it, and
+/// says whether it's new: the server could otherwise send an old offer again to learn the addresses.
+/// It's asked once the offer's signature is checked.
+///
+/// Candidates that came before the offer are kept by the caller, 32 at most, and put into the
+/// [`Inbox`] after this. Call it inside a Tokio runtime.
 pub fn answer(
     config: &Config,
     attempt: Attempt,
     destination: &Identity,
     sender: &PublicKey,
     offer: &Signal,
-    have: Vec<Range>,
-    piece_size: impl Fn(u32) -> Option<u64> + Send + 'static,
+    first_use: impl FnOnce(&Id) -> bool,
+    chunks: Chunks,
 ) -> Result<(Opening<(Incoming, Stored)>, Signals), Error> {
-    let have = receiver::Rules::new(have, Box::new(piece_size));
-    driver::answer(config, attempt, destination, sender, offer, have)
+    let times = driver::Times::default();
+    let settings = driver::Settings { config, times };
+    let rules = receiver::Rules::new(chunks);
+    driver::answer(
+        settings,
+        attempt,
+        destination,
+        sender,
+        offer,
+        first_use,
+        rules,
+    )
 }
