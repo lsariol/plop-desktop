@@ -2,6 +2,10 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
 use common::{Desk, Phone, join_by_link, until};
 use plop_core::{
     Command, Id, Notice, ProblemKind, Query, Reply, TagChange, TagColor, TransferState,
@@ -297,6 +301,54 @@ async fn what_was_done_to_a_new_tag_is_done_to_the_one_that_had_its_name() {
     one.until_tags(&[("work", 0)]).await;
     let tags = one.engine().tags().await.unwrap();
     assert_eq!((tags[0].id, tags[0].color), (theirs, Some(TagColor::Green)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trouble_with_tags_holds_up_nothing_else() {
+    let server = FakeServer::start().await;
+    // Any wait for another try is longer than this test.
+    let mut desk = Desk::with(|options| {
+        options.timing.first_retry = Duration::from_secs(60);
+        options.timing.longest_retry = Duration::from_secs(60);
+    });
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    be_away(&server);
+    let asked = server.count("POST tags") + server.count("GET tags");
+    create(&desk, "Work").await;
+    // The second time it does wait, since the connection's own news was heard the first time.
+    until(|| server.count("POST tags") + server.count("GET tags") >= asked + 2).await;
+    for text in ["one", "two"] {
+        let id = phone.send(&phone.pack(&desk, Some(text), &[]));
+        desk.until_state(&id, TransferState::Delivered).await;
+    }
+    let sent = desk.send(phone.id, Some("three"), vec![]).await;
+    desk.until_state(&sent, TransferState::Sent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_says_how_long_the_tags_wait() {
+    let (server, desk) = start().await;
+    let account = desk.account().0;
+    let tries = Arc::new(AtomicUsize::new(0));
+    let count = tries.clone();
+    server.judge(move |request| match request.contains(" tags") {
+        true => {
+            count.fetch_add(1, Ordering::Relaxed);
+            Verdict::RefuseFor(429, "rate_limited", 2)
+        }
+        false => Verdict::Pass,
+    });
+    create(&desk, "Work").await;
+    let tries = || tries.load(Ordering::Relaxed);
+    until(|| tries() > 0).await;
+    // Neither a new connection nor another change is a reason to ask sooner.
+    server.cut_events();
+    create(&desk, "Home").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(tries(), 1);
+    server.stop_judging();
+    until(|| server.tags(&account).len() == 2).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

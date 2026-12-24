@@ -78,8 +78,6 @@ pub(crate) struct Session {
     pub refreshing: tokio::sync::Mutex<()>,
     /// The same for what the server says about the account.
     refreshing_account: tokio::sync::Mutex<()>,
-    /// Held while lining up the tags, so changes reach the server in order.
-    pub syncing_tags: tokio::sync::Mutex<()>,
     has_tags: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -283,7 +281,6 @@ fn start_session(
         upload_slots: Arc::new(Semaphore::new(UPLOADS)),
         refreshing: tokio::sync::Mutex::default(),
         refreshing_account: tokio::sync::Mutex::default(),
-        syncing_tags: tokio::sync::Mutex::default(),
         has_tags: AtomicBool::new(false),
         tasks: Mutex::default(),
     });
@@ -293,6 +290,7 @@ fn start_session(
     core.emit(Event::Account(session.view()));
     *lock(&session.tasks) = vec![
         tokio::spawn(events::work(core.clone(), session.clone())),
+        tokio::spawn(events::keep_tags(core.clone(), session.clone())),
         tokio::spawn(events::stay_connected(core.clone(), session.clone())),
     ];
     Ok(session)

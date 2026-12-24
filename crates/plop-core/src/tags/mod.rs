@@ -209,9 +209,9 @@ pub(crate) fn delete(core: &Core, tag: &Id) -> Result<()> {
 
 // The server
 
-/// Hands in what changed here, then asks for what changed elsewhere.
+/// Hands in what changed here, then asks for what changed elsewhere. Only one may run at a time,
+/// so changes reach the server in order.
 pub(crate) async fn sync(core: &Core, session: &Session) -> Result<()> {
-    let _syncing = session.syncing_tags.lock().await;
     hand_in_all(core, session).await?;
     let known = core.store.tags_revision()?;
     let mut found = session.api.tags(known).await?;
