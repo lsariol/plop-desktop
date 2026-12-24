@@ -131,6 +131,9 @@ pub fn shortcut_of(pressed: &gpui::Keystroke) -> Result<String, &'static str> {
         Some(4) if held == ["Alt"] => {
             return Err("Alt+F4 closes windows. Choose another one.");
         }
+        Some(10) if held == ["Shift"] => {
+            return Err("Shift+F10 opens menus. Choose another one.");
+        }
         Some(_) => {}
         None if !is_letter => {
             return Err("Use an F key, or a letter or digit with two of Ctrl, Alt and Shift.");
@@ -157,9 +160,11 @@ fn function_key(key: &str) -> Option<u8> {
     (1..=24).contains(&number).then_some(number)
 }
 
-/// Whether a shortcut is a single key that many programs use, such as F5.
+/// Whether many programs use a shortcut themselves, such as F5 or Ctrl+F4.
 pub fn is_missed_elsewhere(shortcut: &str) -> bool {
-    function_key(shortcut).is_some_and(|number| number < 12)
+    let keys: Vec<&str> = shortcut.split('+').collect();
+    let number = keys.last().and_then(|key| function_key(key));
+    keys.len() < 3 && number.is_some_and(|number| number < 12)
 }
 
 /// Why received files can't go to a folder, if they can't: an update or an uninstall empties
@@ -219,6 +224,7 @@ mod tests {
             "f12",
             "ctrl-alt-f12",
             "alt-f4",
+            "shift-f10",
             "win-f5",
             "f25",
             "ctrl-alt-enter",
@@ -239,11 +245,14 @@ mod tests {
             assert_eq!(alone, format!("F{number}"));
             assert!(plop_os::hotkey::is_shortcut(&alone));
             assert_eq!(is_missed_elsewhere(&alone), number < 12, "{alone}");
-            let held = of(&format!("shift-f{number}"));
-            assert_eq!(held, format!("Shift+F{number}"));
-            assert!(!is_missed_elsewhere(&held));
+            // Programs use these too, such as Ctrl+F4.
+            let held = of(&format!("ctrl-f{number}"));
+            assert_eq!(held, format!("Ctrl+F{number}"));
+            assert_eq!(is_missed_elsewhere(&held), number < 12, "{held}");
+            assert!(!is_missed_elsewhere(&of(&format!("ctrl-shift-f{number}"))));
         }
         assert_eq!(of("ctrl-alt-shift-f24"), "Ctrl+Alt+Shift+F24");
+        assert!(!is_missed_elsewhere("Ctrl+Alt+P"));
     }
 
     #[test]
