@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{Desk, Phone, join_by_link, until};
@@ -1046,4 +1048,41 @@ async fn commands_can_be_given_from_outside_the_runtime() {
     let (reply, engine) = elsewhere.join().unwrap();
     assert_eq!(reply, Ok(Reply::WouldLose(vec![])));
     drop(engine);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_device_list_does_not_bring_a_device_back_online() {
+    let server = FakeServer::start().await;
+    let mut desk = Desk::new();
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let is_there = Arc::new(AtomicBool::new(true));
+    let there = is_there.clone();
+    server.alter_devices(move |answer| {
+        for device in answer["devices"].as_array_mut().unwrap() {
+            if device["id"] == json!(phone.id) {
+                device["online"] = json!(there.load(Ordering::SeqCst));
+            }
+        }
+    });
+    let is_online = move |s: &Snapshot| s.devices.iter().any(|d| d.id == phone.id && d.online);
+    server.tell(&phone.desk, json!({"type": "devices"}));
+    desk.until("the phone coming online", is_online).await;
+
+    server.judge(|request| match request {
+        "GET devices" => Verdict::AnswerLate(Duration::from_millis(400)),
+        _ => Verdict::Pass,
+    });
+    let asked = server.count("GET devices");
+    server.tell(&phone.desk, json!({"type": "devices"}));
+    until(|| server.count("GET devices") > asked).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    is_there.store(false, Ordering::SeqCst);
+    let gone = json!({"type": "presence", "device_id": phone.id, "online": false});
+    server.tell(&phone.desk, gone);
+    desk.until("the phone going offline", |s| !is_online(s))
+        .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!is_online(&desk.snapshot()));
+    assert_eq!(server.count("GET devices"), asked + 2);
 }
