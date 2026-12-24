@@ -361,10 +361,18 @@ impl<'a> Progress<'a> {
 
     /// Shows where it stands now, however recently it was shown.
     pub fn show(&self) {
-        self.core.emit(Event::Progress {
-            transfer: self.id,
-            done_bytes: self.done,
-        });
+        self.core
+            .emit(Event::Progress(Box::new(crate::view::Progress {
+                transfer: self.id,
+                stage: Some(crate::view::Stage::Moving),
+                done_bytes: self.done,
+                files: vec![],
+                bytes_per_second: None,
+                seconds_left: None,
+                saved_bytes: 0,
+                retries: 0,
+                route: None,
+            })));
     }
 }
 

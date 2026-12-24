@@ -476,6 +476,7 @@ impl Demo {
             .map(|path| TransferFile {
                 name: crate::present::file_name(&path),
                 size: size(&path),
+                done_bytes: 0,
                 path: Some(path),
             })
             .collect();
@@ -785,6 +786,8 @@ fn signed_out(why: Option<SignedOut>) -> Snapshot {
         settings: Settings {
             receive_folder: r"C:\Users\Sam\Documents\Plop".into(),
             library_keeps: None,
+            limits: Default::default(),
+            direct: true,
         },
         database_problem: None,
     }
@@ -848,11 +851,18 @@ fn transfer(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
             .map(|(name, size)| TransferFile {
                 name: (*name).into(),
                 size: *size,
+                done_bytes: *size,
                 path: None,
             })
             .collect(),
         total_bytes: total,
         done_bytes: total,
+        stage: None,
+        bytes_per_second: None,
+        seconds_left: None,
+        saved_bytes: 0,
+        retries: 0,
+        route: None,
         folder: Some(r"C:\Users\Sam\Documents\Plop".into()),
         added_at: arrived(ago),
         finished_at: Some(arrived(ago)),

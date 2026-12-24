@@ -112,6 +112,9 @@ pub fn details_of(transfer: &Transfer) -> ItemDetails {
         text: transfer.text.clone(),
         files: item.files.clone(),
         history: vec![],
+        route: transfer.route,
+        saved_bytes: transfer.saved_bytes,
+        retries: transfer.retries,
         item,
     }
 }
@@ -133,11 +136,18 @@ pub fn transfer_of(item: &Item, text: Option<&String>, files: &[ItemFile]) -> Tr
             .map(|file| TransferFile {
                 name: file.name.clone(),
                 size: file.size,
+                done_bytes: file.size,
                 path: file.path.clone(),
             })
             .collect(),
         total_bytes: item.total_bytes,
         done_bytes: item.total_bytes,
+        stage: None,
+        bytes_per_second: None,
+        seconds_left: None,
+        saved_bytes: 0,
+        retries: 0,
+        route: None,
         folder: item.folder.clone(),
         added_at: item.at,
         finished_at: Some(item.at),

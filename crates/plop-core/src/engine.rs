@@ -17,8 +17,9 @@ use crate::partial::hex;
 use crate::secrets::{SecretStore, Vault};
 use crate::store::{Store, now, remove_copies};
 use crate::view::{
-    Account, Choices, Command, Connection, Cursor, Day, Event, ItemDetails, MissingFile, Notice,
-    Page, Problem, Query, Reply, Sending, Settings, Snapshot, Tag, Transfer, Trouble,
+    Account, Choices, Command, Connection, Cursor, Day, Event, ItemDetails, LOWEST_LIMIT, Limits,
+    MissingFile, Notice, Page, Problem, Query, Reply, Sending, Settings, Snapshot, Tag, Transfer,
+    Trouble,
 };
 use crate::{account, devices, export, library, pairing, tags, transfers};
 
@@ -27,6 +28,8 @@ const EVENT_BACKLOG: usize = 256;
 const DATABASE: &str = "plop.db";
 const RECEIVE_FOLDER: &str = "receive_folder";
 const LIBRARY_KEEPS: &str = "library_keeps";
+const LIMITS: &str = "limits";
+const DIRECT: &str = "direct";
 const PARTIALS: &str = "partials";
 const DATABASE_WORKED: &str = "database_worked";
 
@@ -357,6 +360,11 @@ async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
         C::Cancel { transfer } => transfers::cancel(core, transfer).await?,
         C::Decline { transfer } => transfers::decline(core, transfer).await?,
         C::Retry { transfer } => transfers::retry(core, transfer)?,
+        C::Pause { .. } | C::Resume { .. } | C::Redirect { .. } => {
+            return Err(Error::refused("This version of Plop can't do that yet."));
+        }
+        C::SetLimits { up, down } => core.set_limits(Limits { up, down })?,
+        C::SetDirect { on } => core.set_direct(on)?,
         C::SetReceiveFolder { folder } => core.set_receive_folder(folder)?,
         C::SetTags { items, add, remove } => {
             blocking(core, move |core| {
@@ -460,6 +468,8 @@ impl Core {
             settings: Settings {
                 receive_folder: receive_folder.unwrap_or_else(|| options.receive_folder.clone()),
                 library_keeps: store.setting(LIBRARY_KEEPS)?,
+                limits: store.setting(LIMITS)?.unwrap_or_default(),
+                direct: store.setting(DIRECT)?.unwrap_or(true),
             },
             database_problem: None,
         };
@@ -590,6 +600,25 @@ impl Core {
     pub fn set_library_keeps(&self, days: Option<u32>) -> Result<()> {
         self.store.set(LIBRARY_KEEPS, &days)?;
         self.change_settings(|settings| settings.library_keeps = days);
+        Ok(())
+    }
+
+    fn set_limits(&self, limits: Limits) -> Result<()> {
+        let wanted = limits.up.into_iter().chain(limits.down);
+        if wanted.min().is_some_and(|limit| limit < LOWEST_LIMIT) {
+            return Err(Error::refused(format!(
+                "A limit has to be at least {} KB per second.",
+                LOWEST_LIMIT >> 10
+            )));
+        }
+        self.store.set(LIMITS, &limits)?;
+        self.change_settings(|settings| settings.limits = limits);
+        Ok(())
+    }
+
+    fn set_direct(&self, on: bool) -> Result<()> {
+        self.store.set(DIRECT, &on)?;
+        self.change_settings(|settings| settings.direct = on);
         Ok(())
     }
 
