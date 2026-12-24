@@ -8,7 +8,7 @@ use plop_core::{Command, Direction, Id, Item, LeftAlone, MissingFile, Problem, R
 use crate::app::{Asking, Plop};
 use crate::engine;
 use crate::library;
-use crate::present::{SHORT_NAME, Tone};
+use crate::present::{SHORT_NAME, Tone, problem_words};
 use crate::text::{count, plain, shorten};
 
 pub const DELETE: &str = "Delete…";
@@ -92,7 +92,7 @@ impl Chosen {
         const OTHERS: &str = "Your other devices keep theirs.";
         let Some(only) = &self.only else {
             let title = format!("Delete {} and their files?", self.name());
-            let words = "The files go to the Recycle Bin, and they leave the list on this PC.";
+            let words = "Their files and messages go to the Recycle Bin, and they leave the list on this PC.";
             return (title, format!("{words} {OTHERS}"));
         };
         let goes = match (&only.folder, only.files, only.has_message) {
@@ -259,11 +259,12 @@ impl Plop {
         };
         let found = self.read(|engine| engine.item(only));
         cx.spawn(async move |this, cx| {
-            if let Ok(Some(details)) = found.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.ask_in_turn(asking(Chosen::one(&details.item)), cx);
-                });
-            }
+            let found = found.await;
+            let _ = this.update(cx, |this, cx| match found {
+                Ok(Some(details)) => this.ask_in_turn(asking(Chosen::one(&details.item)), cx),
+                Ok(None) => this.tell(Tone::Warning, "It isn't in the list any more.", cx),
+                Err(problem) => this.tell(Tone::Bad, problem_words(&problem), cx),
+            });
         })
         .detach();
     }
@@ -387,6 +388,12 @@ pub mod tests {
         );
         let several = several(Direction::Incoming);
         assert_eq!(title(&several), "Delete 3 things and their files?");
+        assert!(
+            several
+                .delete_question()
+                .1
+                .starts_with("Their files and messages go")
+        );
         assert_eq!(
             several.forget_question().0,
             "Remove 3 things from the list?"

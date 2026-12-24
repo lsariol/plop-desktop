@@ -307,6 +307,30 @@ fn what_cant_be_read_doesnt_stop_an_upgrade() {
     }
 }
 
+#[test]
+fn a_damaged_send_does_not_hide_what_else_is_being_sent() {
+    let folder = Folder::new();
+    let file = folder.database();
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch(
+        r"UPDATE transfers SET state = 'sending', settled = 0, finished_at = NULL
+              WHERE direction = 'outgoing';
+          INSERT INTO files (transfer, position, name, size, path)
+              SELECT id, 90, 'a.txt', 1, 'C:\a.txt' FROM transfers WHERE direction = 'outgoing';
+          UPDATE files SET path = X'01' WHERE position = 90 AND transfer =
+              (SELECT min(id) FROM transfers WHERE direction = 'outgoing');",
+    )
+    .unwrap();
+    let sends = "SELECT count(*) FROM transfers WHERE direction = 'outgoing'";
+    let sends: i64 = db.query_row(sends, [], |row| row.get(0)).unwrap();
+    assert!(sends > 1);
+    drop(db);
+    let store = Store::open(&file, has_room).unwrap();
+    let mut sent = store.files_being_sent().unwrap();
+    sent.retain(|path| path.ends_with("a.txt"));
+    assert_eq!(sent.len() as i64, sends - 1);
+}
+
 fn files(folder: &Folder) -> Vec<String> {
     let files = std::fs::read_dir(&folder.0).unwrap();
     let mut names: Vec<String> = files
@@ -372,6 +396,41 @@ fn a_database_is_upgraded_without_a_copy_if_there_is_no_room() {
     // Nor does something in the copy's place stop it.
     let file = folder.database();
     std::fs::create_dir(folder.0.join("plop.v2.db")).unwrap();
+    assert_eq!(version(&Store::open(&file, has_room).unwrap().db()), 3);
+    assert_eq!(files(&folder), ["plop.db", "plop.v2.db"]);
+}
+
+#[test]
+fn an_upgrade_that_keeps_failing_makes_only_one_copy() {
+    let folder = Folder::new();
+    let file = folder.database();
+    let copy = folder.0.join("plop.v2.db");
+    let change = |sql: &str| Connection::open(&file).unwrap().execute_batch(sql).unwrap();
+    change("CREATE TABLE item_tags (in_the_way INTEGER)");
+    let made = || std::fs::metadata(&copy).unwrap().modified().unwrap();
+    let fails = || assert!(Store::open(&file, has_room).is_err());
+    fails();
+    let first = made();
+    fails();
+    fails();
+    assert_eq!(made(), first);
+
+    // The version before was used meanwhile, so the copy is too old.
+    change("INSERT INTO meta VALUES ('new', '1')");
+    fails();
+    let second = made();
+    assert_ne!(second, first);
+    let new = "SELECT value FROM meta WHERE key = 'new'";
+    let has_new = Connection::open(&copy)
+        .unwrap()
+        .query_row(new, [], |_| Ok(()));
+    assert!(has_new.is_ok());
+    // It isn't enough to remember that there was one.
+    std::fs::remove_file(&copy).unwrap();
+    fails();
+    assert!(copy.exists());
+
+    change("DROP TABLE item_tags");
     assert_eq!(version(&Store::open(&file, has_room).unwrap().db()), 3);
     assert_eq!(files(&folder), ["plop.db", "plop.v2.db"]);
 }

@@ -8,7 +8,7 @@ use gpui::{
 use plop_core::{Direction, Id, ItemDetails, Kind, Query};
 
 use super::*;
-use crate::app::{Asking, Page};
+use crate::app::Page;
 use crate::engine::{Engine, Found};
 
 const ROOMY: Size<Pixels> = Size {
@@ -263,6 +263,83 @@ fn only_what_arrived_can_be_deleted(cx: &mut TestAppContext) {
         press("delete", cx);
         assert_eq!(asking(plop, cx), None);
     });
+}
+
+fn message(plop: &Entity<Plop>, cx: &mut VisualTestContext) -> Option<String> {
+    let message = plop.read_with(cx, |plop, _| plop.message.clone());
+    message.map(|(_, words)| words)
+}
+
+/// An engine that answers once it's told to.
+fn slow_engine(plop: &Entity<Plop>, cx: &mut VisualTestContext) -> Taking {
+    let engine = Taking::default();
+    engine.is_slow.set(true);
+    plop.update(cx, |plop, _| plop.engine = Some(Rc::new(engine.clone())));
+    engine
+}
+
+#[gpui::test]
+fn what_deleting_did_is_told_whatever_is_open_by_then(cx: &mut TestAppContext) {
+    draw("delete", ROOMY, cx, |plop, cx| {
+        wait(cx);
+        let engine = slow_engine(plop, cx);
+        press("tab tab enter", cx);
+        assert_eq!(asking(plop, cx), None, "there's nothing left to cancel");
+        wait(cx);
+        assert_eq!(message(plop, cx).as_deref(), Some("Deleting…"));
+        plop.update(cx, |plop, cx| {
+            plop.go_to(Page::Tags, cx);
+            plop.ask(Some(Asking::NewTag), cx);
+        });
+        wait(cx);
+        engine.let_through();
+        wait(cx);
+        let told = message(plop, cx).expect("it says what became of it");
+        assert!(told.starts_with("“beach-day.mov”"), "{told}");
+        assert_eq!(asking(plop, cx), Some(Asking::NewTag));
+    });
+}
+
+#[gpui::test]
+fn it_says_so_when_there_is_nothing_to_ask_about(cx: &mut TestAppContext) {
+    draw("received", ROOMY, cx, |plop, cx| {
+        wait(cx);
+        let ask_about = |id, cx: &mut VisualTestContext| {
+            plop.update(cx, |plop, cx| {
+                plop.ask_about(vec![id], Direction::Incoming, Asking::Delete, cx);
+            });
+            wait(cx);
+            assert_eq!(asking(plop, cx), None);
+            message(plop, cx)
+        };
+        let gone = ask_about(Id::random(), cx);
+        assert_eq!(gone.as_deref(), Some("It isn't in the list any more."));
+        plop.update(cx, |plop, _| plop.engine = None);
+        let unread = ask_about(Id::random(), cx);
+        assert_eq!(unread.as_deref(), Some("Plop is closing."));
+    });
+}
+
+#[gpui::test]
+fn an_answer_after_the_question_was_closed_is_told(cx: &mut TestAppContext) {
+    for refuses in [false, true] {
+        draw("password", ROOMY, cx, |plop, cx| {
+            wait(cx);
+            let engine = slow_engine(plop, cx);
+            engine.refuses.set(refuses);
+            cx.simulate_input("secret");
+            press("tab", cx);
+            cx.simulate_input("secret");
+            press("enter", cx);
+            assert_eq!(engine.sent.borrow().len(), 1);
+            press("escape", cx);
+            assert_eq!(asking(plop, cx), None);
+            engine.let_through();
+            wait(cx);
+            let told = message(plop, cx).expect("it says how it went");
+            assert_eq!(told == "Your password was changed.", !refuses, "{told}");
+        });
+    }
 }
 
 #[gpui::test]

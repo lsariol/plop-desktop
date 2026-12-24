@@ -4,7 +4,8 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::backup::Progress;
 use rusqlite::{Connection, MAIN_DB};
@@ -24,6 +25,47 @@ fn start_of_names(database: &Path) -> String {
     format!("{}.v", name.to_string_lossy())
 }
 
+fn name_of_copy(database: &Path, version: i64) -> PathBuf {
+    database.with_file_name(format!("{}{version}.db", start_of_names(database)))
+}
+
+/// A database whose upgrade failed after it was copied, as it was when that was over. Plop tries
+/// again every minute, and the copy stays right for as long as nothing else changes it.
+static COPIED: Mutex<Option<Copied>> = Mutex::new(None);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Copied {
+    database: PathBuf,
+    size: u64,
+    changed: SystemTime,
+}
+
+impl Copied {
+    /// Only while nobody has the database open. None if there are changes beside it in its log.
+    pub fn look_at(database: &Path) -> Option<Self> {
+        let mut log = database.as_os_str().to_owned();
+        log.push("-wal");
+        if fs::metadata(log).is_ok_and(|log| log.len() > 0) {
+            return None;
+        }
+        let file = fs::metadata(database).ok()?;
+        Some(Self {
+            database: database.to_owned(),
+            size: file.len(),
+            changed: file.modified().ok()?,
+        })
+    }
+
+    pub fn is_known(&self, version: i64) -> bool {
+        let known = COPIED.lock().unwrap_or_else(PoisonError::into_inner);
+        known.as_ref() == Some(self) && name_of_copy(&self.database, version).is_file()
+    }
+
+    pub fn remember(self) {
+        *COPIED.lock().unwrap_or_else(PoisonError::into_inner) = Some(self);
+    }
+}
+
 /// Copies a database that's still at `version`, whole or not at all.
 pub(super) fn make(
     db: &Connection,
@@ -31,9 +73,8 @@ pub(super) fn make(
     version: i64,
     free_space: fn(&Path) -> io::Result<u64>,
 ) -> Result<()> {
-    let name = format!("{}{version}.db", start_of_names(database));
-    let copy = database.with_file_name(&name);
-    let unfinished = database.with_file_name(format!("{name}.part"));
+    let copy = name_of_copy(database, version);
+    let unfinished = copy.with_added_extension("part");
     let written = write(db, &unfinished, free_space)
         .and_then(|()| fs::rename(&unfinished, &copy).map_err(Error::disk(&copy)));
     if written.is_err() {

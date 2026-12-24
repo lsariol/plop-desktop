@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
+use futures::future::{self, Either};
 use futures::lock::Mutex;
 use futures::{FutureExt as _, StreamExt as _};
 use gpui::{
@@ -175,6 +176,9 @@ pub struct Plop {
     pub is_demo: bool,
     #[cfg(test)]
     pub(crate) shown: Vec<Toast>,
+    /// How often the window was asked for.
+    #[cfg(test)]
+    opened: usize,
     started: Instant,
     update_checks: Schedule,
     /// How often a code for a phone that ran out is still replaced without asking.
@@ -227,6 +231,8 @@ impl Plop {
             is_demo: false,
             #[cfg(test)]
             shown: Vec::new(),
+            #[cfg(test)]
+            opened: 0,
             started,
             update_checks: Schedule::new(started),
             invites_left: 0,
@@ -316,6 +322,10 @@ impl Plop {
                     tracing::error!(why = ?problem.kind, "the engine couldn't start");
                 }
                 self.broken = words;
+                // Done much later, what was clicked would only surprise.
+                if !std::mem::take(&mut self.clicks).is_empty() {
+                    self.open(None, cx);
+                }
             }
         }
         self.look_for_alarms(cx);
@@ -728,6 +738,36 @@ impl Plop {
         .detach();
     }
 
+    /// Closes the question, does what it was about, and tells what came of it, however long it
+    /// takes and whatever is open by then. `meanwhile` is told if it isn't done at once.
+    pub fn go_ahead<F>(
+        &mut self,
+        meanwhile: &'static str,
+        start: impl FnOnce(&Self, &App) -> F,
+        cx: &mut Context<Self>,
+    ) where
+        F: Future<Output = Result<(Tone, String), Problem>> + 'static,
+    {
+        const A_MOMENT: Duration = Duration::from_millis(400);
+        self.message = None;
+        let work = start(self, cx).boxed_local();
+        let moment = cx.background_executor().timer(A_MOMENT);
+        cx.spawn(async move |this, cx| {
+            let done = match future::select(work, moment).await {
+                Either::Left((done, _)) => done,
+                Either::Right((_, work)) => {
+                    let _ = this.update(cx, |this, cx| this.tell(Tone::Calm, meanwhile, cx));
+                    work.await
+                }
+            };
+            let (tone, words) =
+                done.unwrap_or_else(|problem| (Tone::Bad, present::problem_words(&problem)));
+            let _ = this.update(cx, |this, cx| this.tell(tone, words, cx));
+        })
+        .detach();
+        self.ask(None, cx);
+    }
+
     pub fn tell(&mut self, tone: Tone, words: impl Into<String>, cx: &mut Context<Self>) {
         self.message = Some((tone, words.into()));
         cx.notify();
@@ -756,6 +796,19 @@ impl Plop {
             self.ask(Some(asking), cx);
         } else if !is_open && !self.more_questions.contains(&asking) {
             self.more_questions.push_back(asking);
+            cx.notify();
+        }
+    }
+
+    /// What a person asked for that waits behind the open question.
+    pub fn asks_next(&self) -> Option<&'static str> {
+        let waits = |asking| self.more_questions.contains(&asking);
+        if waits(Asking::Quit) {
+            Some("After this, Plop asks about quitting.")
+        } else if waits(Asking::Install) {
+            Some("After this, Plop asks about the update.")
+        } else {
+            None
         }
     }
 
@@ -765,8 +818,8 @@ impl Plop {
         {
             match next {
                 // Whatever was on its way may have arrived by now.
-                Asking::Quit => self.ask_to_quit(cx),
-                Asking::Install => self.ask_to_install(cx),
+                Asking::Quit if !self.is_transferring() => return self.quit(cx),
+                Asking::Install if !self.is_transferring() => self.install_update(cx),
                 Asking::MergeTag { tag, into }
                     if self.tag(&tag).is_none() || self.tag(&into).is_none() => {}
                 next => self.ask(Some(next), cx),
@@ -842,6 +895,10 @@ impl Plop {
 
     /// Opens the window, or brings it to the front.
     pub fn open(&mut self, page: Option<Page>, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.opened += 1;
+        }
         if let Some(page) = page {
             self.go_to(page, cx);
         }
@@ -1500,6 +1557,35 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    fn a_click_is_not_kept_when_the_start_fails(cx: &mut TestAppContext) {
+        for clicks in [0, 1] {
+            let (plop, asks, _) = started(cx);
+            plop.update(cx, |plop, cx| {
+                plop.engine = None;
+                plop.start_engine_with(|| Err(engine::closing()), cx);
+            });
+            for _ in 0..clicks {
+                let link = Click::OpenLink(id(1));
+                asks.unbounded_send(Ask::Click(link)).unwrap();
+            }
+            cx.run_until_parked();
+            plop.update(cx, |plop, _| {
+                assert!(plop.broken.is_some() && plop.clicks.is_empty());
+                assert_eq!(plop.opened, clicks, "the window says why");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn received_files_lead_to_the_window_until_plop_is_ready(cx: &mut TestAppContext) {
+        let (plop, ..) = started(cx);
+        plop.update(cx, |plop, cx| {
+            plop.open_receive_folder(cx);
+            assert_eq!(plop.opened, 1);
+        });
+    }
+
+    #[gpui::test]
     fn an_engine_nobody_waits_for_any_more_ends(cx: &mut TestAppContext) {
         let (plop, _) = starting(cx);
         plop.update(cx, |plop, _| plop.let_go());
@@ -1712,6 +1798,34 @@ pub(crate) mod tests {
         trial.plop.update(cx, |plop, cx| plop.ask(None, cx));
         cx.executor().advance_clock(DOUBLE_CLICK);
         assert_eq!(asking(cx), None);
+    }
+
+    #[gpui::test]
+    fn quitting_and_updating_wait_for_each_other(cx: &mut TestAppContext) {
+        let trial = Trial::new("quit-and-install", cx);
+        trial.show_windows(cx);
+        let mut moving = arrived(1, Some("hi"), &["a.jpg"]);
+        moving.state = plop_core::TransferState::Receiving;
+        let moving = everything(vec![moving]);
+        trial.tell.unbounded_send(moving).unwrap();
+        cx.run_until_parked();
+        trial.plop.update(cx, |plop, cx| {
+            plop.ask(Some(Asking::NewTag), cx);
+            assert_eq!(plop.asks_next(), None);
+            plop.ask_to_install(cx);
+            assert!(plop.asks_next().unwrap().contains("update"));
+            plop.ask_to_quit(cx);
+            assert!(plop.asks_next().unwrap().contains("quitting"));
+            assert_eq!(plop.asking, Some(Asking::NewTag));
+        });
+        for next in [Some(Asking::Install), Some(Asking::Quit), None] {
+            trial.plop.update(cx, |plop, cx| plop.ask(None, cx));
+            cx.executor().advance_clock(DOUBLE_CLICK);
+            cx.run_until_parked();
+            trial
+                .plop
+                .update(cx, |plop, _| assert_eq!(plop.asking, next));
+        }
     }
 
     #[gpui::test]

@@ -18,8 +18,8 @@ use plop_core::{Command, Id, Reply};
 use plop_os::window::ContrastTheme;
 
 use super::{Assets, QuickSend, Shell};
-use crate::app::Plop;
 use crate::app::tests::Taking;
+use crate::app::{Asking, Plop};
 use crate::drafts::{Draft, Place};
 use crate::engine::{Answer, Engine};
 use crate::palette::{DARK, LIGHT, Palette};
@@ -236,21 +236,33 @@ fn a_question_never_hides_its_buttons(cx: &mut TestAppContext) {
     let sizes = QUESTIONS.map(|scene| [(scene, 1.), (scene, 1.5), (scene, 2.25)]);
     for (scene, text) in sizes.concat() {
         cx.update(|cx| cx.set_global(theme::Forced(LIGHT, text)));
-        draw(scene, SMALLEST, cx, |_, cx| {
-            let buttons = cx.debug_bounds("buttons").expect("a question has buttons");
-            let dialog = cx.debug_bounds("dialog-0").expect("a question is a dialog");
-            assert!(buttons.size.height >= px(40.), "{scene}: {buttons:?}");
-            assert!(
-                buttons.bottom() <= dialog.bottom(),
-                "{scene}: {buttons:?} in {dialog:?}"
-            );
-            assert!(
-                buttons.right() <= dialog.right(),
-                "{scene}: {buttons:?} in {dialog:?}"
-            );
-            assert!(dialog.bottom() <= SMALLEST.height, "{scene}: {dialog:?}");
+        draw(scene, SMALLEST, cx, |plop, cx| {
+            keeps_its_buttons(scene, cx);
+            if matches!(scene, "quit" | "install") {
+                return;
+            }
+            assert!(cx.debug_bounds("asks next").is_none());
+            plop.update(cx, |plop, cx| plop.ask_in_turn(Asking::Quit, cx));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("asks next").is_some(), "{scene}");
+            keeps_its_buttons(scene, cx);
         });
     }
+}
+
+fn keeps_its_buttons(scene: &str, cx: &mut VisualTestContext) {
+    let buttons = cx.debug_bounds("buttons").expect("a question has buttons");
+    let dialog = cx.debug_bounds("dialog-0").expect("a question is a dialog");
+    assert!(buttons.size.height >= px(40.), "{scene}: {buttons:?}");
+    assert!(
+        buttons.bottom() <= dialog.bottom(),
+        "{scene}: {buttons:?} in {dialog:?}"
+    );
+    assert!(
+        buttons.right() <= dialog.right(),
+        "{scene}: {buttons:?} in {dialog:?}"
+    );
+    assert!(dialog.bottom() <= SMALLEST.height, "{scene}: {dialog:?}");
 }
 
 #[gpui::test]
