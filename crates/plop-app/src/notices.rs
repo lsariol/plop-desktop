@@ -162,7 +162,9 @@ pub fn announce(notice: &Notice, snapshot: &Snapshot) -> Option<Toast> {
         | Notice::Delivered { .. }
         | Notice::Failed { .. }
         | Notice::Paired { .. }
-        | Notice::ComparisonEnded { .. } => None,
+        | Notice::ComparisonEnded { .. }
+        | Notice::TagNotRenamed { .. }
+        | Notice::TagsFull { .. } => None,
     }
 }
 

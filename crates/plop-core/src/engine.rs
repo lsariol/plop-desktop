@@ -15,14 +15,15 @@ use crate::partial::hex;
 use crate::secrets::{SecretStore, Vault};
 use crate::store::{Store, now};
 use crate::view::{
-    Account, Command, Connection, Event, Notice, Problem, Reply, Sending, Settings, Snapshot,
-    Trouble,
+    Account, Choices, Command, Connection, Cursor, Day, Event, ItemDetails, MissingFile, Notice,
+    Page, Problem, Query, Reply, Sending, Settings, Snapshot, Tag, Trouble,
 };
-use crate::{account, devices, pairing, transfers};
+use crate::{account, devices, library, pairing, transfers};
 
 /// How many events an interface may fall behind before it gets the whole snapshot instead.
 const EVENT_BACKLOG: usize = 256;
 const RECEIVE_FOLDER: &str = "receive_folder";
+const LIBRARY_KEEPS: &str = "library_keeps";
 const PARTIALS: &str = "partials";
 const DATABASE_WORKED: &str = "database_worked";
 
@@ -124,14 +125,80 @@ impl Engine {
             Ok(result) => Ok(result.inspect_err(|error| {
                 tracing::warn!(err = %error.for_log(), "a command failed");
             })?),
-            Err(_) => {
-                Err(Error::refused("Plop is closing, or ran into a mistake of its own.").into())
-            }
+            Err(_) => Err(closing()),
         }
     }
 
     pub fn snapshot(&self) -> Snapshot {
         self.core.view().snapshot.clone()
+    }
+
+    // The library, always read away from the caller's thread
+
+    /// A page of what `query` finds, from its first item or after a page's `next`.
+    pub async fn library(
+        &self,
+        query: Query,
+        after: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Page, Problem> {
+        self.read(move |core| library::page(core, &query, after, limit))
+            .await
+    }
+
+    pub async fn library_count(&self, query: Query) -> Result<u64, Problem> {
+        self.read(move |core| library::count(core, &query)).await
+    }
+
+    /// How many items each day has, in the order of the query. Days without any are left out.
+    pub async fn library_days(&self, query: Query) -> Result<Vec<Day>, Problem> {
+        self.read(move |core| library::days(core, &query)).await
+    }
+
+    /// What there is to filter by.
+    pub async fn library_choices(&self) -> Result<Choices, Problem> {
+        self.read(library::choices).await
+    }
+
+    /// Everything about an item. None when it isn't in the library any more.
+    pub async fn item(&self, id: Id) -> Result<Option<ItemDetails>, Problem> {
+        self.read(move |core| library::item(core, &id)).await
+    }
+
+    /// Which files of these items aren't where they were. It looks at the disk, so ask only about
+    /// what's on the screen.
+    pub async fn look_for_files(&self, items: Vec<Id>) -> Result<Vec<MissingFile>, Problem> {
+        self.read(move |core| library::look_for_files(core, &items))
+            .await
+    }
+
+    /// Every tag, by name.
+    pub async fn tags(&self) -> Result<Vec<Tag>, Problem> {
+        self.read(library::tags).await
+    }
+
+    /// The few tags to show ready to tap where something is sent.
+    pub async fn quick_tags(&self) -> Result<Vec<Tag>, Problem> {
+        self.read(library::quick_tags).await
+    }
+
+    /// Tags that fit what was typed so far, the best first.
+    pub async fn suggest_tags(&self, typed: String) -> Result<Vec<Tag>, Problem> {
+        self.read(move |core| library::suggest_tags(core, &typed))
+            .await
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Core) -> Result<T> + Send + 'static,
+    ) -> Result<T, Problem> {
+        let core = self.core.clone();
+        match self.runtime.spawn_blocking(move || read(&core)).await {
+            Ok(result) => Ok(result.inspect_err(|error| {
+                tracing::warn!(err = %error.for_log(), "the library couldn't be read");
+            })?),
+            Err(_) => Err(closing()),
+        }
     }
 
     /// Follows what happens, starting with everything as it is now.
@@ -186,6 +253,10 @@ impl Events {
             }
         }
     }
+}
+
+fn closing() -> Problem {
+    Error::refused("Plop is closing, or ran into a mistake of its own.").into()
 }
 
 async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
@@ -265,6 +336,8 @@ async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
         C::Decline { transfer } => transfers::decline(core, transfer).await?,
         C::Retry { transfer } => transfers::retry(core, transfer)?,
         C::SetReceiveFolder { folder } => core.set_receive_folder(folder)?,
+        C::SetLibraryKeeps { days } => library::set_keeps(core, days)?,
+        _ => return Err(Error::refused("That isn't there yet.")),
     }
     Ok(Reply::Done)
 }
@@ -311,6 +384,7 @@ impl Core {
             sending: store.setting(account::SENDING)?.unwrap_or_default(),
             settings: Settings {
                 receive_folder: receive_folder.unwrap_or_else(|| options.receive_folder.clone()),
+                library_keeps: store.setting(LIBRARY_KEEPS)?,
             },
             database_problem: None,
         };
@@ -397,6 +471,22 @@ impl Core {
         self.view().snapshot.sending.clone()
     }
 
+    fn change_settings(&self, change: impl FnOnce(&mut Settings)) {
+        let mut settings = self.view().snapshot.settings.clone();
+        change(&mut settings);
+        self.emit(Event::Settings(settings));
+    }
+
+    pub fn library_keeps(&self) -> Option<u32> {
+        self.view().snapshot.settings.library_keeps
+    }
+
+    pub fn set_library_keeps(&self, days: Option<u32>) -> Result<()> {
+        self.store.set(LIBRARY_KEEPS, &days)?;
+        self.change_settings(|settings| settings.library_keeps = days);
+        Ok(())
+    }
+
     pub fn receive_folder(&self) -> PathBuf {
         self.view().snapshot.settings.receive_folder.clone()
     }
@@ -418,9 +508,7 @@ impl Core {
             ));
         }
         self.store.set(RECEIVE_FOLDER, &folder)?;
-        self.emit(Event::Settings(Settings {
-            receive_folder: folder,
-        }));
+        self.change_settings(|settings| settings.receive_folder = folder);
         if let Ok(session) = self.session() {
             session.transfers.hint_all();
         }

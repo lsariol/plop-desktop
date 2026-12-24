@@ -11,6 +11,8 @@ mod devices;
 mod engine;
 mod error;
 mod events;
+mod kinds;
+mod library;
 mod names;
 mod pairing;
 mod partial;
@@ -22,6 +24,7 @@ mod transfers;
 mod view;
 
 pub use engine::{Engine, Events, Options, Timing, remove_for_good};
+pub use kinds::{links, may_open};
 pub use plop_protocol::{Id, limits};
 pub use secrets::{MemorySecrets, SecretStore, WindowsSecrets};
 pub use send::check_readable;
