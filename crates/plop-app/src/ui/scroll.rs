@@ -16,6 +16,7 @@ pub struct Scroll {
     id: ElementId,
     content: Div,
     max_height: Option<Pixels>,
+    handle: Option<ScrollHandle>,
 }
 
 pub fn scroll(id: impl Into<ElementId>, content: Div) -> Scroll {
@@ -23,12 +24,19 @@ pub fn scroll(id: impl Into<ElementId>, content: Div) -> Scroll {
         id: id.into(),
         content,
         max_height: None,
+        handle: None,
     }
 }
 
 impl Scroll {
     pub fn max_height(mut self, height: Pixels) -> Self {
         self.max_height = Some(height);
+        self
+    }
+
+    /// Lets whoever has the handle scroll it too.
+    pub fn handle(mut self, handle: ScrollHandle) -> Self {
+        self.handle = Some(handle);
         self
     }
 }
@@ -43,7 +51,8 @@ struct Followed {
 impl RenderOnce for Scroll {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let state = window.use_keyed_state(self.id.clone(), cx, |_, _| Followed::default());
-        let handle = state.read(cx).handle.clone();
+        let handle = self.handle.clone();
+        let handle = handle.unwrap_or_else(|| state.read(cx).handle.clone());
         let follow = {
             let handle = handle.clone();
             move |_, window: &mut Window, cx: &mut App| {

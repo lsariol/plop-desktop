@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use gpui::{App, Global, Hsla, WindowAppearance, px, rgb};
+use gpui::{App, Global, Hsla, Rems, WindowAppearance, px, rems, rgb};
 use gpui_component::{Theme, ThemeMode};
 use plop_os::window::ContrastTheme;
 
@@ -26,16 +26,27 @@ impl Global for Forced {}
 
 pub trait Colors {
     fn colors(&self) -> Palette;
+    /// How much larger than usual the text is, 1 for Windows' usual size.
+    fn text_scale(&self) -> f32;
 }
 
 impl Colors for App {
     fn colors(&self) -> Palette {
         self.global::<Current>().0
     }
+
+    fn text_scale(&self) -> f32 {
+        f32::from(Theme::global(self).font_size) / 16.
+    }
 }
 
 pub fn color(value: u32) -> Hsla {
     rgb(value).into()
+}
+
+/// A length that grows with the text, for 16 pixels at Windows' usual text size.
+pub fn em(pixels: f32) -> Rems {
+    rems(pixels / 16.)
 }
 
 pub fn faint(value: u32, alpha: f32) -> Hsla {
@@ -90,6 +101,8 @@ pub fn in_contrast(theme: ContrastTheme) -> Palette {
         success: theme.text,
         warning: theme.text,
         error: theme.text,
+        // Contrast themes have no more colors, and a tag's name is what counts.
+        tags: [theme.text; 8],
     }
 }
 
@@ -187,7 +200,7 @@ mod tests {
                 for text in [p.text, p.muted, p.success, p.warning, p.error] {
                     assert!(contrast(text, on) >= 4.5, "{text:06X} on {on:06X}");
                 }
-                for shape in [p.accent, p.muted, p.primary] {
+                for shape in [p.accent, p.muted, p.primary].into_iter().chain(p.tags) {
                     assert!(contrast(shape, on) >= 3.0, "{shape:06X} on {on:06X}");
                 }
             }
