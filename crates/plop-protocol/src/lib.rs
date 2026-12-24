@@ -4,6 +4,7 @@
 mod codec;
 mod content;
 mod device;
+mod direct;
 mod encoding;
 mod pairing;
 mod transfer;
@@ -12,6 +13,7 @@ mod trust;
 pub use codec::{Codec, decode_piece, encode_piece};
 pub use content::{FileDigest, FileEntry, Manifest, Piece, Trailer, piece_hash};
 pub use device::{Identity, KeyStatement, device_id, prove_registration, verify_registration};
+pub use direct::{Attempt, sign_answer, sign_offer, verify_answer, verify_offer};
 pub use encoding::{Bytes, Fixed, Hash, Id, PublicKey, Signature, decode_b64, encode_b64, sha256};
 pub use pairing::{Nonce, PairingLink, PairingSecret, comparison_code, comparison_commitment};
 pub use transfer::{
