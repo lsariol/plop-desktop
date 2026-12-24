@@ -254,6 +254,9 @@ pub fn take(plop: &mut Plop, id: Id, offer: &Offer, cx: &mut Context<Plop>) {
             }
         }),
         Offer::TryAgain => plop.run_and_tell(Command::Retry { transfer: id }, cx),
+        Offer::Pause => plop.run_and_tell(Command::Pause { transfer: id }, cx),
+        Offer::Resume => plop.run_and_tell(Command::Resume { transfer: id }, cx),
+        Offer::Redirect => plop.ask_to_redirect(id, cx),
         Offer::Decline => plop.run_and_tell(Command::Decline { transfer: id }, cx),
         Offer::Cancel => plop.run_and_tell(Command::Cancel { transfer: id }, cx),
         Offer::SendAgain => plop.send_again(id, cx),
@@ -269,6 +272,9 @@ pub fn offer_words(offer: &Offer, card: &Card, files: usize) -> &'static str {
         }
         Offer::ShowInFolder => "Show in folder",
         Offer::TryAgain => "Try again",
+        Offer::Pause => "Pause",
+        Offer::Resume => "Resume",
+        Offer::Redirect => "Send to another device…",
         Offer::Decline => "Don't receive",
         Offer::Cancel => "Cancel",
         Offer::SendAgain => "Send again",

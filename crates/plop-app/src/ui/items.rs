@@ -304,6 +304,15 @@ impl Items {
                 self.check_selection(cx);
                 self.read_again(cx);
             }
+            News::Replaced { old, new } => {
+                self.selected.remove(old);
+                let is_here = |place: &Place| place.thing.id == *old;
+                if let Some(place) = self.current.filter(is_here)
+                    && let Some(thing) = self.transfer(new, cx).map(place_of)
+                {
+                    self.current = Some(Place { thing, ..place });
+                }
+            }
             News::Tags => {
                 if self.filter.keep_tags(&self.plop.read(cx).tags) {
                     self.look_anew(cx);

@@ -2,12 +2,14 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClickEvent, DismissEvent, Div, ElementId, Entity, Focusable as _, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce, ScrollHandle,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, img, px, svg,
+    AnyElement, App, ClickEvent, DismissEvent, Div, ElementId, Entity, Focusable as _,
+    FontFeatures, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, RenderOnce,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, img, px,
+    svg,
 };
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
@@ -81,6 +83,11 @@ pub fn soft(words: impl Into<SharedString>, cx: &App) -> Div {
 
 pub fn strong(words: impl Into<SharedString>) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(words.into())
+}
+
+/// Digits that are all equally wide, so a number that changes doesn't move what's beside it.
+pub fn steady_digits() -> FontFeatures {
+    FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
 /// A control with Plop's ring around it while it has the focus.
@@ -495,10 +502,10 @@ pub fn tone_look(tone: Tone, cx: &App) -> (&'static str, u32) {
 }
 
 /// One answer of several.
-pub fn choice(id: &'static str, words: &'static str) -> Radio {
+pub fn choice(id: impl Into<ElementId>, words: impl Into<SharedString>) -> Radio {
     // Room for the line around it while it has the focus.
     Radio::new(id)
-        .label(words)
+        .label(words.into())
         .ml(px(-6.))
         .px(px(6.))
         .py(px(4.))

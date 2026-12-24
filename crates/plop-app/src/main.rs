@@ -12,6 +12,7 @@ mod health;
 mod library;
 mod notices;
 mod outbox;
+mod pace;
 mod palette;
 mod preferences;
 mod present;

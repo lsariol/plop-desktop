@@ -20,8 +20,8 @@ use gpui::{
 use gpui_component::Root;
 use jiff::Timestamp;
 use plop_core::{
-    Account, Command, Connection, Direction, Event, Id, LibraryChange, Notice, Problem, Reply,
-    Snapshot, Tag, Transfer,
+    Account, Command, Connection, Direction, Event, Id, LibraryChange, Notice, Problem,
+    ProblemKind, Reply, Snapshot, Tag, Transfer,
 };
 use plop_os::hotkey::Hotkey;
 use plop_os::startup::Startup;
@@ -76,6 +76,11 @@ pub enum News {
     /// The engine started, or another account is signed in.
     Everything,
     Library(LibraryChange),
+    /// Something on its way goes on as another transfer, in the same place.
+    Replaced {
+        old: Id,
+        new: Id,
+    },
     /// `Plop::tags` are new.
     Tags,
 }
@@ -103,6 +108,11 @@ pub enum Asking {
     Install,
     SignOut,
     ChangePassword,
+    /// Which other device gets something nobody received yet.
+    Redirect {
+        transfer: Id,
+        to: Option<Id>,
+    },
     /// Another name for a device.
     Rename(Id),
     Remove(Removal),
@@ -407,6 +417,57 @@ impl Plop {
         cx.notify();
     }
 
+    /// Asks which other device gets it, and suggests the only one there is.
+    pub fn ask_to_redirect(&mut self, transfer: Id, cx: &mut Context<Self>) {
+        let Some((sent, snapshot)) = self.on_way(&transfer) else {
+            return;
+        };
+        let others: Vec<_> = present::other_devices(sent, snapshot).collect();
+        let to = match others[..] {
+            [only] => Some(only.id),
+            _ => None,
+        };
+        self.message = None;
+        self.ask(Some(Asking::Redirect { transfer, to }), cx);
+    }
+
+    /// Something that isn't over, and everything else that's known.
+    pub fn on_way(&self, transfer: &Id) -> Option<(&Transfer, &Snapshot)> {
+        let snapshot = self.snapshot.as_ref()?;
+        let mut transfers = snapshot.transfers.iter();
+        let found = transfers.find(|t| t.id == *transfer && !t.state.is_finished());
+        found.map(|transfer| (transfer, snapshot))
+    }
+
+    /// Sends something to another device instead, and tells where it goes now.
+    pub fn redirect(&mut self, transfer: Id, to: Id, cx: &mut Context<Self>) {
+        let Some((sent, snapshot)) = self.on_way(&transfer) else {
+            self.ask(None, cx);
+            return self.tell(Tone::Calm, "It isn't on its way any more.", cx);
+        };
+        let first = present::peer_name(sent);
+        let name = present::short_device_name(snapshot, &to);
+        let work = move |plop: &Self, _: &App| {
+            let answer = plop.run(Command::Redirect { transfer, to });
+            async move {
+                match answer.await {
+                    Ok(Reply::Sending(_)) => Ok((Tone::Good, format!("It goes to {name} now."))),
+                    Ok(_) => {
+                        let words = format!("It goes to {name} once this PC is connected again.");
+                        Ok((Tone::Calm, words))
+                    }
+                    Err(problem) if problem.kind == ProblemKind::Delivered => {
+                        let words =
+                            format!("{first} received it already, so it didn't go to {name}.");
+                        Ok((Tone::Calm, words))
+                    }
+                    Err(problem) => Err(problem),
+                }
+            }
+        };
+        self.go_ahead("Sending it to the other device…", work, cx);
+    }
+
     /// Does what helps against the connection that's missing.
     pub fn reconnect(&mut self, cx: &mut Context<Self>) {
         let too_old = |s: &Snapshot| s.connection == Connection::TooOld;
@@ -464,9 +525,22 @@ impl Plop {
         if self.quick.is_some() && self.stage() != Stage::Main {
             self.close_quick_send(cx);
         }
+        let is_in_sight = match &event {
+            Event::Progress(progress) => self.shows_progress_of(&progress.transfer),
+            _ => true,
+        };
         match event {
             Event::Everything(_) => self.spread(News::Everything, cx),
             Event::Library(change) => self.spread(News::Library(change), cx),
+            Event::Replaced { old, new } => {
+                let new = new.id;
+                if let Some(Asking::Redirect { transfer, .. }) = &mut self.asking
+                    && *transfer == old
+                {
+                    *transfer = new;
+                }
+                cx.emit(News::Replaced { old, new });
+            }
             Event::Tags => self.spread(News::Tags, cx),
             Event::Notice(notice) => self.notice(&notice, cx),
             Event::Invite(None) if ran_out => self.renew_invite(cx),
@@ -478,7 +552,16 @@ impl Plop {
         self.remember_server(cx);
         self.look_for_alarms(cx);
         self.refresh_tray();
-        cx.notify();
+        // Numbers that move twice a second would draw a page again that doesn't show them.
+        if is_in_sight {
+            cx.notify();
+        }
+    }
+
+    fn shows_progress_of(&self, transfer: &Id) -> bool {
+        let mut transfers = self.snapshot.iter().flat_map(|s| &s.transfers);
+        let found = transfers.find(|t| t.id == *transfer);
+        self.window.is_some() && found.is_some_and(|t| page_of(t.direction) == self.page)
     }
 
     /// Signing in again starts with the server used before.
@@ -1694,6 +1777,106 @@ pub(crate) mod tests {
     impl Drop for Trial {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+
+    fn progress(transfer: &Transfer) -> Event {
+        Event::Progress(Box::new(plop_core::Progress {
+            transfer: transfer.id,
+            stage: Some(plop_core::Stage::Moving),
+            done_bytes: 7,
+            files: vec![7],
+            bytes_per_second: Some(5),
+            seconds_left: Some(1),
+            saved_bytes: 0,
+            retries: 0,
+            route: None,
+        }))
+    }
+
+    #[gpui::test]
+    fn numbers_that_move_draw_only_the_page_that_shows_them(cx: &mut TestAppContext) {
+        let trial = Trial::new("progress", cx);
+        let mut moving = arrived(1, None, &["a.mp4"]);
+        moving.state = plop_core::TransferState::Receiving;
+        trial
+            .tell
+            .unbounded_send(everything(vec![moving.clone()]))
+            .unwrap();
+        cx.run_until_parked();
+        let drawn = Rc::new(Cell::new(0));
+        let _watching = cx.update(|cx| {
+            let drawn = drawn.clone();
+            cx.observe(&trial.plop, move |_, _| drawn.set(drawn.get() + 1))
+        });
+        let tell = |cx: &mut TestAppContext| {
+            drawn.set(0);
+            trial.tell.unbounded_send(progress(&moving)).unwrap();
+            cx.run_until_parked();
+            drawn.get()
+        };
+        assert_eq!(tell(cx), 0, "there's no window");
+        let done = |plop: &Plop| plop.snapshot.as_ref().unwrap().transfers[0].done_bytes;
+        assert_eq!(trial.plop.read_with(cx, |plop, _| done(plop)), 7);
+        trial.show_windows(cx);
+        cx.run_until_parked();
+        assert_eq!(tell(cx), 1);
+        trial
+            .plop
+            .update(cx, |plop, cx| plop.go_to(Page::Settings, cx));
+        cx.run_until_parked();
+        assert_eq!(tell(cx), 0, "Settings shows none of it");
+    }
+
+    #[gpui::test]
+    fn sending_to_another_device_tells_where_it_goes(cx: &mut TestAppContext) {
+        struct Answers(Result<Reply, ProblemKind>);
+        impl Engine for Answers {
+            fn run(&self, command: Command) -> Answer {
+                assert!(matches!(command, Command::Redirect { .. }));
+                let message = "Sending: it was received already.".to_owned();
+                let answer = self.0.clone();
+                let answer = answer.map_err(|kind| Problem { kind, message });
+                async move { answer }.boxed()
+            }
+        }
+        let trial = Trial::new("redirect", cx);
+        let mut waiting = arrived(1, Some("hi"), &[]);
+        waiting.direction = Direction::Outgoing;
+        waiting.state = plop_core::TransferState::Sent;
+        waiting.peer = id(2);
+        let Event::Everything(mut snapshot) = everything(vec![waiting]) else {
+            unreachable!();
+        };
+        snapshot.devices.push(present::tests::device(3, "Tablet"));
+        trial
+            .tell
+            .unbounded_send(Event::Everything(snapshot))
+            .unwrap();
+        cx.run_until_parked();
+        for (answer, words) in [
+            (Ok(Reply::Sending(id(9))), "It goes to Tablet now."),
+            (
+                Ok(Reply::Done),
+                "It goes to Tablet once this PC is connected again.",
+            ),
+            (
+                Err(ProblemKind::Delivered),
+                "iPhone received it already, so it didn't go to Tablet.",
+            ),
+        ] {
+            trial.plop.update(cx, |plop, cx| {
+                plop.engine = Some(Rc::new(Answers(answer)));
+                plop.ask_to_redirect(id(1), cx);
+                // The only other one is chosen already.
+                let (transfer, to) = (id(1), Some(id(3)));
+                assert_eq!(plop.asking, Some(Asking::Redirect { transfer, to }));
+                plop.redirect(id(1), id(3), cx);
+                assert_eq!(plop.asking, None);
+            });
+            cx.run_until_parked();
+            let told = trial.plop.read_with(cx, |plop, _| plop.message.clone());
+            assert_eq!(told.unwrap().1, words);
         }
     }
 

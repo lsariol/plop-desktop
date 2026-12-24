@@ -14,7 +14,7 @@ use gpui::{
     TestAppContext, VisualTestContext, Window, WindowOptions, point, px,
 };
 use gpui_component::Root;
-use plop_core::{Command, Id, Reply};
+use plop_core::{Command, Id, Reply, Stage, Transfer};
 use plop_os::window::ContrastTheme;
 
 use super::{Assets, QuickSend, Shell, Tags};
@@ -32,6 +32,11 @@ const SMALLEST: Size<Pixels> = Size {
     height: px(480.),
 };
 
+const ROOMY: Size<Pixels> = Size {
+    width: px(1300.),
+    height: px(2400.),
+};
+
 const USUAL: Size<Pixels> = Size {
     width: px(900.),
     height: px(660.),
@@ -47,7 +52,7 @@ const TALL: [&str; 6] = [
     "sent-long",
 ];
 
-const PAGES: [&str; 64] = [
+const PAGES: [&str; 72] = [
     "welcome",
     "expired",
     "removed",
@@ -79,6 +84,8 @@ const PAGES: [&str; 64] = [
     "settings-old-server",
     "defaults",
     "shortcut",
+    "shortcut-f-key",
+    "limits",
     "send",
     "send-full",
     "send-many",
@@ -92,6 +99,8 @@ const PAGES: [&str; 64] = [
     "send-long",
     "sent",
     "sent-list",
+    "on-the-way",
+    "on-the-way-list",
     "sent-over",
     "sent-long",
     "sent-long-list",
@@ -110,6 +119,10 @@ const PAGES: [&str; 64] = [
     "details-moving",
     "details-sent",
     "details-stuck",
+    "details-went",
+    "details-paused",
+    "details-waiting",
+    "details-transfer",
     "tags",
     "tags-none",
 ];
@@ -127,7 +140,7 @@ const QUICK: [&str; 9] = [
     "quick-long",
 ];
 
-const QUESTIONS: [&str; 23] = [
+const QUESTIONS: [&str; 25] = [
     "remove",
     "remove-phone",
     "remove-both",
@@ -151,6 +164,8 @@ const QUESTIONS: [&str; 23] = [
     "tag-rename",
     "tag-merge",
     "tag-delete",
+    "redirect",
+    "redirect-one",
 ];
 
 pub(super) fn start(cx: &mut App) -> Entity<Plop> {
@@ -565,7 +580,7 @@ enum Act {
 /// A scene, the window's size, the keys pressed in it and the picture's name.
 type InLibrary = (&'static str, (f32, f32), &'static str, &'static str);
 
-const LIBRARY: [InLibrary; 54] = [
+const LIBRARY: [InLibrary; 65] = [
     ("received", (900., 1000.), "", "received-tiles"),
     ("received", (900., 1000.), "end", "received-tiles-end"),
     ("received", (640., 900.), "", "received-tiles-narrow"),
@@ -674,14 +689,35 @@ const LIBRARY: [InLibrary; 54] = [
     ("forget-sent", (900., 660.), "", "ask-forget-sent"),
     ("keeps", (900., 660.), "", "ask-keeps"),
     ("tag-merge", (900., 660.), "", "ask-tag-merge"),
-    ("settings", (900., 1500.), "", "settings"),
+    ("settings", (900., 1900.), "", "settings"),
+    ("limits", (900., 1900.), "", "settings-limits"),
+    (
+        "shortcut-f-key",
+        (900., 660.),
+        "",
+        "settings-shortcut-f-key",
+    ),
+    ("on-the-way", (900., 860.), "", "way-tiles"),
+    ("on-the-way-list", (900., 760.), "", "way-list"),
+    ("on-the-way", (900., 860.), "right menu", "way-menu"),
+    ("details-paused", (1300., 900.), "", "way-details-paused"),
+    ("details-waiting", (900., 800.), "", "way-details-waiting"),
+    ("details-transfer", (1300., 900.), "", "way-details-full"),
+    (
+        "details-transfer",
+        (900., 1500.),
+        "",
+        "way-details-full-narrow",
+    ),
+    ("details-went", (1300., 1000.), "", "way-details-over"),
+    ("redirect", (900., 660.), "", "ask-redirect"),
 ];
 
 /// The same with the text enlarged in Windows: the scene, the window's size, the keys, how much
 /// and the picture's name.
 type Enlarged = (&'static str, (f32, f32), &'static str, f32, &'static str);
 
-const ENLARGED: [Enlarged; 10] = [
+const ENLARGED: [Enlarged; 14] = [
     ("received", (900., 900.), "", 1.5, "large-text-tiles"),
     ("received", (900., 900.), "", 2.25, "largest-text-tiles"),
     ("received", (640., 480.), "", 2.25, "largest-text-smallest"),
@@ -704,6 +740,22 @@ const ENLARGED: [Enlarged; 10] = [
     ("tags", (900., 900.), "tab*8 enter", 2., "large-text-tags"),
     ("delete-many", (640., 480.), "", 2.25, "largest-text-ask"),
     ("settings", (900., 900.), "", 2., "large-text-settings"),
+    ("on-the-way", (900., 1100.), "", 2., "large-text-way-tiles"),
+    (
+        "on-the-way-list",
+        (900., 900.),
+        "",
+        2.,
+        "large-text-way-list",
+    ),
+    (
+        "details-transfer",
+        (1300., 1300.),
+        "",
+        2.,
+        "large-text-way-details",
+    ),
+    ("redirect", (640., 480.), "", 2.25, "largest-text-redirect"),
 ];
 
 const ACTS: [(&str, Act); 6] = [
@@ -1001,4 +1053,110 @@ fn back_is_in_sight_however_far_the_rest_is_scrolled(cx: &mut TestAppContext) {
             assert!(cx.debug_bounds("details").is_none());
         });
     }
+}
+
+/// The newest thing that's on its way to a device.
+fn sending(plop: &Entity<Plop>, peer: &str, cx: &mut VisualTestContext) -> Option<Transfer> {
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    plop.read_with(cx, |plop, _| {
+        let mut transfers = plop.snapshot.as_ref().unwrap().transfers.iter();
+        let found = transfers.find(|t| t.peer_name == peer && !t.state.is_finished());
+        found.cloned()
+    })
+}
+
+#[gpui::test]
+fn a_transfer_is_paused_and_goes_on_with_the_same_button(cx: &mut TestAppContext) {
+    draw("details-transfer", USUAL, cx, |plop, cx| {
+        let stage = |cx: &mut VisualTestContext| sending(plop, "iPhone", cx).unwrap().stage;
+        assert_eq!(stage(cx), Some(Stage::Moving));
+        // Past "Back" and the arrows.
+        press("tab tab tab tab enter", cx);
+        assert_eq!(stage(cx), Some(Stage::Paused));
+        press("enter", cx);
+        assert_eq!(stage(cx), Some(Stage::Moving));
+    });
+}
+
+#[gpui::test]
+fn what_is_open_stays_open_when_it_goes_to_another_device(cx: &mut TestAppContext) {
+    draw("details-waiting", USUAL, cx, |plop, cx| {
+        let before = sending(plop, "Kitchen laptop", cx).unwrap();
+        press("tab tab tab tab enter", cx);
+        let asking = plop.read_with(cx, |plop, _| plop.asking.clone());
+        let transfer = before.id;
+        assert_eq!(asking, Some(Asking::Redirect { transfer, to: None }));
+        // The first of two devices, and past "Cancel".
+        press("tab space tab tab tab enter", cx);
+        assert!(sending(plop, "Kitchen laptop", cx).is_none());
+        let went = plop.read_with(cx, |plop, _| {
+            assert_eq!(plop.asking, None);
+            let (tone, words) = plop.message.clone().expect("it's told");
+            assert_eq!(tone, crate::present::Tone::Good);
+            assert!(words.starts_with("It goes to "), "{words}");
+            plop.in_sight
+        });
+        let InSight::Thing(shown) = went else {
+            panic!("the details are still open: {went:?}");
+        };
+        assert_ne!(shown, before.id);
+        assert!(cx.debug_bounds("details").is_some());
+    });
+}
+
+#[gpui::test]
+fn nothing_moves_when_the_numbers_do(cx: &mut TestAppContext) {
+    for text in [1., 2.25] {
+        cx.update(|cx| cx.set_global(theme::Forced(LIGHT, text)));
+        draw("details-transfer", ROOMY, cx, |plop, cx| {
+            let places = |cx: &mut VisualTestContext| {
+                cx.run_until_parked();
+                ["pace", "transfer details"].map(|name| cx.debug_bounds(name).unwrap())
+            };
+            let first = places(cx);
+            for (done, rate, left) in [
+                (0, None, None),
+                (900_000, Some(4_000), Some(80_000)),
+                (99_000_000, Some(9_900_000), Some(3)),
+                (915_000_000, Some(1_100_000_000), Some(700)),
+            ] {
+                plop.update(cx, |plop, cx| {
+                    let transfers = &mut plop.snapshot.as_mut().unwrap().transfers;
+                    let moving = transfers.iter_mut().find(|t| t.files.len() > 1).unwrap();
+                    moving.done_bytes = done;
+                    (moving.bytes_per_second, moving.seconds_left) = (rate, left);
+                    cx.notify();
+                });
+                assert_eq!(places(cx), first, "{done} at {text}");
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn limits_and_direct_connections_are_set_in_settings(cx: &mut TestAppContext) {
+    draw("limits", USUAL, cx, |plop, cx| {
+        let settings = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(200));
+            cx.run_until_parked();
+            plop.read_with(cx, |plop, _| {
+                plop.snapshot.as_ref().unwrap().settings.clone()
+            })
+        };
+        let before = settings(cx);
+        assert_eq!(
+            (before.limits.up, before.limits.down),
+            (Some(5 << 20), None)
+        );
+        let shell = shell(cx);
+        cx.update(|window, cx| shell.read(cx).focus.clone().focus(window, cx));
+        // The pages at the side, then every control above.
+        press(&["tab"; 15].join(" "), cx);
+        press("enter down down enter", cx);
+        let limited = settings(cx).limits;
+        assert_eq!((limited.up, limited.down), (Some(5 << 20), Some(1 << 20)));
+        press("tab space", cx);
+        assert!(settings(cx).direct);
+    });
 }

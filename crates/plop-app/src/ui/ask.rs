@@ -12,7 +12,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::radio::RadioGroup;
 use gpui_component::{FocusableExt as _, WindowExt as _, h_flex, v_flex};
-use plop_core::{Command, Connection, Private, Problem, ProblemKind, TagChange};
+use plop_core::{Command, Connection, Id, Private, Problem, ProblemKind, TagChange};
 
 use super::scroll::{reach, scroll, scroll_by_key};
 use super::widgets::{
@@ -314,6 +314,55 @@ impl Ask {
             };
             plop.go_ahead(meanwhile, work, cx);
         });
+    }
+
+    fn redirect(&mut self, cx: &mut Context<Self>) {
+        let Some(Asking::Redirect { transfer, to }) = self.plop.read(cx).asking else {
+            return;
+        };
+        let Some(to) = to else {
+            self.error = Some("Choose a device first.".into());
+            return cx.notify();
+        };
+        self.plop
+            .update(cx, |plop, cx| plop.redirect(transfer, to, cx));
+    }
+
+    /// The devices something could go to instead.
+    fn other_devices(&self, transfer: Id, chosen: Option<Id>, cx: &mut Context<Self>) -> Div {
+        let Some((sent, snapshot)) = self.plop.read(cx).on_way(&transfer) else {
+            return question("Send to another device", "This isn't on its way any more.");
+        };
+        let words = format!(
+            "{} hasn't received this yet. It's canceled there, and goes to the device you choose.",
+            present::peer_name(sent)
+        );
+        let others: Vec<(Id, String, &'static str)> = present::other_devices(sent, snapshot)
+            .map(|device| {
+                let name = present::short_device_name(snapshot, &device.id);
+                (device.id, name, present::presence(device).1)
+            })
+            .collect();
+        let ids: Vec<Id> = others.iter().map(|(id, ..)| *id).collect();
+        let place = |id| ids.iter().position(|known| *known == id);
+        let group = RadioGroup::vertical("other devices")
+            .children(others.iter().map(|(id, name, presence)| {
+                choice_button(SharedString::from(format!("to {id}")), name.clone())
+                    .accessibility_label(format!("{name}, {presence}"))
+                    .child(soft(*presence, cx))
+            }))
+            .selected_index(chosen.and_then(place))
+            .on_change(cx.listener(move |this, chosen: &usize, _, cx| {
+                this.error = None;
+                let to = ids.get(*chosen).copied();
+                this.plop.update(cx, |plop, cx| {
+                    if let Some(Asking::Redirect { to: chosen, .. }) = &mut plop.asking {
+                        *chosen = to;
+                    }
+                    cx.notify();
+                });
+            }));
+        question("Send to another device", words).child(reach("other devices", group))
     }
 
     /// The question about the library or a tag: its title, what happens, and the word to agree.
@@ -638,6 +687,11 @@ impl Render for Ask {
         if let Some((title, words, go)) = self.about_things(cx) {
             let buttons = self.buttons("Cancel", go, Self::go_ahead, cx);
             return self.whole(question(title, words), buttons, window, cx);
+        }
+        if let Some(Asking::Redirect { transfer, to }) = self.plop.read(cx).asking {
+            let content = self.other_devices(transfer, to, cx);
+            let buttons = self.buttons("Cancel", "Send there", Self::redirect, cx);
+            return self.whole(content, buttons, window, cx);
         }
         let (content, buttons) = match &self.plop.read(cx).asking {
             Some(Asking::Quit) => (

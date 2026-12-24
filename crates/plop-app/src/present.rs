@@ -10,6 +10,7 @@ use plop_core::{
 
 use jiff::tz::TimeZone;
 
+use crate::pace;
 use crate::text::{count, list, plain, shorten, show, size, until};
 
 /// Lines and characters of a message in the library.
@@ -69,6 +70,10 @@ pub enum Offer {
     Copy(Part),
     ShowInFolder,
     TryAgain,
+    Pause,
+    Resume,
+    /// To another device, before anybody received it.
+    Redirect,
     Decline,
     Cancel,
     SendAgain,
@@ -92,6 +97,10 @@ pub struct Card {
     pub why: Option<String>,
     /// From 0 to 1 while it moves.
     pub progress: Option<f32>,
+    /// `12 MB/s` and `3 min left`, while it moves and once they mean something.
+    pub rate: Option<String>,
+    pub time_left: Option<String>,
+    pub is_paused: bool,
     pub offers: Vec<Offer>,
 }
 
@@ -118,14 +127,15 @@ pub fn sent_card(
 ) -> Card {
     let mut card = card(transfer, is_alone);
     let can_repeat = can_send_again(transfer, snapshot, pasted);
-    card.offers = sent_offers(transfer, can_repeat, pasted.folder);
+    let has_others = other_devices(transfer, snapshot).next().is_some();
+    card.offers = sent_offers(transfer, can_repeat, has_others, pasted.folder);
     if matches!(
         transfer.state,
         TransferState::Expired | TransferState::Failed
     ) {
         card.why = Some(unsent_words(transfer, can_repeat));
     }
-    if transfer.state == TransferState::Sent && transfer.trouble.is_none() {
+    if transfer.state == TransferState::Sent && trouble(transfer).is_none() {
         card.why = Some(waiting_words(transfer, now, zone));
     }
     card
@@ -141,12 +151,55 @@ fn can_send_again(transfer: &Transfer, snapshot: &Snapshot, pasted: Pasted<'_>) 
         && files.all(|path| path.is_some_and(is_there))
 }
 
-fn sent_offers(transfer: &Transfer, can_repeat: bool, pasted: &Path) -> Vec<Offer> {
+/// Where something that's on its way could go instead.
+pub fn other_devices<'a>(
+    transfer: &Transfer,
+    snapshot: &'a Snapshot,
+) -> impl Iterator<Item = &'a Device> + use<'a> {
+    let peer = transfer.peer;
+    let devices = snapshot.devices.iter();
+    devices.filter(move |device| device.id != peer && device.is_destination())
+}
+
+/// What keeps a transfer from going on. While it's paused, nothing does.
+pub fn trouble(transfer: &Transfer) -> Option<&Trouble> {
+    let goes_on = !transfer.state.is_finished() && !is_paused(transfer);
+    transfer.trouble.as_ref().filter(|_| goes_on)
+}
+
+fn is_paused(transfer: &Transfer) -> bool {
+    transfer.stage == Some(plop_core::Stage::Paused)
+}
+
+/// Pausing, or going on. A message alone is too short for it, and once everything moved there's
+/// nothing left to hold.
+fn pausing(transfer: &Transfer) -> Option<Offer> {
+    let moves = matches!(
+        transfer.state,
+        TransferState::Sending | TransferState::Receiving
+    );
+    match transfer.stage {
+        Some(plop_core::Stage::Paused) => Some(Offer::Resume),
+        None | Some(plop_core::Stage::Finishing) => None,
+        Some(_) => (moves && transfer.total_bytes > 0).then_some(Offer::Pause),
+    }
+}
+
+fn sent_offers(
+    transfer: &Transfer,
+    can_repeat: bool,
+    has_others: bool,
+    pasted: &Path,
+) -> Vec<Offer> {
     let mut offers = Vec::new();
     let mut paths = transfer.files.iter().filter_map(|f| f.path.as_deref());
     if !transfer.state.is_finished() {
-        if transfer.trouble.as_ref().is_some_and(needs_person) {
+        if trouble(transfer).is_some_and(needs_person) {
             offers.push(Offer::TryAgain);
+        }
+        offers.extend(pausing(transfer));
+        if has_others {
+            offers.push(Offer::Redirect);
         }
         offers.push(Offer::Cancel);
     } else {
@@ -165,7 +218,7 @@ fn sent_offers(transfer: &Transfer, can_repeat: bool, pasted: &Path) -> Vec<Offe
 }
 
 /// The other device's name, short enough for a sentence.
-fn peer_name(transfer: &Transfer) -> String {
+pub fn peer_name(transfer: &Transfer) -> String {
     shorten(&plain(&transfer.peer_name), SHORT_NAME)
 }
 
@@ -190,9 +243,10 @@ fn card(transfer: &Transfer, is_alone: bool) -> Card {
     let arriving = !transfer.state.is_finished();
     let mut offers = Vec::new();
     if arriving {
-        if transfer.trouble.is_some() {
+        if trouble(transfer).is_some() {
             offers.push(Offer::TryAgain);
         }
+        offers.extend(pausing(transfer));
         offers.push(Offer::Decline);
     } else if transfer.state == TransferState::Delivered {
         if !transfer.files.is_empty() && transfer.folder.is_some() {
@@ -208,6 +262,7 @@ fn card(transfer: &Transfer, is_alone: bool) -> Card {
             offers.push(Offer::Copy(Part::Text));
         }
     }
+    let is_moving = arriving && transfer.stage == Some(plop_core::Stage::Moving);
     Card {
         id: transfer.id,
         peer: match transfer.direction {
@@ -220,6 +275,15 @@ fn card(transfer: &Transfer, is_alone: bool) -> Card {
         state: state(transfer),
         why: why(transfer),
         progress: (arriving && transfer.state != TransferState::Sent).then(|| fraction(transfer)),
+        rate: transfer
+            .bytes_per_second
+            .filter(|_| is_moving)
+            .map(pace::rate),
+        time_left: transfer
+            .seconds_left
+            .filter(|_| is_moving)
+            .map(pace::time_left),
+        is_paused: arriving && is_paused(transfer),
         offers,
     }
 }
@@ -232,9 +296,7 @@ fn fraction(transfer: &Transfer) -> f32 {
 }
 
 fn state(transfer: &Transfer) -> (Tone, String) {
-    if !transfer.state.is_finished()
-        && let Some(trouble) = &transfer.trouble
-    {
+    if let Some(trouble) = trouble(transfer) {
         let words = match trouble {
             Trouble::DiskFull { .. } => "Low storage",
             Trouble::FolderMissing { .. } => "Folder missing",
@@ -246,6 +308,10 @@ fn state(transfer: &Transfer) -> (Tone, String) {
             _ => return (Tone::Calm, "Waiting".to_owned()),
         };
         return (Tone::Warning, words.to_owned());
+    }
+    let has_ended = transfer.state.is_finished();
+    if let Some(words) = transfer.stage.filter(|_| !has_ended).and_then(stage_words) {
+        return (Tone::Calm, words.to_owned());
     }
     let (tone, words) = match transfer.state {
         TransferState::Delivered => (Tone::Good, "Delivered"),
@@ -269,6 +335,19 @@ fn state(transfer: &Transfer) -> (Tone, String) {
     (tone, words.to_owned())
 }
 
+/// None for what's better said by how much has moved already.
+fn stage_words(stage: plop_core::Stage) -> Option<&'static str> {
+    use plop_core::Stage::*;
+    match stage {
+        Preparing => Some("Preparing"),
+        Waiting | WaitingForDevice => Some("Waiting"),
+        Connecting => Some("Connecting"),
+        Finishing => Some("Finishing"),
+        Paused => Some("Paused"),
+        Moving => None,
+    }
+}
+
 /// Never 100% before it's done.
 fn percent(transfer: &Transfer) -> String {
     format!("{:.0}%", (fraction(transfer) * 100.0).floor())
@@ -283,7 +362,21 @@ fn why(transfer: &Transfer) -> Option<String> {
         TransferState::Expired => Some("This waited too long. Send it again.".to_owned()),
         TransferState::Failed => Some(failure_words(transfer.reason.as_deref())),
         state if state.is_finished() => None,
-        _ => transfer.trouble.as_ref().map(trouble_words),
+        _ => match trouble(transfer) {
+            Some(trouble) => Some(trouble_words(trouble)),
+            None => waits_for(transfer),
+        },
+    }
+}
+
+/// What something waits for when nothing is wrong.
+fn waits_for(transfer: &Transfer) -> Option<String> {
+    match (transfer.stage?, transfer.direction) {
+        (plop_core::Stage::Waiting, _) => Some("Waits for its turn.".to_owned()),
+        (plop_core::Stage::WaitingForDevice, Direction::Incoming) => {
+            Some(format!("{} hasn't sent the rest yet.", peer_name(transfer)))
+        }
+        _ => None,
     }
 }
 
@@ -292,12 +385,13 @@ fn sent_why(transfer: &Transfer) -> Option<String> {
     match transfer.state {
         TransferState::Declined => Some(format!("{name} turned it down.")),
         state if state.is_finished() => None,
-        _ => match transfer.trouble.as_ref()? {
-            Trouble::FileMissing { path } => Some(format!(
+        _ => match trouble(transfer) {
+            Some(Trouble::FileMissing { path }) => Some(format!(
                 "{} isn't there any more. Put it back, or cancel this.",
                 file_name(path)
             )),
-            trouble => Some(trouble_words(trouble)),
+            Some(trouble) => Some(trouble_words(trouble)),
+            None => waits_for(transfer),
         },
     }
 }
@@ -474,11 +568,10 @@ pub fn standing(snapshot: &Snapshot, set_up: bool) -> Standing {
         return attention("can't save what arrives");
     }
     let is_stuck = |direction| {
-        snapshot.transfers.iter().any(|t| {
-            t.direction == direction
-                && !t.state.is_finished()
-                && t.trouble.as_ref().is_some_and(needs_person)
-        })
+        snapshot
+            .transfers
+            .iter()
+            .any(|t| t.direction == direction && trouble(t).is_some_and(needs_person))
     };
     if is_stuck(Direction::Incoming) {
         return attention("something can't arrive");
@@ -492,13 +585,14 @@ pub fn standing(snapshot: &Snapshot, set_up: bool) -> Standing {
     }
 }
 
-/// Whether quitting now would interrupt something. What's stuck doesn't count.
+/// Whether quitting now would interrupt something. What's stuck or paused doesn't count.
 pub fn is_transferring(snapshot: &Snapshot) -> bool {
     snapshot.transfers.iter().any(|t| {
         matches!(
             t.state,
             TransferState::Receiving | TransferState::Saving | TransferState::Sending
         ) && t.trouble.is_none()
+            && !is_paused(t)
     })
 }
 
@@ -810,6 +904,78 @@ pub mod tests {
         assert_eq!(shown.offers, [Offer::TryAgain, Offer::Decline]);
     }
 
+    #[test]
+    fn what_moves_says_how_fast_and_can_be_paused() {
+        use plop_core::Stage::*;
+        let mut transfer = arrived(1, None, &["film.mp4"]);
+        transfer.state = TransferState::Receiving;
+        transfer.done_bytes = 1024;
+        transfer.bytes_per_second = Some(12 << 20);
+        transfer.seconds_left = Some(170);
+        transfer.stage = Some(Moving);
+        let moving = card(&transfer, false);
+        assert_eq!(moving.state, (Tone::Calm, "50%".into()));
+        assert_eq!(moving.rate.as_deref(), Some("12 MB/s"));
+        assert_eq!(moving.time_left.as_deref(), Some("3 min left"));
+        assert_eq!(moving.offers, [Offer::Pause, Offer::Decline]);
+
+        for (stage, words) in [
+            (Preparing, "Preparing"),
+            (Waiting, "Waiting"),
+            (Connecting, "Connecting"),
+            (Finishing, "Finishing"),
+            (WaitingForDevice, "Waiting"),
+            (Paused, "Paused"),
+        ] {
+            transfer.stage = Some(stage);
+            let shown = card(&transfer, false);
+            assert_eq!(shown.state, (Tone::Calm, words.into()));
+            assert_eq!((shown.rate, shown.time_left), (None, None), "{words}");
+            assert_eq!(shown.progress, Some(0.5), "{words}");
+        }
+        // Whatever was wrong before it was paused.
+        transfer.trouble = Some(Trouble::DiskFull { needed: 0, free: 0 });
+        let paused = card(&transfer, false);
+        assert_eq!((paused.state.1.as_str(), paused.why), ("Paused", None));
+        assert_eq!(paused.offers, [Offer::Resume, Offer::Decline]);
+        assert!(paused.is_paused);
+
+        // Everything is here already, and a message is there at once.
+        transfer.trouble = None;
+        transfer.stage = Some(Finishing);
+        assert_eq!(card(&transfer, false).offers, [Offer::Decline]);
+        (transfer.stage, transfer.total_bytes) = (Some(Moving), 0);
+        assert_eq!(card(&transfer, false).offers, [Offer::Decline]);
+    }
+
+    #[test]
+    fn what_nobody_received_can_go_to_another_device() {
+        let mut snapshot = ready();
+        let shown = |transfer: &Transfer, snapshot: &Snapshot| {
+            let pasted = Pasted {
+                folder: Path::new(r"C:\Plop\pasted"),
+                kept: &HashSet::new(),
+            };
+            sent_card(transfer, snapshot, false, pasted, 0, &TimeZone::UTC).offers
+        };
+        let mut waiting = outgoing(1, TransferState::Sent);
+        waiting.stage = Some(plop_core::Stage::WaitingForDevice);
+        let only_one = shown(&waiting, &snapshot);
+        assert_eq!(only_one, [Offer::Cancel, Offer::ShowInFolder]);
+        snapshot.devices.push(device(3, "Tablet"));
+        let two = [Offer::Redirect, Offer::Cancel, Offer::ShowInFolder];
+        assert_eq!(shown(&waiting, &snapshot), two);
+        waiting.state = TransferState::Sending;
+        waiting.stage = Some(plop_core::Stage::Moving);
+        assert_eq!(
+            shown(&waiting, &snapshot)[..2],
+            [Offer::Pause, Offer::Redirect]
+        );
+        waiting.state = TransferState::Delivered;
+        waiting.stage = None;
+        assert!(!shown(&waiting, &snapshot).contains(&Offer::Redirect));
+    }
+
     fn outgoing(number: u8, state: TransferState) -> Transfer {
         let mut transfer = arrived(number, None, &["a.jpg"]);
         transfer.direction = Direction::Outgoing;
@@ -946,6 +1112,9 @@ pub mod tests {
         snapshot.transfers[0].state = TransferState::Receiving;
         assert!(is_transferring(&snapshot));
         snapshot.transfers[0].trouble = Some(Trouble::Offline);
+        assert!(!is_transferring(&snapshot));
+        snapshot.transfers[0].trouble = None;
+        snapshot.transfers[0].stage = Some(plop_core::Stage::Paused);
         assert!(!is_transferring(&snapshot));
     }
 

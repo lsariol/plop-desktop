@@ -44,6 +44,8 @@ pub struct Preferences {
     pub quick_on_top: bool,
     /// For Received and Sent alike.
     pub view: View,
+    /// How a transfer goes or went is shown in full.
+    pub shows_transfer: bool,
 }
 
 /// The first of these that's free opens Quick Send until the person chooses another. Ctrl+Alt+P
@@ -62,6 +64,7 @@ impl Default for Preferences {
             shortcut: None,
             quick_on_top: true,
             view: View::default(),
+            shows_transfer: false,
         }
     }
 }
