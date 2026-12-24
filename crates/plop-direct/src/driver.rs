@@ -412,6 +412,11 @@ impl Driver {
 
     /// Does everything there is to do, then waits for the next thing to happen.
     async fn step(&mut self) -> Result<(), Error> {
+        let now = Instant::now();
+        if self.peer.poll_timeout().is_some_and(|due| due <= now) {
+            let done = self.peer.handle_timeout(now);
+            done.map_err(|_| Error::Broken)?;
+        }
         self.take_events()?;
         let full = self.take_messages()?;
         if self.channel_closed {
@@ -419,7 +424,6 @@ impl Driver {
         }
         self.send_packets().await;
 
-        let now = Instant::now();
         if self.leaving.is_some_and(|until| now >= until) || self.has_left() {
             return Err(Error::Ended);
         }
@@ -431,10 +435,6 @@ impl Driver {
             for (from, server, question) in self.stun.due(now) {
                 send(&self.sockets, from, server, &question).await;
             }
-        }
-        if self.peer.poll_timeout().is_some_and(|due| due <= now) {
-            let done = self.peer.handle_timeout(now);
-            done.map_err(|_| Error::Broken)?;
         }
 
         // A timer that's still due must not keep the task from everything else.
