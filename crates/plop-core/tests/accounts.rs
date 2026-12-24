@@ -1069,20 +1069,27 @@ async fn a_late_device_list_does_not_bring_a_device_back_online() {
     server.tell(&phone.desk, json!({"type": "devices"}));
     desk.until("the phone coming online", is_online).await;
 
-    server.judge(|request| match request {
-        "GET devices" => Verdict::AnswerLate(Duration::from_millis(400)),
+    let mut is_late = true;
+    server.judge(move |request| match request {
+        "GET devices" if std::mem::take(&mut is_late) => {
+            Verdict::AnswerLate(Duration::from_secs(3))
+        }
         _ => Verdict::Pass,
     });
     let asked = server.count("GET devices");
     server.tell(&phone.desk, json!({"type": "devices"}));
     until(|| server.count("GET devices") > asked).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     is_there.store(false, Ordering::SeqCst);
     let gone = json!({"type": "presence", "device_id": phone.id, "online": false});
     server.tell(&phone.desk, gone);
     desk.until("the phone going offline", |s| !is_online(s))
         .await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
+    // The late list was taken in before it asks again.
+    until(|| server.count("GET devices") > asked + 1).await;
+    desk.until("the phone staying offline", |s| !is_online(s))
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!is_online(&desk.snapshot()));
     assert_eq!(server.count("GET devices"), asked + 2);
 }

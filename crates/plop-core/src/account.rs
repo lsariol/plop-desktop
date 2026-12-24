@@ -143,9 +143,11 @@ impl Session {
             known.online.remove(&device);
         }
         devices::show(core, self, &known);
+        // Looked at before a list on its way can be taken in, since it may be older than this.
+        let is_refreshing = self.refreshing.try_lock().is_err();
         drop(known);
-        if self.refreshing.try_lock().is_err() {
-            self.work.devices(); // the list that's on its way may be older than this
+        if is_refreshing {
+            self.work.devices();
         }
     }
 
