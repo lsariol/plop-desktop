@@ -38,6 +38,7 @@ use crate::profile::Profile;
 use crate::quick::{Recording, Shortcut};
 use crate::removal::Removal;
 use crate::removing::Chosen;
+use crate::things::page_of;
 use crate::ui::Shell;
 use crate::updates::{self, Schedule, Update};
 use crate::{health, text, theme, tray};
@@ -79,6 +80,18 @@ pub enum News {
 }
 
 impl EventEmitter<News> for Plop {}
+
+/// What Received or Sent shows, as far as notifications have to know.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InSight {
+    /// The top of the whole list, where everything new appears.
+    Newest,
+    /// One thing by itself.
+    Thing(Id),
+    /// Some other part, or only what fits a search.
+    #[default]
+    Other,
+}
 
 /// A question in front of everything else.
 #[derive(Clone, Debug, PartialEq)]
@@ -125,6 +138,8 @@ pub struct Plop {
     pub tags: Vec<Tag>,
     /// What a click on a notification leads to, until its page shows it.
     pub wanted: Option<(Direction, Id)>,
+    /// On the page that's open, if it's Received or Sent.
+    pub in_sight: InSight,
     pub asking: Option<Asking>,
     /// Asked once the open question is closed.
     more_questions: VecDeque<Asking>,
@@ -182,6 +197,7 @@ impl Plop {
             copied: None,
             tags: Vec::new(),
             wanted: None,
+            in_sight: InSight::default(),
             asking: None,
             more_questions: VecDeque::new(),
             engine: None,
@@ -513,13 +529,19 @@ impl Plop {
             let _ = this.update(cx, |this, cx| {
                 this.gathering = false;
                 let lost = std::mem::take(&mut this.lost);
+                let lost_ids = |direction| {
+                    let lost = lost.iter().filter(|t| t.direction == direction);
+                    lost.map(|t| t.id).collect::<Vec<_>>()
+                };
+                let (from, to) = (Direction::Incoming, Direction::Outgoing);
                 let toasts = [
-                    (Page::Received, this.arrivals.toast()),
-                    (Page::Received, notices::lost(Direction::Incoming, &lost)),
-                    (Page::Sent, notices::lost(Direction::Outgoing, &lost)),
+                    (from, this.arrivals.ids(), this.arrivals.toast()),
+                    (from, lost_ids(from), notices::lost(from, &lost)),
+                    (to, lost_ids(to), notices::lost(to, &lost)),
                 ];
-                for (page, toast) in toasts {
-                    if let Some(toast) = toast.filter(|_| !this.is_looking_at(page, cx)) {
+                for (direction, things, toast) in toasts {
+                    let is_seen = this.is_looking_at_things(direction, &things, cx);
+                    if let Some(toast) = toast.filter(|_| !is_seen) {
                         this.show(toast);
                     }
                 }
@@ -557,6 +579,16 @@ impl Plop {
             && self.page == page
             && self.window.is_some()
             && cx.active_window() == self.window
+    }
+
+    /// The same for something in the library, which the page may not show although it's open.
+    fn is_looking_at_things(&self, direction: Direction, things: &[Id], cx: &App) -> bool {
+        self.is_looking_at(page_of(direction), cx)
+            && match self.in_sight {
+                InSight::Newest => true,
+                InSight::Thing(shown) => things == [shown],
+                InSight::Other => false,
+            }
     }
 
     pub(crate) fn show(&mut self, mut toast: Toast) {
@@ -810,6 +842,7 @@ impl Plop {
                 self.run_and_tell(Command::CancelInvite, cx);
             }
             self.page = page;
+            self.in_sight = InSight::Other;
             self.message = None;
             self.stop_recording(cx);
             if page == Page::Send {
@@ -1480,6 +1513,39 @@ pub(crate) mod tests {
         cx.executor().advance_clock(DOUBLE_CLICK);
         cx.run_until_parked();
         assert_eq!(click(cx), 4);
+    }
+
+    #[gpui::test]
+    fn a_notification_is_held_back_only_if_the_thing_shows(cx: &mut TestAppContext) {
+        let trial = Trial::new("in-sight", cx);
+        trial.show_windows(cx);
+        let transfers = vec![arrived(1, Some("hi"), &[]), arrived(2, Some("ho"), &[])];
+        trial.tell.unbounded_send(everything(transfers)).unwrap();
+        cx.run_until_parked();
+        let main = trial.plop.update(cx, |plop, _| plop.window.unwrap());
+        main.update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        for (in_sight, shown) in [
+            (InSight::Newest, 0),
+            (InSight::Thing(id(1)), 0),
+            (InSight::Thing(id(2)), 1),
+            (InSight::Other, 1),
+        ] {
+            cx.executor().advance_clock(Duration::from_secs(60));
+            trial.plop.update(cx, |plop, _| {
+                plop.in_sight = in_sight;
+                plop.shown.clear();
+                // Each arrival by itself.
+                plop.arrivals = Arrivals::default();
+            });
+            let arrived = Notice::Received { transfer: id(1) };
+            trial.tell.unbounded_send(Event::Notice(arrived)).unwrap();
+            cx.run_until_parked();
+            cx.executor().advance_clock(GATHER);
+            cx.run_until_parked();
+            let told = trial.plop.update(cx, |plop, _| plop.shown.len());
+            assert_eq!(told, shown, "{in_sight:?}");
+        }
     }
 
     #[gpui::test]

@@ -153,6 +153,10 @@ impl Details {
         details
     }
 
+    pub fn id(&self) -> Id {
+        self.id
+    }
+
     fn in_snapshot(&self, cx: &App) -> Option<Transfer> {
         let snapshot = self.plop.read(cx).snapshot.as_ref()?;
         snapshot.transfers.iter().find(|t| t.id == self.id).cloned()

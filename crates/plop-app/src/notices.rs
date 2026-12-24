@@ -320,6 +320,10 @@ impl Arrivals {
         self.waiting.push(transfer);
     }
 
+    pub fn ids(&self) -> Vec<Id> {
+        self.waiting.iter().map(|transfer| transfer.id).collect()
+    }
+
     /// The notification for them. It replaces the one from before the last arrival.
     pub fn toast(&self) -> Option<Toast> {
         match &self.waiting[..] {

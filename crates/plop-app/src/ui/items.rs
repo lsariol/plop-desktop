@@ -35,7 +35,7 @@ use super::shelf::{Placed, Row, Shelf, Step, TITLE};
 use super::tagging::Tagging;
 use super::tile::{self, Marks};
 use super::widgets::{FirstClick, big, logo, main_button, plain_button, soft, strong};
-use crate::app::{DOUBLE_CLICK, News, Page, Plop};
+use crate::app::{DOUBLE_CLICK, InSight, News, Page, Plop};
 use crate::library::catalog::{Catalog, Spot, cursor};
 use crate::library::filter::Filter;
 use crate::library::{self, Group, Thing, transfer_of};
@@ -1077,6 +1077,21 @@ impl Items {
 
     // Drawing
 
+    /// Says what shows, so a notification doesn't only repeat it.
+    fn tell_in_sight(&self, cx: &mut Context<Self>) {
+        let shown = match &self.details {
+            Some(details) => InSight::Thing(details.read(cx).id()),
+            None if self.filter.is_empty()
+                && self.view(cx) != View::Gallery
+                && self.top() < f32::from(self.scroll.bounds().size.height) / 4. =>
+            {
+                InSight::Newest
+            }
+            None => InSight::Other,
+        };
+        self.plop.update(cx, |plop, _| plop.in_sight = shown);
+    }
+
     /// What's in `rows`, with its place in the list. None for what wasn't read yet.
     fn things_in(&self, rows: &[Placed], cx: &App) -> Vec<(usize, Option<Thing>)> {
         let (now, zone) = (now(), TimeZone::system());
@@ -1365,6 +1380,7 @@ impl Render for Items {
         if self.named_on != Some(today()) {
             self.arrange(cx);
         }
+        self.tell_in_sight(cx);
         if let Some(details) = &self.details {
             let page = div().size_full().child(details.clone());
             return self.first_click.guard(page).into_any_element();
@@ -1980,6 +1996,27 @@ mod tests {
             assert_eq!(items.panel, None);
         });
         assert_eq!(selected(&items, cx), 1);
+    }
+
+    #[gpui::test]
+    fn plop_knows_what_the_person_looks_at(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("many", cx);
+        let cx = &mut cx;
+        let in_sight = |cx: &mut VisualTestContext| {
+            wait(cx);
+            items.read_with(cx, |items, cx| items.plop.read(cx).in_sight)
+        };
+        assert_eq!(in_sight(cx), InSight::Newest);
+        press("end", cx);
+        assert_eq!(in_sight(cx), InSight::Other);
+        press("home", cx);
+        assert_eq!(in_sight(cx), InSight::Newest);
+        toggle(&items, Part::Favorites, cx);
+        assert_eq!(in_sight(cx), InSight::Other);
+        toggle(&items, Part::Favorites, cx);
+        press("right enter", cx);
+        let second = items.read_with(cx, |items, _| items.id_of(1).unwrap());
+        assert_eq!(in_sight(cx), InSight::Thing(second));
     }
 
     #[gpui::test]
