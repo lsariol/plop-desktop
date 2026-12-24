@@ -151,7 +151,8 @@ impl Ask {
         self.plop.update(cx, |plop, cx| plop.ask(None, cx));
     }
 
-    /// Runs a command, then closes the question or says why it didn't work.
+    /// Runs a command, then closes the question or says why it didn't work. If someone closed it
+    /// meanwhile, that's told on the page instead.
     fn run(
         &mut self,
         command: Command,
@@ -159,43 +160,35 @@ impl Ask {
         failed: impl FnOnce(&mut Self, Problem, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let start = move |plop: &Plop, _: &App| {
-            let answer = plop.run(command);
-            async move { answer.await.map(|_| (Tone::Good, done.to_owned())) }
-        };
-        self.carry_out(start, failed, cx);
-    }
-
-    /// Does what `start` begins once, then closes the question and tells what came of it.
-    fn carry_out<F>(
-        &mut self,
-        start: impl FnOnce(&Plop, &App) -> F,
-        failed: impl FnOnce(&mut Self, Problem, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) where
-        F: Future<Output = Result<(Tone, String), Problem>> + 'static,
-    {
         if self.busy {
             return;
         }
         self.busy = true;
         self.error = None;
-        let answer = start(self.plop.read(cx), cx);
+        let plop = self.plop.clone();
+        let answer = plop.read(cx).run(command);
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                match answer {
-                    Ok((tone, words)) => {
-                        this.plop.update(cx, |plop, cx| plop.tell(tone, words, cx));
-                        this.close(cx);
+            cx.update(|cx| {
+                // It's gone once the question is closed.
+                match (answer, this.upgrade()) {
+                    (Ok(_), open) => {
+                        plop.update(cx, |plop, cx| plop.tell(Tone::Good, done, cx));
+                        if let Some(this) = open {
+                            this.update(cx, Self::close);
+                        }
                     }
-                    Err(problem) => {
+                    (Err(problem), Some(this)) => this.update(cx, |this, cx| {
+                        this.busy = false;
                         this.error = Some(present::problem_words(&problem));
                         failed(this, problem, cx);
+                        cx.notify();
+                    }),
+                    (Err(problem), None) => {
+                        let words = present::problem_words(&problem);
+                        plop.update(cx, |plop, cx| plop.tell(Tone::Bad, words, cx));
                     }
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -288,33 +281,39 @@ impl Ask {
         self.run(command, "The tag has a new name.", failed, cx);
     }
 
-    /// Runs what was asked about, when that's all there is to it.
+    /// Does what was asked about, when there's nothing to correct if it fails.
     fn go_ahead(&mut self, cx: &mut Context<Self>) {
-        let plop = self.plop.read(cx);
-        let (command, done) = match &plop.asking {
-            Some(Asking::Forget(chosen)) => {
-                let chosen = chosen.clone();
-                return self.carry_out(|plop, _| plop.forget(chosen), |_, _, _| {}, cx);
-            }
-            Some(Asking::Delete(chosen)) => {
-                let chosen = chosen.clone();
-                return self.carry_out(|plop, cx| plop.delete(chosen, cx), |_, _, _| {}, cx);
-            }
-            Some(Asking::Keeps(days)) => {
-                let days = Some(*days);
-                let done = "Plop keeps the list for that long from now on.";
-                (Command::SetLibraryKeeps { days }, done)
-            }
-            Some(Asking::MergeTag { tag, into }) => {
-                let (tag, into) = (*tag, *into);
-                (Command::MergeTags { tag, into }, "The tags were merged.")
-            }
-            Some(Asking::DeleteTag(tag)) => {
-                (Command::DeleteTag { tag: *tag }, "The tag was deleted.")
-            }
-            _ => return,
-        };
-        self.run(command, done, |_, _, _| {}, cx);
+        self.plop.update(cx, |plop, cx| {
+            let (command, meanwhile, done) = match plop.asking.clone() {
+                Some(Asking::Forget(chosen)) => {
+                    return plop.go_ahead("Removing…", |plop, _| plop.forget(chosen), cx);
+                }
+                Some(Asking::Delete(chosen)) => {
+                    return plop.go_ahead("Deleting…", |plop, cx| plop.delete(chosen, cx), cx);
+                }
+                Some(Asking::Keeps(days)) => (
+                    Command::SetLibraryKeeps { days: Some(days) },
+                    "Removing older things…",
+                    "Plop keeps the list for that long from now on.",
+                ),
+                Some(Asking::MergeTag { tag, into }) => (
+                    Command::MergeTags { tag, into },
+                    "Merging the tags…",
+                    "The tags were merged.",
+                ),
+                Some(Asking::DeleteTag(tag)) => (
+                    Command::DeleteTag { tag },
+                    "Deleting the tag…",
+                    "The tag was deleted.",
+                ),
+                _ => return,
+            };
+            let work = |plop: &Plop, _: &App| {
+                let answer = plop.run(command);
+                async move { answer.await.map(|_| (Tone::Good, done.to_owned())) }
+            };
+            plop.go_ahead(meanwhile, work, cx);
+        });
     }
 
     /// The question about the library or a tag: its title, what happens, and the word to agree.
@@ -404,6 +403,8 @@ impl Ask {
     ) -> impl IntoElement + use<> {
         // While something arrives, staying is the better answer.
         let asking = &self.plop.read(cx).asking;
+        // Closing it wouldn't stop what's being done.
+        let stay = if self.busy { "Close" } else { stay };
         let safest = matches!(asking, Some(Asking::Quit | Asking::Install));
         v_flex()
             .gap(px(14.))

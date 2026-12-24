@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::UnboundedReceiver;
+use futures::future::{self, Either};
 use futures::lock::Mutex;
 use futures::{FutureExt as _, StreamExt as _};
 use gpui::{
@@ -735,6 +736,36 @@ impl Plop {
             });
         })
         .detach();
+    }
+
+    /// Closes the question, does what it was about, and tells what came of it, however long it
+    /// takes and whatever is open by then. `meanwhile` is told if it isn't done at once.
+    pub fn go_ahead<F>(
+        &mut self,
+        meanwhile: &'static str,
+        start: impl FnOnce(&Self, &App) -> F,
+        cx: &mut Context<Self>,
+    ) where
+        F: Future<Output = Result<(Tone, String), Problem>> + 'static,
+    {
+        const A_MOMENT: Duration = Duration::from_millis(400);
+        self.message = None;
+        let work = start(self, cx).boxed_local();
+        let moment = cx.background_executor().timer(A_MOMENT);
+        cx.spawn(async move |this, cx| {
+            let done = match future::select(work, moment).await {
+                Either::Left((done, _)) => done,
+                Either::Right((_, work)) => {
+                    let _ = this.update(cx, |this, cx| this.tell(Tone::Calm, meanwhile, cx));
+                    work.await
+                }
+            };
+            let (tone, words) =
+                done.unwrap_or_else(|problem| (Tone::Bad, present::problem_words(&problem)));
+            let _ = this.update(cx, |this, cx| this.tell(tone, words, cx));
+        })
+        .detach();
+        self.ask(None, cx);
     }
 
     pub fn tell(&mut self, tone: Tone, words: impl Into<String>, cx: &mut Context<Self>) {
