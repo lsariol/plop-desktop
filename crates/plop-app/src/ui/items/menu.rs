@@ -32,24 +32,29 @@ impl Items {
         };
         self.go_to(index);
         let at = at.unwrap_or_else(|| self.place_for_menu(index));
-        let is_one_of_many = self.selected.len() > 1 && self.selected.contains(&id);
+        let is_many = self.selected.len() > 1 || self.selecting.is_some();
+        let is_one_of_many = is_many && self.selected.contains(&id);
+        let why_not = self.why_not().filter(|_| is_one_of_many);
         let entries = match is_one_of_many {
             true => self.entries_for_all(),
             false => self.entries_for(id, index, cx),
         };
         let this = cx.entity().downgrade();
         let menu = PopupMenu::build(window, cx, |menu, _, _| {
+            let menu = match why_not {
+                Some(why) => menu.label(why).separator(),
+                None => menu,
+            };
             entries.into_iter().fold(menu, |menu, entry| match entry {
                 None => menu.separator(),
                 Some((words, act)) => {
                     let this = this.clone();
                     let act = std::rc::Rc::new(act);
-                    menu.item(PopupMenuItem::new(words).on_click(
-                        move |_: &ClickEvent, window, cx| {
-                            let act = act.clone();
-                            let _ = this.update(cx, |this, cx| act(this, window, cx));
-                        },
-                    ))
+                    let item = PopupMenuItem::new(words).disabled(why_not.is_some());
+                    menu.item(item.on_click(move |_: &ClickEvent, window, cx| {
+                        let act = act.clone();
+                        let _ = this.update(cx, |this, cx| act(this, window, cx));
+                    }))
                 }
             })
         });
@@ -70,7 +75,7 @@ impl Items {
         cx.notify();
     }
 
-    fn entries_for(&self, id: Id, index: usize, cx: &Context<Self>) -> Vec<Entry> {
+    pub(super) fn entries_for(&self, id: Id, index: usize, cx: &Context<Self>) -> Vec<Entry> {
         let Some(item) = self.item(index, cx) else {
             return vec![];
         };
@@ -101,9 +106,12 @@ impl Items {
         let (favorite, read) = (item.favorite, item.read);
         entries.push(None);
         entries.push(entry("Tags…", move |this, window, cx| {
-            this.selected = [id].into();
-            this.anchor = Some(id);
-            this.tag_selected(window, cx);
+            let place = this.index_of(&id).and_then(|index| this.place_at(index));
+            if let Some(place) = place {
+                this.select(Some((place.thing, place.thing)), cx);
+                this.is_for_tags = true;
+                this.tag_selected(window, cx);
+            }
         }));
         let words = match favorite {
             true => "Remove from favorites",
@@ -136,28 +144,28 @@ impl Items {
     fn entries_for_all(&self) -> Vec<Entry> {
         let mut entries = vec![
             entry("Tags…", Self::tag_selected),
-            entry("Add to favorites", |this, _, cx| {
-                this.set_favorite(this.selected_ids(), true, cx);
+            for_all("Add to favorites", |this, chosen, cx| {
+                this.set_favorite(chosen, true, cx);
             }),
-            entry("Remove from favorites", |this, _, cx| {
-                this.set_favorite(this.selected_ids(), false, cx);
+            for_all("Remove from favorites", |this, chosen, cx| {
+                this.set_favorite(chosen, false, cx);
             }),
         ];
         if self.direction == Direction::Incoming {
-            entries.push(entry("Mark as seen", |this, _, cx| {
-                this.set_read(this.selected_ids(), true, cx);
+            entries.push(for_all("Mark as seen", |this, chosen, cx| {
+                this.set_read(chosen, true, cx);
             }));
-            entries.push(entry("Mark as new", |this, _, cx| {
-                this.set_read(this.selected_ids(), false, cx);
+            entries.push(for_all("Mark as new", |this, chosen, cx| {
+                this.set_read(chosen, false, cx);
             }));
         }
         entries.push(None);
-        entries.push(entry("Remove from the list…", |this, _, cx| {
-            this.ask(Asking::Forget(this.selected_ids()), cx);
+        entries.push(for_all("Remove from the list…", |this, chosen, cx| {
+            this.ask(Asking::Forget(chosen), cx);
         }));
         if self.direction == Direction::Incoming {
-            entries.push(entry("Delete files…", |this, _, cx| {
-                this.ask(Asking::DeleteFiles(this.selected_ids()), cx);
+            entries.push(for_all("Delete files…", |this, chosen, cx| {
+                this.ask(Asking::DeleteFiles(chosen), cx);
             }));
         }
         entries
@@ -174,8 +182,8 @@ impl Items {
     }
 
     pub(super) fn ask_to_remove_selected(&self, cx: &mut Context<Self>) {
-        if self.selecting.is_none() {
-            self.ask_to_remove_all(self.selected_ids(), cx);
+        if let Some(chosen) = self.chosen() {
+            self.ask_to_remove_all(chosen, cx);
         }
     }
 
@@ -208,6 +216,15 @@ fn entry(
     act: impl Fn(&mut Items, &mut Window, &mut Context<Items>) + 'static,
 ) -> Entry {
     Some((words, Box::new(act)))
+}
+
+/// Something to do with everything that's selected.
+fn for_all(words: &'static str, act: fn(&mut Items, Vec<Id>, &mut Context<Items>)) -> Entry {
+    entry(words, move |this, _, cx| {
+        if let Some(chosen) = this.chosen() {
+            act(this, chosen, cx);
+        }
+    })
 }
 
 /// Does what an offer says, with the whole thing.

@@ -1,5 +1,7 @@
 //! Puts tags on one thing or on several, and takes them off again.
 
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
@@ -9,7 +11,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{FocusableExt as _, h_flex, v_flex};
-use plop_core::{Command, Id, Item, Reply, Tag};
+use plop_core::{Command, Id, Reply, Tag};
 
 use super::scroll::reach;
 use super::widgets::{chip, removable, ringed, soft, status_line, tag_dot};
@@ -29,16 +31,18 @@ pub struct Worn {
 }
 
 /// The tags on several things, those on all of them first.
-pub fn worn_by<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<Worn> {
+pub fn worn_by<'a>(things: impl Iterator<Item = &'a [Id]>) -> Vec<Worn> {
     let mut counts: Vec<(Id, usize)> = Vec::new();
+    let mut places: HashMap<Id, usize> = HashMap::new();
     let mut all = 0;
-    for item in items {
+    for tags in things {
         all += 1;
-        for tag in &item.tags {
-            match counts.iter_mut().find(|(known, _)| known == tag) {
-                Some((_, count)) => *count += 1,
-                None => counts.push((*tag, 1)),
-            }
+        for tag in tags {
+            let place = *places.entry(*tag).or_insert_with(|| {
+                counts.push((*tag, 0));
+                counts.len() - 1
+            });
+            counts[place].1 += 1;
         }
     }
     let mut worn: Vec<Worn> = counts
@@ -54,7 +58,7 @@ pub fn worn_by<'a>(items: impl Iterator<Item = &'a Item>) -> Vec<Worn> {
 
 pub struct Tagging {
     plop: Entity<Plop>,
-    items: Vec<Id>,
+    items: Rc<[Id]>,
     worn: Vec<Worn>,
     typed: Entity<InputState>,
     /// The tags used most, or those that fit what's typed.
@@ -88,7 +92,7 @@ impl Tagging {
         ];
         let mut tagging = Self {
             plop,
-            items: Vec::new(),
+            items: Rc::default(),
             worn: Vec::new(),
             typed,
             offered: Vec::new(),
@@ -102,12 +106,13 @@ impl Tagging {
     }
 
     /// Says what it's about now.
-    pub fn show(&mut self, items: Vec<Id>, worn: Vec<Worn>, cx: &mut Context<Self>) {
-        if self.items != items || self.worn != worn {
-            if self.items != items {
+    pub fn show(&mut self, items: Rc<[Id]>, worn: &[Worn], cx: &mut Context<Self>) {
+        let is_same = Rc::ptr_eq(&self.items, &items) || self.items == items;
+        if !is_same || self.worn != worn {
+            if !is_same {
                 self.problem = None;
             }
-            (self.items, self.worn) = (items, worn);
+            (self.items, self.worn) = (items, worn.to_vec());
             cx.notify();
         }
     }
@@ -150,7 +155,7 @@ impl Tagging {
         self.is_busy = true;
         self.problem = None;
         let plop = self.plop.clone();
-        let items = self.items.clone();
+        let items = self.items.to_vec();
         let made = plop.read(cx).run(Command::CreateTag { name, color: None });
         cx.spawn_in(window, async move |this, cx| {
             let mut done = made.await;
@@ -181,7 +186,7 @@ impl Tagging {
     fn change(&mut self, add: Vec<Id>, remove: Vec<Id>, cx: &mut Context<Self>) {
         self.problem = None;
         let command = Command::SetTags {
-            items: self.items.clone(),
+            items: self.items.to_vec(),
             add,
             remove,
         };
@@ -292,18 +297,13 @@ impl Render for Tagging {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::item_of;
-    use crate::present::tests::{arrived, id};
+    use crate::present::tests::id;
 
     #[test]
     fn tags_on_everything_come_first() {
-        let item = |tags: &[u8]| {
-            let mut item = item_of(&arrived(1, Some("hi"), &[]));
-            item.tags = tags.iter().map(|tag| id(*tag)).collect();
-            item
-        };
-        let items = [item(&[1, 2]), item(&[2, 3]), item(&[2])];
-        let worn = worn_by(items.iter());
+        let tags = |tags: &[u8]| tags.iter().map(|tag| id(*tag)).collect::<Vec<_>>();
+        let things = [tags(&[1, 2]), tags(&[2, 3]), tags(&[2])];
+        let worn = worn_by(things.iter().map(Vec::as_slice));
         let worn: Vec<_> = worn.iter().map(|w| (w.tag, w.by_all)).collect();
         assert_eq!(worn, [(id(2), true), (id(1), false), (id(3), false)]);
     }

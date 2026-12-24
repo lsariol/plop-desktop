@@ -19,7 +19,6 @@ use crate::text::{self, count};
 use crate::theme::{Colors as _, color, em};
 use crate::ui::scroll::{reach, scroll};
 use crate::ui::shelf::MARGIN;
-use crate::ui::tagging::worn_by;
 use crate::ui::widgets::{
     Push, big, chip, icon, plain_button, removable, ringed, soft, status_line, strong,
     symbol_button, symbol_switch, tag_dot, text_button,
@@ -41,9 +40,9 @@ impl Items {
         cx: &mut Context<Self>,
     ) -> Div {
         let width = f32::from(room.width) / cx.text_scale();
-        let top = match self.selected.is_empty() && self.selecting.is_none() {
-            true => self.title(width, cx),
-            false => self.selection(cx),
+        let top = match self.has_selection() {
+            true => self.selection(cx),
+            false => self.title(width, cx),
         };
         let has_library = self.count() > 0 || !self.filter.is_empty() || self.panel.is_some();
         // The library keeps some room even in the smallest window.
@@ -57,7 +56,7 @@ impl Items {
             div()
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     if event.keystroke.key == "escape" {
-                        this.panel = None;
+                        this.close_panel();
                         this.focus.focus(window, cx);
                         cx.stop_propagation();
                         cx.notify();
@@ -160,26 +159,31 @@ impl Items {
 
     /// What can be done with everything that's selected.
     fn selection(&self, cx: &mut Context<Self>) -> Div {
+        let why_not = self.why_not();
         let act = |id,
                    symbol,
-                   words: String,
+                   words: &'static str,
                    cx: &mut Context<Self>,
-                   act: fn(&mut Self, &mut Context<Self>)| {
+                   act: fn(&mut Self, Vec<Id>, &mut Context<Self>)| {
             symbol_button(id, symbol, words, cx)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| act(this, cx)))
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    if let Some(chosen) = this.chosen() {
+                        act(this, chosen, cx);
+                    }
+                }))
+                .unless(why_not, words)
         };
-        let is_ready = self.selecting.is_none();
-        let all_favorites = self.all_selected(|item| item.favorite);
-        let all_read = self.all_selected(|item| item.read);
-        let (star, favorite) = match all_favorites {
+        let sum = self.sum();
+        // While it isn't read as a whole, nobody knows.
+        let (star, favorite) = match sum.all_favorite && self.selecting.is_none() {
             true => ("star-off", "Remove from favorites"),
             false => ("star", "Add to favorites"),
         };
-        let (letter, read) = match all_read {
+        let (letter, read) = match sum.all_read && self.selecting.is_none() {
             true => ("mail", "Mark as new"),
             false => ("mail-open", "Mark as seen"),
         };
-        let words = match is_ready {
+        let words = match self.selecting.is_none() {
             true => format!("{} selected", self.selected.len()),
             false => "Selecting…".to_owned(),
         };
@@ -192,33 +196,32 @@ impl Items {
             .min_h(em(40.))
             .gap(px(8.))
             .child(big(words, 26.).flex_1().min_w_0().truncate())
-            .when(is_ready, |s| {
+            .map(|s| {
                 let tags = cx.listener(|this: &mut Self, _: &ClickEvent, window, cx| {
                     match this.panel == Some(Panel::Tags) {
-                        true => this.panel = None,
+                        true => this.close_panel(),
                         false => this.tag_selected(window, cx),
                     }
                     cx.notify();
                 });
                 let is_open = self.panel == Some(Panel::Tags);
-                s.child(symbol_switch("tags", "tag", "Tags", is_open, cx).on_click(tags))
-                    .child(act("favorite", star, favorite.into(), cx, |this, cx| {
-                        let on = !this.all_selected(|item| item.favorite);
-                        this.set_favorite(this.selected_ids(), on, cx);
+                let tags = symbol_switch("tags", "tag", "Tags", is_open, cx).on_click(tags);
+                s.child(tags.unless(why_not, "Tags"))
+                    .child(act("favorite", star, favorite, cx, |this, chosen, cx| {
+                        this.set_favorite(chosen, !this.sum().all_favorite, cx);
                     }))
                     .when(self.direction == Direction::Incoming, |s| {
-                        s.child(act("read", letter, read.into(), cx, |this, cx| {
-                            let on = !this.all_selected(|item| item.read);
-                            this.set_read(this.selected_ids(), on, cx);
+                        s.child(act("read", letter, read, cx, |this, chosen, cx| {
+                            this.set_read(chosen, !this.sum().all_read, cx);
                         }))
                     })
                     .child(act(
                         "remove",
                         "trash",
-                        "Remove…".into(),
+                        "Remove…",
                         cx,
-                        |this, cx| {
-                            this.ask_to_remove_all(this.selected_ids(), cx);
+                        |this, chosen, cx| {
+                            this.ask_to_remove_all(chosen, cx);
                         },
                     ))
             })
@@ -226,11 +229,13 @@ impl Items {
     }
 
     fn tags_of_selected(&self, cx: &mut Context<Self>) -> Div {
-        let known = self.selected.iter().filter_map(|id| self.known(id));
-        let worn = worn_by(known);
-        let items = self.selected_ids();
-        self.tagging
-            .update(cx, |tagging, cx| tagging.show(items, worn, cx));
+        if let Some(why) = self.why_not() {
+            return panel_card(cx).child(soft(why, cx));
+        }
+        let sum = self.sum();
+        self.tagging.update(cx, |tagging, cx| {
+            tagging.show(sum.ids.clone(), &sum.worn, cx);
+        });
         panel_card(cx).child(self.tagging.clone())
     }
 
@@ -239,23 +244,6 @@ impl Items {
         self.panel = Some(Panel::Tags);
         self.tagging.focus_handle(cx).focus(window, cx);
         cx.notify();
-    }
-
-    pub(super) fn selected_ids(&self) -> Vec<Id> {
-        let is_over = |id: &&Id| !self.is_on_way(id);
-        let mut ids: Vec<Id> = self.selected.iter().filter(is_over).copied().collect();
-        ids.sort();
-        ids
-    }
-
-    /// Whether something is true for everything selected, as far as it was read.
-    fn all_selected(&self, is: impl Fn(&plop_core::Item) -> bool) -> bool {
-        let mut known = self
-            .selected
-            .iter()
-            .filter_map(|id| self.known(id))
-            .peekable();
-        known.peek().is_some() && known.all(is)
     }
 
     pub(super) fn set_favorite(&mut self, items: Vec<Id>, on: bool, cx: &mut Context<Self>) {
@@ -318,8 +306,10 @@ impl Items {
             ))
     }
 
-    fn open_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
-        self.panel = (self.panel != Some(panel)).then_some(panel);
+    pub(super) fn open_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        let was_open = self.panel == Some(panel);
+        self.close_panel();
+        self.panel = (!was_open).then_some(panel);
         if self.panel == Some(Panel::Filters) {
             let choices = self.plop.read(cx).read(|engine| engine.choices());
             cx.spawn(async move |this, cx| {

@@ -212,9 +212,9 @@ impl Details {
             let first = details.files.iter().position(is_picture);
             self.chosen = first.unwrap_or(0);
         }
-        let worn = worn_by(std::iter::once(&details.item));
+        let worn = worn_by(std::iter::once(&details.item.tags[..]));
         self.tagging.update(cx, |tagging, cx| {
-            tagging.show(vec![details.item.id], worn, cx)
+            tagging.show([details.item.id].into(), &worn, cx)
         });
         self.whole = Some(Whole {
             transfer: transfer_of(&details.item, details.text.as_ref(), &details.files),

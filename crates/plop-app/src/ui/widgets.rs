@@ -12,7 +12,7 @@ use gpui_component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_component::menu::{PopupMenu, PopupMenuItem};
 use gpui_component::popover::Popover;
 use gpui_component::radio::Radio;
-use gpui_component::{FocusableExt as _, h_flex, v_flex};
+use gpui_component::{Disableable as _, FocusableExt as _, h_flex, v_flex};
 
 use super::scroll::{Scroll, scroll};
 use crate::present::Tone;
@@ -159,6 +159,17 @@ impl Push {
 
     pub fn accessibility_label(self, words: impl Into<SharedString>) -> Self {
         self.look(|button| button.accessibility_label(words))
+    }
+
+    /// Can't be pressed while there's a reason, which shows when the mouse rests on it.
+    pub fn unless(self, why: Option<&'static str>, words: &str) -> Self {
+        match why {
+            None => self,
+            Some(why) => self.look(|button| {
+                let button = button.accessibility_label(format!("{words}. {why}"));
+                button.disabled(true).tooltip(why).opacity(0.45)
+            }),
+        }
     }
 
     pub fn loading(self, loading: bool) -> Self {

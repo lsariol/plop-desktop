@@ -4,9 +4,11 @@
 mod calendar;
 mod head;
 pub(super) mod menu;
+mod selection;
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
-use std::ops::{Range, RangeInclusive};
+use std::ops::Range;
 use std::time::Duration;
 
 use futures::future::try_join;
@@ -24,7 +26,9 @@ use gpui_component::v_flex;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
-use plop_core::{Choices, Cursor, Direction, Id, Item, Kind, LibraryChange, Query, Transfer};
+use plop_core::{
+    Choices, Cursor, Direction, Id, Item, Kind, LibraryChange, Problem, Query, Transfer,
+};
 
 use super::details::{Details, Went};
 use super::shelf::{Placed, Row, Shelf, Step, TITLE};
@@ -36,11 +40,12 @@ use crate::library::catalog::{Catalog, Spot, cursor};
 use crate::library::filter::Filter;
 use crate::library::{self, Group, Thing, transfer_of};
 use crate::preferences::View;
-use crate::present::{self, Card, Offer, Part, Pasted};
+use crate::present::{self, Card, Offer, Part, Pasted, Tone};
 use crate::theme::{Colors as _, color};
 use crate::thumbnails::{Look, Thumbnails};
 use calendar::Calendar;
 use menu::Menu;
+use selection::{Selection, Sum};
 
 /// Drawn above and below what's in sight, so its pictures are there before it scrolls in.
 const AHEAD: f32 = 400.;
@@ -90,6 +95,19 @@ enum Panel {
     Calendar,
     /// The tags of everything selected.
     Tags,
+}
+
+/// Reads a part of the list that's being selected.
+struct Selecting {
+    /// Taken out again meanwhile, or gone.
+    without: HashSet<Id>,
+    _task: Task<()>,
+}
+
+/// Looks again at selected things that changed: they may not be in the list any more.
+struct Checking {
+    is_long: bool,
+    _task: Task<()>,
 }
 
 /// How reading the library is going.
@@ -147,10 +165,16 @@ pub struct Items {
     /// The thing that shows the keyboard's place, and is in sight. Keys act only on that.
     marked: Option<Id>,
     /// Where selecting several began.
-    anchor: Option<Id>,
-    selected: HashSet<Id>,
-    /// Reads the rest of what's selected.
-    selecting: Option<Task<()>>,
+    anchor: Option<Cursor>,
+    /// Selects up to where the keyboard is going, once that was read.
+    is_extending: bool,
+    selected: Selection,
+    /// It's selected only while its tags are open.
+    is_for_tags: bool,
+    selecting: Option<Selecting>,
+    checking: Option<Checking>,
+    /// Selected things that changed and weren't looked at since.
+    changed: HashSet<Id>,
     /// One thing by itself.
     details: Option<Entity<Details>>,
     menu: Option<Menu>,
@@ -234,8 +258,12 @@ impl Items {
             going: None,
             marked: None,
             anchor: None,
-            selected: HashSet::new(),
+            is_extending: false,
+            selected: Selection::default(),
+            is_for_tags: false,
             selecting: None,
+            checking: None,
+            changed: HashSet::new(),
             details: None,
             menu: None,
             _subscriptions: subscriptions,
@@ -265,6 +293,7 @@ impl Items {
             News::Everything => self.look_anew(cx),
             News::Library(change) => {
                 self.forget(change);
+                self.check_selection(cx);
                 self.read_again(cx);
             }
             News::Tags => {
@@ -279,8 +308,16 @@ impl Items {
     fn forget(&mut self, change: &LibraryChange) {
         self.reading.ended.extend(&change.added);
         self.catalog.remove(&change.gone);
-        self.selected.retain(|id| !change.gone.contains(id));
-        self.anchor = self.anchor.filter(|id| !change.gone.contains(id));
+        if let Some(selecting) = &mut self.selecting {
+            selecting.without.extend(&change.gone);
+            self.changed.extend(&change.changed);
+        }
+        for id in &change.gone {
+            self.selected.remove(id);
+        }
+        let selected = |id: &&Id| self.selected.contains(id);
+        self.changed.extend(change.changed.iter().filter(selected));
+        self.anchor = self.anchor.filter(|thing| !change.gone.contains(&thing.id));
         self.keep_place();
     }
 
@@ -320,6 +357,8 @@ impl Items {
                         this.reading.problem = None;
                         if std::mem::take(&mut this.reading.is_new) {
                             this.catalog = Catalog::default();
+                            // Whatever was selected meanwhile was among the old things.
+                            this.clear_selection();
                             (this.held, this.going) = (None, None);
                             // From the details, the next one is still the next one.
                             this.current = this.current.filter(|_| this.details.is_some());
@@ -419,7 +458,11 @@ impl Items {
                     || self.is_on_way(&t.id) && self.catalog.index_of(&t.id).is_none())
         };
         let shown = transfers.iter().filter(is_shown);
-        self.way = shown.map(place_of).collect();
+        let way: Vec<Cursor> = shown.map(place_of).collect();
+        if way != self.way {
+            self.way = way;
+            self.selected.count_again();
+        }
         let today = today();
         self.named_on = Some(today);
         self.groups.clear();
@@ -516,10 +559,6 @@ impl Items {
         self.way.iter().any(|known| known.id == *id)
     }
 
-    fn known(&self, id: &Id) -> Option<&Item> {
-        self.catalog.get(self.catalog.index_of(id)?)
-    }
-
     fn card(&self, item: &Item, cx: &App) -> Card {
         let on_way = self
             .is_on_way(&item.id)
@@ -602,7 +641,7 @@ impl Items {
         if let Some(row) = self.shelf.row_of(index) {
             self.scroll_to(row.top - TITLE * self.shelf.scale);
         }
-        self.panel = None;
+        self.close_panel();
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -611,25 +650,89 @@ impl Items {
         self.going.or(self.current.map(|place| place.index))
     }
 
-    fn select(&mut self, indexes: RangeInclusive<usize>, cx: &mut Context<Self>) {
-        self.selecting = None;
-        let mut known = Vec::new();
-        known.extend(indexes.clone().map_while(|index| self.id_of(index)));
-        let is_all = known.len() == indexes.clone().count();
-        self.selected = known.into_iter().collect();
-        if !is_all {
-            self.read_selection(indexes, cx);
+    /// The order of the list, as something to compare.
+    fn order(&self, thing: Cursor) -> (usize, Reverse<(i64, Id)>) {
+        let on_way = self.way.iter().position(|known| known.id == thing.id);
+        let place = on_way.unwrap_or(self.way.len());
+        (place, Reverse((thing.at, thing.id)))
+    }
+
+    /// Selects everything between two things and those themselves, or all of the list.
+    fn select(&mut self, ends: Option<(Cursor, Cursor)>, cx: &mut Context<Self>) {
+        self.clear_selected();
+        let (first, last) = match ends {
+            Some((one, other)) if self.order(one) > self.order(other) => (Some(other), Some(one)),
+            Some((one, other)) => (Some(one), Some(other)),
+            // What arrives from now on isn't meant.
+            None => (self.place_at(0).map(|place| place.thing), None),
+        };
+        let first_order = first.map(|thing| self.order(thing));
+        let last_order = last.map(|thing| self.order(thing));
+        let is_between = |thing: Cursor| {
+            let order = self.order(thing);
+            first_order.is_none_or(|first| order >= first)
+                && last_order.is_none_or(|last| order <= last)
+        };
+        let on_way = self.way.iter().filter(|thing| is_between(**thing));
+        let on_way = on_way.filter_map(|thing| self.transfer(&thing.id, cx));
+        let read = self.catalog.known().filter(|item| is_between(cursor(item)));
+        let mut known = Selection::default();
+        on_way.for_each(|transfer| known.add(&library::item_of(transfer)));
+        read.for_each(|item| known.add(item));
+        let index = |thing: Cursor| match self.find_spot(thing) {
+            Spot::Here(index) => Some(index),
+            _ => None,
+        };
+        let begin = first.map_or(Some(0), index);
+        let end = last.map_or(self.count().checked_sub(1), index);
+        let many = begin.zip(end).map(|(begin, end)| end + 1 - begin);
+        self.selected = known;
+        if many != Some(self.selected.len()) {
+            let in_library = |thing: &Cursor| !self.is_on_way(&thing.id);
+            let first = first.filter(in_library);
+            let task = self.read_between(first, last, cx, |this, found, cx| {
+                let selecting = this.selecting.take();
+                let without = selecting.map(|s| s.without).unwrap_or_default();
+                match found {
+                    Ok(found) => this.selected.take_in(found, &without),
+                    Err(problem) => this.selecting_failed(&problem, cx),
+                }
+                this.check_selection(cx);
+            });
+            self.selecting = Some(Selecting {
+                without: HashSet::new(),
+                _task: task,
+            });
         }
     }
 
-    /// Selects a range that wasn't read yet as a whole, once it was.
-    fn read_selection(&mut self, indexes: RangeInclusive<usize>, cx: &mut Context<Self>) {
-        let query = self.query(cx);
-        let mut index = self.way.len();
-        self.selecting = Some(cx.spawn(async move |this, cx| {
+    /// Reads the list from one thing to another, both included, however long that part is. Without
+    /// an end, it's the list's own.
+    fn read_between(
+        &self,
+        first: Option<Cursor>,
+        last: Option<Cursor>,
+        cx: &mut Context<Self>,
+        done: impl FnOnce(&mut Self, Result<Selection, Problem>, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        let mut query = self.query(cx);
+        if let Some(first) = first {
+            let until = first.at.saturating_add(1);
+            query.until = Some(query.until.map_or(until, |known| known.min(until)));
+        }
+        if let Some(last) = last {
+            query.from = Some(query.from.map_or(last.at, |known| known.max(last.at)));
+        }
+        // Several may have the same time.
+        let is_between = move |item: &&Item| {
+            let place = (item.at, item.id);
+            first.is_none_or(|first| place <= (first.at, first.id))
+                && last.is_none_or(|last| place >= (last.at, last.id))
+        };
+        cx.spawn(async move |this, cx| {
+            let mut found = Selection::default();
             let mut after = None;
-            let mut found = Vec::new();
-            loop {
+            let found = loop {
                 let Ok(page) = this.update(cx, |this, cx| {
                     let query = query.clone();
                     let plop = this.plop.read(cx);
@@ -637,40 +740,121 @@ impl Items {
                 }) else {
                     return;
                 };
-                // Without an answer, nothing stays selected that wasn't meant.
-                let page = page.await.unwrap_or_default();
-                for item in page.items {
-                    if indexes.contains(&index) {
-                        found.push(item.id);
+                match page.await {
+                    Err(problem) => break Err(problem),
+                    Ok(page) => {
+                        let items = page.items.iter().filter(is_between);
+                        items.for_each(|item| found.add(item));
+                        after = page.next;
+                        if after.is_none() {
+                            break Ok(found);
+                        }
                     }
-                    index += 1;
                 }
-                after = page.next;
-                if after.is_none() || index > *indexes.end() {
-                    break;
-                }
-            }
+            };
             let _ = this.update(cx, |this, cx| {
-                this.selected.extend(found);
-                this.selecting = None;
+                done(this, found, cx);
                 cx.notify();
             });
-        }));
+        })
     }
 
-    /// Selects everything from where selecting began, or from `start`, to `index`.
-    fn select_to(&mut self, index: usize, start: usize, cx: &mut Context<Self>) {
-        let from = self.anchor.and_then(|id| self.index_of(&id));
-        let from = from.unwrap_or(start);
-        self.anchor = self.id_of(from);
-        self.select(from.min(index)..=from.max(index), cx);
-    }
-
-    fn toggle(&mut self, id: Id) {
-        if !self.selected.remove(&id) {
-            self.selected.insert(id);
+    /// Looks again at what changed among the things selected. What isn't in the list any more
+    /// can't stay selected without being seen.
+    fn check_selection(&mut self, cx: &mut Context<Self>) {
+        if self.changed.is_empty() || self.selecting.is_some() || self.checking.is_some() {
+            return;
         }
-        self.anchor = Some(id);
+        let changed = std::mem::take(&mut self.changed);
+        let things = changed.iter().filter_map(|id| self.selected.thing(id));
+        let mut things: Vec<Cursor> = things.collect();
+        things.sort_unstable_by_key(|thing| Reverse((thing.at, thing.id)));
+        let (Some(first), Some(last)) = (things.first().copied(), things.last().copied()) else {
+            return;
+        };
+        let is_long = things.len() > LONGEST_PAGE;
+        let task = self.read_between(Some(first), Some(last), cx, move |this, found, cx| {
+            this.checking = None;
+            match found {
+                Ok(found) => this.selected.look_again(&things, &found),
+                Err(problem) => this.selecting_failed(&problem, cx),
+            }
+            this.check_selection(cx);
+        });
+        self.checking = Some(Checking {
+            is_long,
+            _task: task,
+        });
+    }
+
+    /// Half a selection would be worse than none.
+    fn selecting_failed(&mut self, problem: &Problem, cx: &mut Context<Self>) {
+        self.clear_selection();
+        let words = format!(
+            "Nothing is selected, because Plop couldn't read all of the list. {}",
+            present::problem_words(problem)
+        );
+        self.plop
+            .update(cx, |plop, cx| plop.tell(Tone::Bad, words, cx));
+    }
+
+    /// Selects everything from where selecting began to this.
+    fn select_to(&mut self, thing: Cursor, cx: &mut Context<Self>) {
+        let from = *self.anchor.get_or_insert(thing);
+        self.select(Some((from, thing)), cx);
+    }
+
+    /// Selects up to where the keyboard is, once that's known.
+    fn extend(&mut self, cx: &mut Context<Self>) {
+        if self.is_extending
+            && self.going.is_none()
+            && let Some(place) = self.current
+        {
+            self.is_extending = false;
+            self.select_to(place.thing, cx);
+        }
+    }
+
+    fn toggle(&mut self, index: usize, cx: &App) {
+        let Some(item) = self.item(index, cx) else {
+            return;
+        };
+        self.is_for_tags = false;
+        let is_on = self.selected.remove(&item.id);
+        if !is_on {
+            self.selected.add(&item);
+        }
+        if let Some(selecting) = &mut self.selecting {
+            match is_on {
+                true => selecting.without.insert(item.id),
+                false => selecting.without.remove(&item.id),
+            };
+        }
+        self.anchor = Some(cursor(&item));
+    }
+
+    /// What's true for everything that's selected.
+    fn sum(&self) -> std::rc::Rc<Sum> {
+        self.selected.sum(&self.way)
+    }
+
+    /// Why nothing can be done with what's selected yet.
+    fn why_not(&self) -> Option<&'static str> {
+        let is_long = self.checking.as_ref().is_some_and(|c| c.is_long);
+        if self.selecting.is_some() || is_long {
+            Some("Wait until everything is selected")
+        } else if self.sum().ids.is_empty() {
+            Some("It's still on its way")
+        } else {
+            None
+        }
+    }
+
+    /// What's selected and can be changed. None while that isn't certain.
+    fn chosen(&self) -> Option<Vec<Id>> {
+        let is_sure = self.selecting.is_none() && self.checking.is_none();
+        let sum = self.sum();
+        (is_sure && self.changed.is_empty() && !sum.ids.is_empty()).then(|| sum.ids.to_vec())
     }
 
     fn press(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -695,16 +879,18 @@ impl Items {
                 Some(here) => self.shelf.step(here, step, page),
                 None => self.first_in_sight(),
             };
-            if held.shift {
-                self.select_to(there, self.here().unwrap_or(there), cx);
+            if held.shift && self.anchor.is_none() {
+                self.anchor = self.current.map(|place| place.thing);
             }
             self.go_to(there);
             self.reveal(there);
+            self.is_extending = held.shift;
+            self.extend(cx);
         } else {
             match event.keystroke.key.as_str() {
-                "a" if held.control => self.select(0..=self.count() - 1, cx),
-                "escape" if !self.selected.is_empty() => self.clear_selection(),
-                "delete" if !self.selected.is_empty() => self.ask_to_remove_selected(cx),
+                "a" if held.control => self.select(None, cx),
+                "escape" if self.has_selection() => self.clear_selection(),
+                "delete" if self.has_selection() => self.ask_to_remove_selected(cx),
                 key @ ("enter" | "space" | "delete" | "menu") => self.act(key, window, cx),
                 "f10" if held.shift => self.act("menu", window, cx),
                 _ => return,
@@ -727,7 +913,7 @@ impl Items {
         let id = place.thing.id;
         match key {
             "enter" => self.show(id, window, cx),
-            "space" => self.toggle(id),
+            "space" => self.toggle(place.index, cx),
             "delete" => self.ask_to_remove(id, cx),
             _ => self.open_menu(id, None, window, cx),
         }
@@ -742,22 +928,43 @@ impl Items {
         let Some(index) = self.index_of(&id) else {
             return;
         };
+        let Some(Place { thing, .. }) = self.place_at(index) else {
+            return;
+        };
         self.go_to(index);
         match pressed(event.modifiers(), event.click_count()) {
             Pressed::Open => self.show(id, window, cx),
-            Pressed::Select => self.select(index..=index, cx),
-            Pressed::Toggle => self.toggle(id),
-            Pressed::Extend => self.select_to(index, index, cx),
+            Pressed::Select => self.select(Some((thing, thing)), cx),
+            Pressed::Toggle => self.toggle(index, cx),
+            Pressed::Extend => self.select_to(thing, cx),
         }
         cx.notify();
     }
 
-    fn clear_selection(&mut self) {
+    fn has_selection(&self) -> bool {
+        !self.selected.is_empty() || self.selecting.is_some()
+    }
+
+    /// Lets go of what's selected, but not of where selecting began.
+    fn clear_selected(&mut self) {
         self.selected.clear();
-        self.selecting = None;
+        self.changed.clear();
+        (self.selecting, self.checking) = (None, None);
+        (self.is_for_tags, self.is_extending) = (false, false);
+    }
+
+    fn clear_selection(&mut self) {
+        self.clear_selected();
         self.anchor = None;
         if self.panel == Some(Panel::Tags) {
             self.panel = None;
+        }
+    }
+
+    fn close_panel(&mut self) {
+        let was_tags = self.panel.take() == Some(Panel::Tags);
+        if was_tags && self.is_for_tags {
+            self.clear_selection();
         }
     }
 
@@ -906,6 +1113,7 @@ impl Items {
     ) -> AnyElement {
         let view = self.view(cx);
         self.fit(room, view, cx);
+        self.extend(cx);
         let has_focus = self.focus.is_focused(window) && window.last_input_was_keyboard();
         if has_focus && self.here().is_none() {
             self.go_to(self.first_in_sight());
@@ -1165,7 +1373,12 @@ impl Render for Items {
             .size_full()
             .key_context("Library")
             .on_action(cx.listener(|this, _: &LeaveSearch, window, cx| {
+                // The other field is in the panel with the tags.
+                if !this.search.focus_handle(cx).is_focused(window) {
+                    this.close_panel();
+                }
                 this.focus.focus(window, cx);
+                cx.notify();
             }))
             .child(content)
             .children(menu)
@@ -1175,13 +1388,19 @@ impl Render for Items {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
+    use futures::FutureExt as _;
+    use futures::channel::oneshot;
     use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
     use gpui_component::Root;
-    use plop_core::Command;
+    use plop_core::{Command, Day, Page};
 
     use super::super::tests::{press, start};
     use super::*;
     use crate::demo;
+    use crate::engine::{self, Answer, Engine, Found};
     use crate::library::filter::Part;
 
     /// Received things as tiles, three beside each other: six today, then those of other days.
@@ -1221,7 +1440,7 @@ mod tests {
     fn state_of(items: &Entity<Items>, cx: &mut VisualTestContext) -> (Option<usize>, Vec<usize>) {
         items.read_with(cx, |items, _| {
             let index = |id: &Id| items.index_of(id).unwrap();
-            let mut selected: Vec<_> = items.selected.iter().map(index).collect();
+            let mut selected: Vec<_> = items.selected.ids().map(index).collect();
             selected.sort();
             (items.current.map(|place| index(&place.thing.id)), selected)
         })
@@ -1402,12 +1621,18 @@ mod tests {
         let all = count(&items, cx);
         press("space shift-right", cx);
         let first = items.read_with(cx, |items, _| items.id_of(0).unwrap());
-        assert!(items.read_with(cx, |items, _| !items.known(&first).unwrap().favorite));
+        let is_favorite = |cx: &mut VisualTestContext| {
+            items.read_with(cx, |items, _| {
+                let first = items.catalog.known().find(|item| item.id == first);
+                (first.unwrap().favorite, items.sum().all_favorite)
+            })
+        };
+        assert_eq!(is_favorite(cx), (false, false));
         items.update(cx, |items, cx| {
-            items.set_favorite(items.selected_ids(), true, cx)
+            items.set_favorite(items.chosen().unwrap(), true, cx)
         });
         wait(cx);
-        assert!(items.read_with(cx, |items, _| items.known(&first).unwrap().favorite));
+        assert_eq!(is_favorite(cx), (true, true));
         assert_eq!(state_of(&items, cx).1, [0, 1]);
         press("delete", cx);
         let plop = items.read_with(cx, |items, _| items.plop.clone());
@@ -1492,6 +1717,235 @@ mod tests {
         assert_eq!(state_of(&items, cx).0, before.map(|index| index + 1));
         press("delete", cx);
         assert!(asking(cx));
+    }
+
+    /// The demo's engine, but its answers can wait or fail.
+    struct Held {
+        engine: Rc<dyn Engine>,
+        is_held: Cell<bool>,
+        waiting: RefCell<Vec<oneshot::Sender<()>>>,
+        /// This many more pages are read before one can't be.
+        good_pages: Cell<usize>,
+    }
+
+    impl Held {
+        fn put_into(items: &Entity<Items>, cx: &mut VisualTestContext) -> Rc<Self> {
+            let plop = items.read_with(cx, |items, _| items.plop.clone());
+            plop.update(cx, |plop, _| {
+                let held = Rc::new(Self {
+                    engine: plop.engine.take().unwrap(),
+                    is_held: Cell::new(false),
+                    waiting: RefCell::default(),
+                    good_pages: Cell::new(usize::MAX),
+                });
+                plop.engine = Some(held.clone());
+                held
+            })
+        }
+
+        fn hold<T: Send + 'static>(&self, answer: Found<T>) -> Found<T> {
+            if !self.is_held.get() {
+                return answer;
+            }
+            let (go_on, waiting) = oneshot::channel();
+            self.waiting.borrow_mut().push(go_on);
+            async move {
+                let _ = waiting.await;
+                answer.await
+            }
+            .boxed()
+        }
+
+        fn let_go(&self, cx: &mut VisualTestContext) {
+            self.is_held.set(false);
+            for waiting in self.waiting.take() {
+                let _ = waiting.send(());
+            }
+            wait(cx);
+        }
+    }
+
+    impl Engine for Held {
+        fn run(&self, command: Command) -> Answer {
+            self.engine.run(command)
+        }
+
+        fn page(&self, query: Query, after: Option<Cursor>, most: usize) -> Found<Page> {
+            let Some(left) = self.good_pages.get().checked_sub(1) else {
+                return async { Err(engine::closing()) }.boxed();
+            };
+            self.good_pages.set(left);
+            self.hold(self.engine.page(query, after, most))
+        }
+
+        fn days(&self, query: Query) -> Found<Vec<Day>> {
+            self.engine.days(query)
+        }
+    }
+
+    fn selected(items: &Entity<Items>, cx: &mut VisualTestContext) -> usize {
+        items.read_with(cx, |items, _| items.selected.len())
+    }
+
+    fn run(items: &Entity<Items>, command: Command, cx: &mut VisualTestContext) {
+        let plop = items.read_with(cx, |items, _| items.plop.clone());
+        plop.update(cx, |plop, cx| plop.run_and_tell(command, cx));
+    }
+
+    fn click(items: &Entity<Items>, index: usize, held: Modifiers, cx: &mut VisualTestContext) {
+        let at = items.read_with(cx, |items, _| items.place_for_menu(index));
+        cx.simulate_click(at, held);
+        cx.run_until_parked();
+    }
+
+    fn asks(items: &Entity<Items>, cx: &mut VisualTestContext) -> bool {
+        items.read_with(cx, |items, cx| items.plop.read(cx).asking.is_some())
+    }
+
+    #[gpui::test]
+    fn what_leaves_the_list_does_not_stay_selected(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("many", cx);
+        let cx = &mut cx;
+        let all: Vec<Id> = items.read_with(cx, |items, cx| {
+            let page = items.plop.read(cx);
+            let page = page.read(|engine| engine.page(items.query(cx), None, 5000));
+            let page = page.now_or_never().unwrap().unwrap();
+            page.items.iter().map(|item| item.id).collect()
+        });
+        let read = |ids: &[Id], on| Command::SetRead {
+            items: ids.to_vec(),
+            on,
+        };
+        run(&items, read(&all, false), cx);
+        assert_eq!(toggle(&items, Part::Unread, cx), 5000);
+        press("ctrl-a", cx);
+        wait(cx);
+        // One in sight, and one that nobody ever looked at.
+        run(&items, read(&[all[1], all[4500]], true), cx);
+        wait(cx);
+        assert_eq!((count(&items, cx), selected(&items, cx)), (4998, 4998));
+        items.read_with(cx, |items, _| {
+            assert!(!items.selected.contains(&all[1]) && !items.selected.contains(&all[4500]));
+            assert_eq!(items.why_not(), None);
+        });
+    }
+
+    #[gpui::test]
+    fn nothing_of_an_older_list_is_selected(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("many", cx);
+        let cx = &mut cx;
+        let engine = Held::put_into(&items, cx);
+        engine.is_held.set(true);
+        press("ctrl-a", cx);
+        items.update(cx, |items, cx| items.toggle_part(Part::Favorites, cx));
+        cx.run_until_parked();
+        // The old list still shows.
+        press("ctrl-a", cx);
+        engine.let_go(cx);
+        assert!(count(&items, cx) < 5000);
+        assert_eq!(selected(&items, cx), 0);
+        items.read_with(cx, |items, _| assert!(items.selecting.is_none()));
+    }
+
+    #[gpui::test]
+    fn what_is_taken_out_while_selecting_stays_out(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("many", cx);
+        let cx = &mut cx;
+        let engine = Held::put_into(&items, cx);
+        engine.is_held.set(true);
+        press("ctrl-a", cx);
+        wait(cx);
+        click(&items, 1, Modifiers::control(), cx);
+        let second = items.read_with(cx, |items, _| items.id_of(1).unwrap());
+        // Nothing can be done with half of it.
+        press("delete", cx);
+        assert!(!asks(&items, cx));
+        items.read_with(cx, |items, _| {
+            assert_eq!(items.why_not(), Some("Wait until everything is selected"));
+        });
+        engine.let_go(cx);
+        assert_eq!(selected(&items, cx), 4999);
+        items.read_with(cx, |items, _| assert!(!items.selected.contains(&second)));
+        press("delete", cx);
+        assert!(asks(&items, cx));
+    }
+
+    #[gpui::test]
+    fn a_range_ends_where_it_was_meant_to(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("many", cx);
+        let cx = &mut cx;
+        let ids = items.read_with(cx, |items, _| {
+            let ids = (0..6).map(|index| items.id_of(index).unwrap());
+            ids.collect::<Vec<_>>()
+        });
+        press("end", cx);
+        wait(cx);
+        let engine = Held::put_into(&items, cx);
+        press("home", cx);
+        wait(cx);
+        click(&items, 5, Modifiers::control(), cx);
+        engine.is_held.set(true);
+        press("shift-end", cx);
+        // Everything moves up while it's still being read.
+        run(
+            &items,
+            Command::Forget {
+                items: ids[..3].to_vec(),
+            },
+            cx,
+        );
+        wait(cx);
+        engine.let_go(cx);
+        assert_eq!((count(&items, cx), selected(&items, cx)), (4997, 4995));
+        items.read_with(cx, |items, _| {
+            assert!(items.selected.contains(&ids[5]) && !items.selected.contains(&ids[4]));
+        });
+    }
+
+    #[gpui::test]
+    fn a_page_that_cannot_be_read_leaves_nothing_selected(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("many", cx);
+        let cx = &mut cx;
+        let engine = Held::put_into(&items, cx);
+        engine.good_pages.set(2);
+        press("ctrl-a", cx);
+        wait(cx);
+        assert_eq!(selected(&items, cx), 0);
+        let plop = items.read_with(cx, |items, _| items.plop.clone());
+        let message = plop.read_with(cx, |plop, _| plop.message.clone());
+        let (_, words) = message.expect("it says so");
+        assert!(words.starts_with("Nothing is selected"), "{words}");
+    }
+
+    #[gpui::test]
+    fn something_is_selected_only_while_its_tags_are_open(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("received", cx);
+        let cx = &mut cx;
+        let open_tags = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                items.update(cx, |items, cx| {
+                    let entries = items.entries_for(items.id_of(1).unwrap(), 1, cx);
+                    let tags = entries
+                        .into_iter()
+                        .flatten()
+                        .find(|(words, _)| *words == "Tags…");
+                    (tags.unwrap().1)(items, window, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        open_tags(cx);
+        assert_eq!(selected(&items, cx), 1);
+        press("escape", cx);
+        assert_eq!(selected(&items, cx), 0);
+        // What was selected by hand stays.
+        press("space", cx);
+        items.update(cx, |items, cx| {
+            items.open_panel(Panel::Tags, cx);
+            items.open_panel(Panel::Tags, cx);
+            assert_eq!(items.panel, None);
+        });
+        assert_eq!(selected(&items, cx), 1);
     }
 
     #[gpui::test]
