@@ -695,8 +695,8 @@ const LIBRARY: [InLibrary; 66] = [
     ("forget-sent", (900., 660.), "", "ask-forget-sent"),
     ("keeps", (900., 660.), "", "ask-keeps"),
     ("tag-merge", (900., 660.), "", "ask-tag-merge"),
-    ("settings", (900., 1900.), "", "settings"),
-    ("limits", (900., 1900.), "", "settings-limits"),
+    ("settings", (900., 1330.), "", "settings"),
+    ("limits", (900., 1330.), "", "settings-limits"),
     (
         "shortcut-f-key",
         (900., 660.),
