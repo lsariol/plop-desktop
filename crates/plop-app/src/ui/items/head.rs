@@ -242,7 +242,7 @@ impl Items {
     }
 
     pub(super) fn selected_ids(&self) -> Vec<Id> {
-        let is_over = |id: &&Id| !self.way.contains(id);
+        let is_over = |id: &&Id| !self.is_on_way(id);
         let mut ids: Vec<Id> = self.selected.iter().filter(is_over).copied().collect();
         ids.sort();
         ids

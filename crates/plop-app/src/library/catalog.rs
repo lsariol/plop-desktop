@@ -34,6 +34,16 @@ pub struct Wanted {
     pub most: usize,
 }
 
+/// Where something is in the list, or would be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Spot {
+    Here(usize),
+    /// It isn't in the list. What comes after it is here.
+    Gone(usize),
+    /// Somewhere among these, which weren't read yet.
+    Unread(Range<usize>),
+}
+
 /// Newest first.
 #[derive(Default)]
 pub struct Catalog {
@@ -121,6 +131,27 @@ impl Catalog {
             first += section.count;
         }
         None
+    }
+
+    /// Finds something, also after it left the list or while nobody looked at its day.
+    pub fn find(&self, thing: Cursor, zone: &TimeZone) -> Spot {
+        let date = day_of(thing.at, zone);
+        let before = self.sections.iter().take_while(|s| s.date > date);
+        let (skipped, first) = before.fold((0, 0), |(n, sum), s| (n + 1, sum + s.count));
+        let section = self.sections.get(skipped).filter(|s| s.date == date);
+        let Some(section) = section else {
+            return Spot::Gone(first);
+        };
+        let is_newer = |item: &Item| (item.at, item.id) > (thing.at, thing.id);
+        let at = section.items.partition_point(is_newer);
+        match section.items.get(at) {
+            Some(item) if item.id == thing.id => Spot::Here(first + at),
+            Some(_) => Spot::Gone(first + at),
+            None if section.is_current && at == section.count => Spot::Gone(first + at),
+            None if at < section.count => Spot::Unread(first + at..first + section.count),
+            // Its day got shorter, and which ones went isn't known yet.
+            None => Spot::Unread(first..first + section.count.max(1)),
+        }
     }
 
     /// The first thing of a day, or of the next earlier day that has one.
@@ -239,7 +270,7 @@ impl Section {
     }
 }
 
-fn cursor(item: &Item) -> Cursor {
+pub fn cursor(item: &Item) -> Cursor {
     Cursor {
         at: item.at,
         id: item.id,
@@ -349,6 +380,28 @@ mod tests {
         read(&mut catalog, &items, 0..8);
         assert_eq!(catalog.len(), 5);
         assert!((0..5).all(|at| catalog.get(at) == Some(&items[at])));
+    }
+
+    #[test]
+    fn what_left_the_list_leaves_its_place_behind() {
+        let mut items = library(&[3, 3, 1]);
+        let mut catalog = Catalog::default();
+        let spot = |catalog: &Catalog, item: &Item| catalog.find(cursor(item), &TimeZone::UTC);
+        catalog.set_days(&days(&items));
+        assert_eq!(spot(&catalog, &items[4]), Spot::Unread(3..6));
+        read(&mut catalog, &items, 0..7);
+        assert_eq!(spot(&catalog, &items[4]), Spot::Here(4));
+        // One leaves in the middle, one is the last of its day, and one is all its day has.
+        let gone = [items[4].clone(), items[5].clone(), items[6].clone()];
+        items.truncate(4);
+        catalog.set_days(&days(&items));
+        assert_eq!(spot(&catalog, &gone[2]), Spot::Gone(4));
+        read(&mut catalog, &items, 0..4);
+        assert_eq!(spot(&catalog, &gone[0]), Spot::Gone(4));
+        assert_eq!(spot(&catalog, &gone[1]), Spot::Gone(4));
+        let first = items.remove(0);
+        catalog.remove(&[first.id]);
+        assert_eq!(spot(&catalog, &first), Spot::Gone(0));
     }
 
     #[test]

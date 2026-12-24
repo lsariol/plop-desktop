@@ -30,7 +30,7 @@ impl Items {
         let Some(index) = self.index_of(&id) else {
             return;
         };
-        (self.current, self.going) = (Some(id), None);
+        self.go_to(index);
         let at = at.unwrap_or_else(|| self.place_for_menu(index));
         let is_one_of_many = self.selected.len() > 1 && self.selected.contains(&id);
         let entries = match is_one_of_many {
@@ -95,7 +95,7 @@ impl Items {
                 this.plop.update(cx, |plop, cx| take(plop, id, &offer, cx));
             })
         }));
-        if self.way.contains(&id) {
+        if self.is_on_way(&id) {
             return entries;
         }
         let (favorite, read) = (item.favorite, item.read);
@@ -167,15 +167,16 @@ impl Items {
         self.plop.update(cx, |plop, cx| plop.ask(Some(asking), cx));
     }
 
-    /// Asks about removing a thing, or all that's selected.
     pub(super) fn ask_to_remove(&self, id: Id, cx: &mut Context<Self>) {
-        let items = match self.selected.is_empty() {
-            true if self.way.contains(&id) => return,
-            true => vec![id],
-            false if self.selecting.is_some() => return,
-            false => self.selected_ids(),
-        };
-        self.ask_to_remove_all(items, cx);
+        if !self.is_on_way(&id) {
+            self.ask_to_remove_all(vec![id], cx);
+        }
+    }
+
+    pub(super) fn ask_to_remove_selected(&self, cx: &mut Context<Self>) {
+        if self.selecting.is_none() {
+            self.ask_to_remove_all(self.selected_ids(), cx);
+        }
     }
 
     pub(super) fn ask_to_remove_all(&self, items: Vec<Id>, cx: &mut Context<Self>) {

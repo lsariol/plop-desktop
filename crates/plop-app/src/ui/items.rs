@@ -24,7 +24,7 @@ use gpui_component::v_flex;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
-use plop_core::{Choices, Direction, Id, Item, Kind, LibraryChange, Query, Transfer};
+use plop_core::{Choices, Cursor, Direction, Id, Item, Kind, LibraryChange, Query, Transfer};
 
 use super::details::{Details, Went};
 use super::shelf::{Placed, Row, Shelf, Step, TITLE};
@@ -32,7 +32,7 @@ use super::tagging::Tagging;
 use super::tile::{self, Marks};
 use super::widgets::{big, logo, main_button, plain_button, soft, strong};
 use crate::app::{News, Page, Plop};
-use crate::library::catalog::Catalog;
+use crate::library::catalog::{Catalog, Spot, cursor};
 use crate::library::filter::Filter;
 use crate::library::{self, Group, Thing, transfer_of};
 use crate::preferences::View;
@@ -107,6 +107,14 @@ struct Reading {
     ended: HashSet<Id>,
 }
 
+/// Where the keyboard is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Place {
+    thing: Cursor,
+    /// In the list. Only about there while its day isn't read.
+    index: usize,
+}
+
 pub struct Items {
     plop: Entity<Plop>,
     direction: Direction,
@@ -114,7 +122,7 @@ pub struct Items {
     focus: FocusHandle,
     scroll: ScrollHandle,
     /// On their way, and above everything else.
-    way: Vec<Id>,
+    way: Vec<Cursor>,
     catalog: Catalog,
     reading: Reading,
     filter: Filter,
@@ -131,10 +139,13 @@ pub struct Items {
     shelf: Shelf,
     /// The first thing in sight, and how much of its row is above.
     held: Option<(Id, f32)>,
-    /// Where the keyboard is.
-    current: Option<Id>,
-    /// Where it's going, until that was read.
+    /// None while there's nothing to be on, or until it was read.
+    current: Option<Place>,
+    /// Where the keyboard goes once that was read. While the details of something show that left
+    /// the list, what comes after it is here.
     going: Option<usize>,
+    /// The thing that shows the keyboard's place, and is in sight. Keys act only on that.
+    marked: Option<Id>,
     /// Where selecting several began.
     anchor: Option<Id>,
     selected: HashSet<Id>,
@@ -144,6 +155,14 @@ pub struct Items {
     details: Option<Entity<Details>>,
     menu: Option<Menu>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// Where a transfer is in the list, or will be once it's over.
+fn place_of(transfer: &Transfer) -> Cursor {
+    Cursor {
+        at: transfer.added_at,
+        id: transfer.id,
+    }
 }
 
 fn now() -> i64 {
@@ -213,6 +232,7 @@ impl Items {
             held: None,
             current: None,
             going: None,
+            marked: None,
             anchor: None,
             selected: HashSet::new(),
             selecting: None,
@@ -258,17 +278,10 @@ impl Items {
     /// Lets go of what isn't in the library any more, before anything else is read.
     fn forget(&mut self, change: &LibraryChange) {
         self.reading.ended.extend(&change.added);
-        let here = self.current.filter(|id| change.gone.contains(id));
-        if let Some(here) = here.and_then(|id| self.index_of(&id)) {
-            // The keyboard stays where it was, on what moved up there.
-            let gone = change.gone.iter().filter_map(|id| self.index_of(id));
-            self.going = Some(here - gone.filter(|index| *index < here).count());
-        }
         self.catalog.remove(&change.gone);
         self.selected.retain(|id| !change.gone.contains(id));
-        for one in [&mut self.current, &mut self.anchor] {
-            *one = one.filter(|id| !change.gone.contains(id));
-        }
+        self.anchor = self.anchor.filter(|id| !change.gone.contains(id));
+        self.keep_place();
     }
 
     /// Looks for something else, or in another account.
@@ -307,11 +320,13 @@ impl Items {
                         this.reading.problem = None;
                         if std::mem::take(&mut this.reading.is_new) {
                             this.catalog = Catalog::default();
-                            (this.current, this.held, this.going) = (None, None, None);
+                            (this.held, this.going) = (None, None);
+                            // From the details, the next one is still the next one.
+                            this.current = this.current.filter(|_| this.details.is_some());
                             this.scroll_to(0.);
                         }
                         this.catalog.renew(&days, page, &TimeZone::system());
-                        this.way.retain(|id| !ended.contains(id));
+                        this.way.retain(|thing| !ended.contains(&thing.id));
                         this.arrange(cx);
                     }
                     Err(problem) => {
@@ -401,9 +416,10 @@ impl Items {
                 && self.view(cx) != View::Gallery
                 && t.direction == self.direction
                 && (!t.state.is_finished()
-                    || self.way.contains(&t.id) && self.catalog.index_of(&t.id).is_none())
+                    || self.is_on_way(&t.id) && self.catalog.index_of(&t.id).is_none())
         };
-        self.way = transfers.iter().filter(is_shown).map(|t| t.id).collect();
+        let shown = transfers.iter().filter(is_shown);
+        self.way = shown.map(place_of).collect();
         let today = today();
         self.named_on = Some(today);
         self.groups.clear();
@@ -418,6 +434,53 @@ impl Items {
             title: library::day_title(section.date, today),
             count: section.count,
         }));
+        self.keep_place();
+    }
+
+    fn find_spot(&self, thing: Cursor) -> Spot {
+        if let Some(at) = self.way.iter().position(|known| known.id == thing.id) {
+            return Spot::Here(at);
+        }
+        let first = self.way.len();
+        match self.catalog.find(thing, &TimeZone::system()) {
+            Spot::Here(at) => Spot::Here(first + at),
+            Spot::Gone(at) => Spot::Gone(first + at),
+            Spot::Unread(range) => Spot::Unread(first + range.start..first + range.end),
+        }
+    }
+
+    /// Follows the thing the keyboard is on after the list changed. If it left, the keyboard stays
+    /// where it was, on what moved up there.
+    fn keep_place(&mut self) {
+        let Some(place) = self.current else {
+            return;
+        };
+        let index = match self.find_spot(place.thing) {
+            Spot::Here(index) => index,
+            Spot::Unread(range) => place.index.clamp(range.start, range.end - 1),
+            Spot::Gone(index) if self.details.is_some() => {
+                self.going = Some(index);
+                return;
+            }
+            Spot::Gone(index) => return self.go_to(index),
+        };
+        self.current = Some(Place { index, ..place });
+        self.going = None;
+    }
+
+    /// Moves the keyboard to something, or as near to it as there's anything.
+    fn go_to(&mut self, index: usize) {
+        let index = self.count().checked_sub(1).map(|last| index.min(last));
+        self.current = index.and_then(|index| self.place_at(index));
+        self.going = index.filter(|_| self.current.is_none());
+    }
+
+    fn place_at(&self, index: usize) -> Option<Place> {
+        let thing = match self.way.get(index) {
+            Some(thing) => *thing,
+            None => cursor(self.catalog.get(index - self.way.len())?),
+        };
+        Some(Place { thing, index })
     }
 
     fn count(&self) -> usize {
@@ -427,7 +490,7 @@ impl Items {
     /// Something in the list. None if it wasn't read yet.
     fn item(&self, index: usize, cx: &App) -> Option<Item> {
         match self.way.get(index) {
-            Some(id) => self.transfer(id, cx).map(library::item_of),
+            Some(thing) => self.transfer(&thing.id, cx).map(library::item_of),
             None => self.catalog.get(index - self.way.len()).cloned(),
         }
     }
@@ -439,14 +502,18 @@ impl Items {
     }
 
     fn id_of(&self, index: usize) -> Option<Id> {
-        let known = self.way.get(index).copied();
+        let known = self.way.get(index).map(|thing| thing.id);
         let read = || self.catalog.get(index - self.way.len());
         known.or_else(|| read().map(|item| item.id))
     }
 
     fn index_of(&self, id: &Id) -> Option<usize> {
-        let on_way = self.way.iter().position(|known| known == id);
+        let on_way = self.way.iter().position(|known| known.id == *id);
         on_way.or_else(|| Some(self.way.len() + self.catalog.index_of(id)?))
+    }
+
+    fn is_on_way(&self, id: &Id) -> bool {
+        self.way.iter().any(|known| known.id == *id)
     }
 
     fn known(&self, id: &Id) -> Option<&Item> {
@@ -455,8 +522,7 @@ impl Items {
 
     fn card(&self, item: &Item, cx: &App) -> Card {
         let on_way = self
-            .way
-            .contains(&item.id)
+            .is_on_way(&item.id)
             .then(|| self.transfer(&item.id, cx));
         let mut card = match on_way.flatten() {
             Some(transfer) => card_of(transfer, false, &self.plop, cx),
@@ -498,12 +564,8 @@ impl Items {
                 self.scroll_to(row.top + above.min(row.height));
             }
         }
-        let last = self.count().checked_sub(1);
-        self.going = self.going.and_then(|index| Some(index.min(last?)));
-        if let Some(index) = self.going
-            && let Some(id) = self.id_of(index)
-        {
-            (self.current, self.going) = (Some(id), None);
+        if let Some(index) = self.going {
+            self.go_to(index);
         }
         let most = (self.shelf.height - page).max(0.);
         if self.top() > most {
@@ -536,7 +598,7 @@ impl Items {
     fn jump_to(&mut self, date: Date, window: &mut Window, cx: &mut Context<Self>) {
         let last = self.catalog.len().saturating_sub(1);
         let index = self.way.len() + self.catalog.start_of(date).unwrap_or(last);
-        self.going = Some(index);
+        self.go_to(index);
         if let Some(row) = self.shelf.row_of(index) {
             self.scroll_to(row.top - TITLE * self.shelf.scale);
         }
@@ -545,9 +607,8 @@ impl Items {
         cx.notify();
     }
 
-    fn here(&self) -> usize {
-        let current = self.current.and_then(|id| self.index_of(&id));
-        self.going.or(current).unwrap_or(0)
+    fn here(&self) -> Option<usize> {
+        self.going.or(self.current.map(|place| place.index))
     }
 
     fn select(&mut self, indexes: RangeInclusive<usize>, cx: &mut Context<Self>) {
@@ -628,27 +689,24 @@ impl Items {
             "end" => Some(Step::Last),
             _ => None,
         };
-        let here = self.here();
         if let Some(step) = step {
             let page = f32::from(self.scroll.bounds().size.height);
-            let there = self.shelf.step(here, step, page);
+            let there = match self.here() {
+                Some(here) => self.shelf.step(here, step, page),
+                None => self.first_in_sight(),
+            };
             if held.shift {
-                self.select_to(there, here, cx);
+                self.select_to(there, self.here().unwrap_or(there), cx);
             }
-            (self.current, self.going) = (self.id_of(there), Some(there));
+            self.go_to(there);
             self.reveal(there);
         } else {
-            let Some(id) = self.id_of(here) else {
-                return;
-            };
             match event.keystroke.key.as_str() {
-                "enter" => self.show(id, window, cx),
-                "space" => self.toggle(id),
                 "a" if held.control => self.select(0..=self.count() - 1, cx),
                 "escape" if !self.selected.is_empty() => self.clear_selection(),
-                "delete" => self.ask_to_remove(id, cx),
-                "menu" => self.open_menu(id, None, window, cx),
-                "f10" if held.shift => self.open_menu(id, None, window, cx),
+                "delete" if !self.selected.is_empty() => self.ask_to_remove_selected(cx),
+                key @ ("enter" | "space" | "delete" | "menu") => self.act(key, window, cx),
+                "f10" if held.shift => self.act("menu", window, cx),
                 _ => return,
             }
         }
@@ -656,15 +714,41 @@ impl Items {
         cx.notify();
     }
 
+    /// Does something with the thing the keyboard is on. If that can't be seen, the key only shows
+    /// where it is.
+    fn act(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let place = self.current.filter(|_| self.going.is_none());
+        let Some(place) = place.filter(|place| self.marked == Some(place.thing.id)) else {
+            if self.here().is_none() {
+                self.go_to(self.first_in_sight());
+            }
+            return self.here().into_iter().for_each(|index| self.reveal(index));
+        };
+        let id = place.thing.id;
+        match key {
+            "enter" => self.show(id, window, cx),
+            "space" => self.toggle(id),
+            "delete" => self.ask_to_remove(id, cx),
+            _ => self.open_menu(id, None, window, cx),
+        }
+    }
+
+    fn first_in_sight(&self) -> usize {
+        let held = self.held.and_then(|(id, _)| self.index_of(&id));
+        held.unwrap_or(0)
+    }
+
     fn click(&mut self, id: Id, event: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let index = self.index_of(&id).unwrap_or(0);
+        let Some(index) = self.index_of(&id) else {
+            return;
+        };
+        self.go_to(index);
         match pressed(event.modifiers(), event.click_count()) {
             Pressed::Open => self.show(id, window, cx),
             Pressed::Select => self.select(index..=index, cx),
             Pressed::Toggle => self.toggle(id),
             Pressed::Extend => self.select_to(index, index, cx),
         }
-        (self.current, self.going) = (Some(id), None);
         cx.notify();
     }
 
@@ -680,7 +764,12 @@ impl Items {
     // One thing by itself
 
     fn show(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
-        (self.current, self.going) = (Some(id), None);
+        let in_list = self.index_of(&id).and_then(|index| self.place_at(index));
+        self.current = in_list.or_else(|| {
+            let thing = place_of(self.transfer(&id, cx)?);
+            Some(Place { thing, index: 0 })
+        });
+        self.going = None;
         self.menu = None;
         let (plop, thumbnails) = (self.plop.clone(), self.thumbnails.clone());
         let details = cx.new(|cx| Details::new(plop, thumbnails, id, window, cx));
@@ -697,6 +786,7 @@ impl Items {
         .detach();
         details.focus_handle(cx).focus(window, cx);
         self.details = Some(details);
+        self.keep_place();
         cx.notify();
     }
 
@@ -713,22 +803,29 @@ impl Items {
 
     /// Shows the one after or before it in the list, as far as the list was read.
     fn show_next(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let here = self.current.and_then(|id| self.index_of(&id));
-        let next = here.and_then(|here| match forward {
+        let left = self.going.is_some();
+        let next = self.here().and_then(|here| match forward {
+            // What came after something that left is in its place now.
+            true if left => Some(here),
             true => Some(here + 1),
             false => here.checked_sub(1),
         });
-        if let Some(id) = next.and_then(|index| self.id_of(index)) {
+        let Some(next) = next.filter(|next| *next < self.count()) else {
+            return;
+        };
+        if let Some(id) = self.id_of(next) {
             self.show(id, window, cx);
-            // So the one after that is read in time.
-            let near = next.unwrap_or(0);
-            self.read_more(near..near + 20, cx);
         }
+        // So the ones after that are read in time.
+        self.read_more(next.saturating_sub(5)..next + 20, cx);
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.details = None;
-        if let Some(index) = self.current.and_then(|id| self.index_of(&id)) {
+        if let Some(index) = self.going {
+            self.go_to(index);
+        }
+        if let Some(index) = self.here() {
             self.reveal(index);
         }
         self.focus.focus(window, cx);
@@ -810,10 +907,17 @@ impl Items {
         let view = self.view(cx);
         self.fit(room, view, cx);
         let has_focus = self.focus.is_focused(window) && window.last_input_was_keyboard();
-        if has_focus && self.current.is_none() {
-            self.current = self.held.map(|(id, _)| id);
+        if has_focus && self.here().is_none() {
+            self.go_to(self.first_in_sight());
         }
         let (top, bottom) = (self.top(), self.top() + f32::from(room.height));
+        let marked = self.current.filter(|place| {
+            let row = self.shelf.row_of(place.index);
+            has_focus
+                && self.id_of(place.index) == Some(place.thing.id)
+                && row.is_some_and(|row| row.top < bottom && row.top + row.height > top)
+        });
+        self.marked = marked.map(|place| place.thing.id);
         let rows = self.shelf.within(top - AHEAD, bottom + AHEAD);
         let rows = self.shelf.rows[rows].to_vec();
         let things = self.things_in(&rows, cx);
@@ -891,7 +995,7 @@ impl Items {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = thing.id;
-        let is_current = self.current == Some(id);
+        let is_current = self.current.is_some_and(|place| place.thing.id == id);
         let is_selected = self.selected.contains(&id);
         let copied = self.plop.read(cx).copied;
         let marks = Marks {
@@ -1116,10 +1220,10 @@ mod tests {
     /// Where the keyboard is, and what's selected.
     fn state_of(items: &Entity<Items>, cx: &mut VisualTestContext) -> (Option<usize>, Vec<usize>) {
         items.read_with(cx, |items, _| {
-            let index = |id| items.index_of(id).unwrap();
+            let index = |id: &Id| items.index_of(id).unwrap();
             let mut selected: Vec<_> = items.selected.iter().map(index).collect();
             selected.sort();
-            (items.current.as_ref().map(index), selected)
+            (items.current.map(|place| index(&place.thing.id)), selected)
         })
     }
 
@@ -1280,7 +1384,7 @@ mod tests {
         toggle(&items, Part::Favorites, cx);
         // Once it's over, it takes its place among the others and is there once.
         let all = count(&items, cx);
-        let id = items.read_with(cx, |items, _| items.way[0]);
+        let id = items.read_with(cx, |items, _| items.way[0].id);
         items.update(cx, |items, cx| {
             let decline = Command::Decline { transfer: id };
             items
@@ -1321,6 +1425,76 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_keyboard_stays_where_something_left_the_list(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("received", cx);
+        let cx = &mut cx;
+        items.update(cx, |items, cx| {
+            let all = items.catalog.known().map(|item| item.id).collect();
+            items.set_read(all, false, cx);
+        });
+        let new = toggle(&items, Part::Unread, cx);
+        let ids = items.read_with(cx, |items, _| {
+            let ids = (0..new).map(|index| items.id_of(index).unwrap());
+            ids.collect::<Vec<_>>()
+        });
+        let current = |cx: &mut VisualTestContext| {
+            items.read_with(cx, |items, _| items.current.map(|place| place.thing.id))
+        };
+        // It was seen now, so it isn't new any more.
+        press("right right enter", cx);
+        wait(cx);
+        assert_eq!(count(&items, cx), new - 1);
+        assert_eq!(current(cx), Some(ids[2]), "it's still open");
+        // The next one is still the next one.
+        press("right", cx);
+        wait(cx);
+        assert_eq!(current(cx), Some(ids[3]));
+        press("left", cx);
+        wait(cx);
+        assert_eq!(current(cx), Some(ids[1]));
+        press("escape", cx);
+        wait(cx);
+        // What was after it moved up.
+        assert_eq!(current(cx), Some(ids[4]));
+        press("delete", cx);
+        let asking = items.read_with(cx, |items, cx| items.plop.read(cx).asking.clone());
+        assert_eq!(asking, Some(crate::app::Asking::Forget(vec![ids[4]])));
+    }
+
+    #[gpui::test]
+    fn keys_act_only_on_what_shows_the_keyboard(cx: &mut TestAppContext) {
+        let (items, mut cx) = library("many", cx);
+        let cx = &mut cx;
+        press("right down", cx);
+        let before = state_of(&items, cx).0;
+        // With the mouse, far away and back.
+        for part in (0..=60).chain([30]) {
+            items.update(cx, |items, cx| {
+                items.scroll_to(items.shelf.height * part as f32 / 60.);
+                cx.notify();
+            });
+            wait(cx);
+        }
+        items.read_with(cx, |items, _| {
+            let thing = items.current.expect("the keyboard is somewhere").thing;
+            assert_eq!(items.index_of(&thing.id), None, "it was let go");
+        });
+        let asking = |cx: &mut VisualTestContext| {
+            items.read_with(cx, |items, cx| items.plop.read(cx).asking.is_some())
+        };
+        press("delete", cx);
+        assert!(!asking(cx));
+        wait(cx);
+        // It only came back into sight.
+        assert_eq!(state_of(&items, cx).0, before);
+        assert!(items.read_with(cx, |items, _| items.top()) < 1000.);
+        press("right", cx);
+        assert_eq!(state_of(&items, cx).0, before.map(|index| index + 1));
+        press("delete", cx);
+        assert!(asking(cx));
+    }
+
+    #[gpui::test]
     fn the_calendar_leads_to_a_day(cx: &mut TestAppContext) {
         let (items, mut cx) = library("many", cx);
         let cx = &mut cx;
@@ -1328,7 +1502,7 @@ mod tests {
         cx.update(|window, cx| items.update(cx, |items, cx| items.jump_to(date, window, cx)));
         wait(cx);
         items.read_with(cx, |items, _| {
-            let index = items.index_of(&items.current.unwrap()).unwrap();
+            let index = items.current.unwrap().index;
             assert_eq!(items.catalog.start_of(date), Some(index));
             let row = items.shelf.row_of(index).unwrap();
             assert_eq!(items.top(), row.top - TITLE);
