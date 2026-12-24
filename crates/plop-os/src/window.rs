@@ -16,6 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetForegroundWindow, SetWindowPos, ShowWindow, SystemParametersInfoW,
 };
+use windows_registry::CURRENT_USER;
 
 fn handle(window: isize) -> HWND {
     HWND(std::ptr::without_provenance_mut(window.cast_unsigned()))
@@ -81,6 +82,14 @@ pub fn color_title_bar(window: isize, color: Option<u32>) {
             size_of::<COLORREF>() as u32,
         );
     }
+}
+
+/// How much larger than usual a person made the text in Windows, from 1 to 2.25.
+pub fn text_scale() -> f32 {
+    let percent = CURRENT_USER
+        .open(r"Software\Microsoft\Accessibility")
+        .and_then(|key| key.get_u32("TextScaleFactor"));
+    percent.map_or(1., |percent| percent.clamp(100, 225) as f32 / 100.)
 }
 
 /// The colors (0xRRGGBB) of the contrast theme a person chose in Windows.

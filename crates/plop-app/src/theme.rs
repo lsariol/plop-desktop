@@ -12,15 +12,17 @@ const FONT: &str = "Figtree";
 /// Windows' own, if Plop's can't be used. It also shows the letters that Plop's doesn't have.
 const PLAIN_FONT: &str = "Segoe UI";
 
-struct Current(Palette);
+/// The colors, and how much larger than usual the text is.
+#[derive(PartialEq)]
+struct Current(Palette, f32);
 impl Global for Current {}
 
 struct Font(&'static str);
 impl Global for Font {}
 
-/// Colors a test asks for, whatever Windows is set to.
+/// Colors and a text size that a test asks for, whatever Windows is set to.
 #[cfg(test)]
-pub struct Forced(pub Palette);
+pub struct Forced(pub Palette, pub f32);
 #[cfg(test)]
 impl Global for Forced {}
 
@@ -36,7 +38,7 @@ impl Colors for App {
     }
 
     fn text_scale(&self) -> f32 {
-        f32::from(Theme::global(self).font_size) / 16.
+        self.global::<Current>().1
     }
 }
 
@@ -65,12 +67,19 @@ pub fn load_font(cx: &mut App) {
     cx.set_global(Font(font));
 }
 
+/// What Windows is set to: its app theme and how large the text is.
+fn in_windows(cx: &App) -> Current {
+    #[cfg(test)]
+    return match cx.try_global::<Forced>() {
+        Some(forced) => Current(forced.0, forced.1),
+        None => Current(palette(cx), 1.),
+    };
+    #[cfg(not(test))]
+    Current(palette(cx), plop_os::window::text_scale())
+}
+
 /// Windows' app theme, except that a contrast theme always counts.
 fn palette(cx: &App) -> Palette {
-    #[cfg(test)]
-    if let Some(forced) = cx.try_global::<Forced>() {
-        return forced.0;
-    }
     if let Some(theme) = plop_os::window::contrast_theme() {
         return in_contrast(theme);
     }
@@ -106,18 +115,19 @@ pub fn in_contrast(theme: ContrastTheme) -> Palette {
     }
 }
 
-/// Reads Windows' theme again, and answers whether the colors changed.
+/// Reads Windows' theme and text size again, and answers whether either changed.
 pub fn refresh(cx: &mut App) -> bool {
-    let palette = palette(cx);
-    if cx.try_global::<Current>().is_some_and(|c| c.0 == palette) {
+    let current = in_windows(cx);
+    if cx.try_global::<Current>() == Some(&current) {
         return false;
     }
-    cx.set_global(Current(palette));
-    apply(palette, cx);
+    let Current(palette, scale) = current;
+    cx.set_global(current);
+    apply(palette, scale, cx);
     true
 }
 
-fn apply(p: Palette, cx: &mut App) {
+fn apply(p: Palette, scale: f32, cx: &mut App) {
     let mode = if p.is_dark {
         ThemeMode::Dark
     } else {
@@ -127,6 +137,7 @@ fn apply(p: Palette, cx: &mut App) {
     Theme::change(mode, None, cx);
     Theme::update(cx, |theme| {
         theme.font_family = font.into();
+        theme.font_size = px(16. * scale);
         theme.radius = px(12.);
         theme.radius_lg = px(16.);
         theme.shadow = false;

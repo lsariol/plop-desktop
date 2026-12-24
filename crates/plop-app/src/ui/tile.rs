@@ -451,6 +451,7 @@ fn face(
                 soft(page.clone(), cx)
                     .text_color(color(detail))
                     .line_height(em(19.))
+                    .text_ellipsis()
                     .line_clamp(((height / cx.text_scale() - 85.) / 19.).floor().max(1.) as usize),
             )
             .into_any_element(),

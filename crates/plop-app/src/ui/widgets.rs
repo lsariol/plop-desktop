@@ -235,6 +235,8 @@ fn symbol_in(
         .ghost()
         .focus_ring(false)
         .size(em(32.))
+        // The button's own would cut off the symbol's edges.
+        .px(px(0.))
         .rounded(px(10.))
         .child(icon(symbol, tint, 16.))
         .tooltip(words.clone())
@@ -362,9 +364,10 @@ pub fn picker<T: Copy + 'static>(
                 .child(div().min_w_0().truncate().child(shown))
                 .child(icon("chevron-down", p.muted, 16.)),
         );
+    let scale = cx.text_scale();
     let list = with_menu(id, button, cx, move |menu, window| {
         let menu = menu
-            .max_w(px(420.))
+            .max_w(px(420. * scale))
             .max_h(window.viewport_size().height * 0.6)
             .scrollable(true);
         choices.iter().fold(menu, |menu, choice| {
@@ -489,6 +492,6 @@ pub fn page(id: &'static str, content: Div) -> Scroll {
     let content = div()
         .px(px(32.))
         .py(px(28.))
-        .child(content.w_full().max_w(px(720.)).pb(px(24.)));
+        .child(content.w_full().max_w(em(720.)).pb(px(24.)));
     scroll(id, content)
 }

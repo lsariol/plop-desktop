@@ -27,6 +27,8 @@ use crate::ui::widgets::{
 
 /// A page with less room shows a symbol instead of words in its head.
 const ROOMY: f32 = 620.;
+/// With even less, the title has a line of its own.
+const NARROW: f32 = 370.;
 /// Tags the filters show before all of them are asked for.
 const FEW_TAGS: usize = 16;
 const LONGEST_NAME: usize = 32;
@@ -129,12 +131,18 @@ impl Items {
                 Some(symbol_button("folder", "folder-open", FOLDER, cx).on_click(open))
             }
         };
-        h_flex()
-            .min_h(em(40.))
-            .gap(px(12.))
-            .child(big(self.label(), 26.).flex_1().min_w_0().truncate())
-            .child(views)
-            .children(folder)
+        let title = big(self.label(), 26.);
+        let row = h_flex().min_h(em(40.)).gap(px(12.));
+        match width >= NARROW {
+            true => row
+                .child(title.flex_1().min_w_0().truncate())
+                .child(views)
+                .children(folder),
+            false => v_flex()
+                .gap(px(8.))
+                .child(title)
+                .child(row.child(views).children(folder)),
+        }
     }
 
     pub(super) fn change_view(&mut self, to: View, cx: &mut Context<Self>) {

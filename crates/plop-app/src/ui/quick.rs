@@ -2,14 +2,14 @@
 
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, Styled as _, Subscription, Window, actions, div, px,
+    ParentElement as _, Render, Styled as _, Subscription, Window, actions, div,
 };
 
 use super::composer::{Composer, drop_area};
 use super::look_like_plop;
 use crate::app::Plop;
 use crate::drafts::Place;
-use crate::theme::{Colors as _, color};
+use crate::theme::{Colors as _, color, em};
 
 actions!(quick_send, [Dismiss]);
 
@@ -73,7 +73,7 @@ impl Render for QuickSend {
             .size_full()
             .bg(color(p.background))
             .text_color(color(p.text))
-            .text_size(px(15.))
+            .text_size(em(15.))
             .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
                 this.plop.update(cx, Plop::close_quick_send);
             }))

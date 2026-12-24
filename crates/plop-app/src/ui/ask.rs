@@ -3,9 +3,9 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
-    IntoElement, KeyBinding, NoAction, ParentElement as _, Render, Styled as _, Subscription,
-    Window, div, px,
+    AnyElement, App, AppContext as _, Context, Div, Entity, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyBinding, NoAction, ParentElement as _, Render,
+    SharedString, Styled as _, Subscription, Window, div, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::radio::RadioGroup;
@@ -20,7 +20,7 @@ use crate::app::{Asking, Plop};
 use crate::present::{self, Tone};
 use crate::removal::{Choice, Inboxes, Removal};
 use crate::text::{count, keeps_words, plain, shorten};
-use crate::theme::{Colors as _, color};
+use crate::theme::{Colors as _, color, em};
 
 /// Enter presses the button that has the focus, instead of closing the question.
 pub fn bind_keys(cx: &mut App) {
@@ -52,11 +52,12 @@ impl Ask {
             let field = field.focus_handle(cx);
             window.defer(cx, move |window, cx| field.focus(window, cx));
         }
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
             let plop = plop.clone();
             let p = cx.colors();
+            let most = window.viewport_size().width - px(32.);
             dialog
-                .w(px(500.))
+                .w(px(500. * cx.text_scale()).min(most))
                 .close_button(false)
                 .bg(color(p.surface))
                 .border_color(color(p.border))
@@ -414,44 +415,41 @@ impl Ask {
         let below = if is_apart { inboxes.take() } else { None };
         let taken = if below.is_some() { px(435.) } else { px(300.) };
         let room = (height - taken).clamp(px(120.), px(400.));
-        v_flex()
-            .gap(px(16.))
-            .child(big(format!("Remove {name}?"), 21.).truncate())
-            .child(div().line_height(px(22.)).child(words))
+        // With large text there's room for nothing that scrolls by itself.
+        let is_large = cx.text_scale() > 1.2;
+        let title = format!("Remove {}?", shorten(&name, present::SHORT_NAME));
+        let content = question(title, words)
             .children((!removal.lost.is_empty()).then(|| {
-                scroll(
-                    "lost",
-                    v_flex()
-                        .children(removal.lost.iter().map(|(lost, choice)| {
-                            let id = lost.id;
-                            let name = plain(&lost.name);
-                            let selector = format!("lost {name}");
-                            let row = row(cx)
-                                .debug_selector(|| selector)
-                                .child(
-                                    v_flex().child(strong(name).truncate()).child(
-                                        soft(
-                                            format!(
-                                                "Code {}. {}",
-                                                id.short(),
-                                                present::approved_by(&snapshot, &lost.approved_by)
-                                                    .unwrap_or_default()
-                                            ),
-                                            cx,
-                                        )
-                                        .line_clamp(2),
-                                    ),
-                                )
-                                .child(
-                                    RadioGroup::horizontal(gpui::SharedString::from(format!(
-                                        "choice {id}"
-                                    )))
-                                    .child(choice_button("keep", "Keep"))
-                                    .child(choice_button("remove", "Remove too"))
-                                    .selected_index(
-                                        choice.map(|c| usize::from(c == Choice::Remove)),
+                let lost = v_flex()
+                    .children(removal.lost.iter().map(|(lost, choice)| {
+                        let id = lost.id;
+                        let name = plain(&lost.name);
+                        let selector = format!("lost {name}");
+                        let row = row(cx)
+                            .debug_selector(|| selector)
+                            .child(
+                                v_flex().child(strong(name).truncate()).child(
+                                    soft(
+                                        format!(
+                                            "Code {}. {}",
+                                            id.short(),
+                                            present::approved_by(&snapshot, &lost.approved_by)
+                                                .unwrap_or_default()
+                                        ),
+                                        cx,
                                     )
-                                    .on_change(cx.listener(move |this, chosen: &usize, _, cx| {
+                                    .line_clamp(2),
+                                ),
+                            )
+                            .child(
+                                RadioGroup::horizontal(gpui::SharedString::from(format!(
+                                    "choice {id}"
+                                )))
+                                .child(choice_button("keep", "Keep"))
+                                .child(choice_button("remove", "Remove too"))
+                                .selected_index(choice.map(|c| usize::from(c == Choice::Remove)))
+                                .on_change(cx.listener(
+                                    move |this, chosen: &usize, _, cx| {
                                         let choice = match chosen {
                                             0 => Choice::Keep,
                                             _ => Choice::Remove,
@@ -464,17 +462,24 @@ impl Ask {
                                             }
                                             cx.notify();
                                         });
-                                    })),
-                                );
-                            reach(gpui::SharedString::from(format!("lost {id}")), row)
-                        }))
-                        .children(inboxes),
-                )
-                .max_height(room)
+                                    },
+                                )),
+                            );
+                        reach(gpui::SharedString::from(format!("lost {id}")), row)
+                    }))
+                    .children(inboxes);
+                match is_large {
+                    true => lost.into_any_element(),
+                    false => scroll("lost", lost).max_height(room).into_any_element(),
+                }
             }))
-            .children(below)
-            .child(self.buttons("Cancel", "Remove", Self::remove, cx))
-            .into_any_element()
+            .children(below);
+        let buttons = self.buttons("Cancel", "Remove", Self::remove, cx);
+        if is_large {
+            return whole(content, buttons, window, cx);
+        }
+        let all = v_flex().gap(px(16.)).child(content).child(buttons);
+        all.into_any_element()
     }
 }
 
@@ -508,7 +513,7 @@ impl Ask {
         let section = v_flex()
             .debug_selector(|| "inboxes".into())
             .gap(px(8.))
-            .line_height(px(22.))
+            .line_height(em(22.))
             .when(is_below_others, |section| {
                 // Without its name, "it" could be the device right above.
                 let whose = match removal.inboxes() {
@@ -548,12 +553,6 @@ impl Ask {
 
 impl Render for Ask {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let question = |title: &'static str, words: &'static str| {
-            v_flex()
-                .gap(px(16.))
-                .child(big(title, 21.))
-                .child(div().line_height(px(22.)).child(words))
-        };
         let removal = match &self.plop.read(cx).asking {
             Some(Asking::Remove(removal)) => Some(removal.clone()),
             _ => None,
@@ -562,89 +561,103 @@ impl Render for Ask {
             return self.removal(&removal, window, cx);
         }
         if let Some((title, words, go)) = self.about_things(cx) {
-            return v_flex()
-                .gap(px(16.))
-                .child(big(title, 21.))
-                .child(div().line_height(px(22.)).child(words))
-                .child(self.buttons("Cancel", go, Self::go_ahead, cx))
-                .into_any_element();
+            let buttons = self.buttons("Cancel", go, Self::go_ahead, cx);
+            return whole(question(title, words), buttons, window, cx);
         }
-        match &self.plop.read(cx).asking {
-            Some(Asking::Quit) => question(
-                "Something is still on its way",
-                "If you quit now, it stops and goes on the next time Plop runs.",
-            )
-            .child(self.buttons(
-                "Keep running",
-                "Quit anyway",
-                |this, cx| this.plop.update(cx, Plop::quit),
-                cx,
-            ))
-            .into_any_element(),
-            Some(Asking::Install) => question(
-                "Something is still on its way",
-                "If Plop updates now, it stops and goes on right after. Otherwise the update waits for a quiet moment.",
-            )
-            .child(self.buttons(
-                "Update later",
-                "Install now",
-                |this, cx| {
-                    this.close(cx);
-                    this.plop.update(cx, Plop::install_update);
-                },
-                cx,
-            ))
-            .into_any_element(),
-            Some(Asking::SignOut) => question(
-                "Sign out of Plop?",
-                if self.plop.read(cx).outbox.has_draft() {
-                    "What you wrote but didn't send is discarded. Nothing arrives on this PC until you sign in again. Files you already received stay where they are."
-                } else {
-                    "Nothing arrives on this PC until you sign in again. Files you already received stay where they are."
-                },
-            )
-            .child(self.buttons(
-                "Cancel",
-                "Sign out",
-                |this, cx| {
-                    this.run(Command::SignOut, "You're signed out.", |_, _, _| {}, cx);
-                },
-                cx,
-            ))
-            .into_any_element(),
-            Some(Asking::ChangePassword) => question(
-                "Change your password",
-                "Your devices stay signed in. You need the new password to add another one.",
-            )
-            .child(field("New password", &self.password, true, cx))
-            .child(field("The same again", &self.again, true, cx))
-            .child(self.buttons("Cancel", "Change password", Self::change_password, cx))
-            .into_any_element(),
-            Some(Asking::Rename(_)) => question(
-                "Rename this device",
-                "All your devices show the new name.",
-            )
-            .child(field("Name", &self.name, false, cx))
-            .child(self.buttons("Cancel", "Rename", Self::rename, cx))
-            .into_any_element(),
-            Some(Asking::NewTag) => question(
-                "New tag",
-                "Tags are the same on all your devices.",
-            )
-            .child(field("Name", &self.name, false, cx))
-            .child(self.buttons("Cancel", "Make tag", Self::make_tag, cx))
-            .into_any_element(),
-            Some(Asking::RenameTag(_)) => question(
-                "Rename this tag",
-                "All your devices show the new name.",
-            )
-            .child(field("Name", &self.name, false, cx))
-            .child(self.buttons("Cancel", "Rename", Self::rename_tag, cx))
-            .into_any_element(),
-            _ => div().into_any_element(),
-        }
-        .into_any_element()
+        let (content, buttons) = match &self.plop.read(cx).asking {
+            Some(Asking::Quit) => (
+                question(
+                    "Something is still on its way",
+                    "If you quit now, it stops and goes on the next time Plop runs.",
+                ),
+                self.buttons(
+                    "Keep running",
+                    "Quit anyway",
+                    |this, cx| this.plop.update(cx, Plop::quit),
+                    cx,
+                ),
+            ),
+            Some(Asking::Install) => (
+                question(
+                    "Something is still on its way",
+                    "If Plop updates now, it stops and goes on right after. Otherwise the update waits for a quiet moment.",
+                ),
+                self.buttons(
+                    "Update later",
+                    "Install now",
+                    |this, cx| {
+                        this.close(cx);
+                        this.plop.update(cx, Plop::install_update);
+                    },
+                    cx,
+                ),
+            ),
+            Some(Asking::SignOut) => (
+                question(
+                    "Sign out of Plop?",
+                    if self.plop.read(cx).outbox.has_draft() {
+                        "What you wrote but didn't send is discarded. Nothing arrives on this PC until you sign in again. Files you already received stay where they are."
+                    } else {
+                        "Nothing arrives on this PC until you sign in again. Files you already received stay where they are."
+                    },
+                ),
+                self.buttons(
+                    "Cancel",
+                    "Sign out",
+                    |this, cx| {
+                        this.run(Command::SignOut, "You're signed out.", |_, _, _| {}, cx);
+                    },
+                    cx,
+                ),
+            ),
+            Some(Asking::ChangePassword) => (
+                question(
+                    "Change your password",
+                    "Your devices stay signed in. You need the new password to add another one.",
+                )
+                .child(field("New password", &self.password, true, cx))
+                .child(field("The same again", &self.again, true, cx)),
+                self.buttons("Cancel", "Change password", Self::change_password, cx),
+            ),
+            Some(Asking::Rename(_)) => (
+                question("Rename this device", "All your devices show the new name.")
+                    .child(field("Name", &self.name, false, cx)),
+                self.buttons("Cancel", "Rename", Self::rename, cx),
+            ),
+            Some(Asking::NewTag) => (
+                question("New tag", "Tags are the same on all your devices.")
+                    .child(field("Name", &self.name, false, cx)),
+                self.buttons("Cancel", "Make tag", Self::make_tag, cx),
+            ),
+            Some(Asking::RenameTag(_)) => (
+                question("Rename this tag", "All your devices show the new name.")
+                    .child(field("Name", &self.name, false, cx)),
+                self.buttons("Cancel", "Rename", Self::rename_tag, cx),
+            ),
+            _ => return div().into_any_element(),
+        };
+        whole(content, buttons, window, cx)
     }
+}
+
+fn question(title: impl Into<SharedString>, words: impl Into<SharedString>) -> Div {
+    v_flex()
+        .gap(px(16.))
+        .child(big(title, 21.))
+        .child(div().line_height(em(22.)).child(words.into()))
+}
+
+/// A question whose buttons stay in sight, however large the text and small the window.
+fn whole(content: Div, buttons: impl IntoElement, window: &Window, cx: &App) -> AnyElement {
+    let taken = px(130. + 60. * cx.text_scale());
+    let most = (window.viewport_size().height - taken).max(px(80.));
+    // Room for the ring around the control that has the focus.
+    let content = scroll("question", content.p(px(4.))).max_height(most);
+    v_flex()
+        .gap(px(12.))
+        .child(div().m(px(-4.)).child(content))
+        .child(buttons)
+        .into_any_element()
 }
 
 /// A text box with its name above it.
@@ -662,7 +675,7 @@ pub fn field(
             12.,
             Input::new(state)
                 .aria_label(name)
-                .min_h(px(42.))
+                .min_h(em(42.))
                 .bg(color(cx.colors().surface))
                 .rounded(px(12.))
                 .focus_ring(false)

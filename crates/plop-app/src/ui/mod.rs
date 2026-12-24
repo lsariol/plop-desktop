@@ -34,12 +34,13 @@ use crate::app::{Page, Plop, window_number};
 use crate::drafts::Place;
 use crate::present::{self, Stage, Tone};
 
-use crate::theme::{self, Colors as _, color};
+use crate::theme::{self, Colors as _, color, em};
 use crate::thumbnails::Thumbnails;
 use ask::Ask;
 use composer::{Composer, drop_area};
 use items::{Find, Items};
 pub use quick::QuickSend;
+use scroll::scroll;
 use tags::Tags;
 use welcome::Welcome;
 use widgets::{banner, big, icon, logo, main_button, plain_button, soft, status_line};
@@ -172,7 +173,7 @@ impl Shell {
         self.was_signed_in = stage == Stage::Main;
     }
 
-    fn main(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn main(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let page = self.plop.read(cx).page;
         let content = match page {
             Page::Received => self.received.clone().into_any_element(),
@@ -201,7 +202,7 @@ impl Shell {
         let content = h_flex()
             .size_full()
             .items_stretch()
-            .child(self.side(page, cx))
+            .child(self.side(page, window, cx))
             .child(
                 v_flex()
                     .flex_1()
@@ -214,8 +215,18 @@ impl Shell {
         drop_area("window", content, add, cx).into_any_element()
     }
 
-    fn side(&self, page: Page, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn side(
+        &self,
+        page: Page,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let p = cx.colors();
+        // Large text may not take the page's room.
+        let most = window.viewport_size().width * 0.36;
+        let width = px(216. * cx.text_scale());
+        let has_symbols = width * 0.9 < most;
+        let width = width.min(most);
         let snapshot = self.plop.read(cx).snapshot.as_ref();
         let waiting = snapshot.map_or(0, |s| s.devices.iter().filter(|d| d.waiting).count());
         let connection = snapshot.map(|s| present::connection(&s.connection));
@@ -249,7 +260,7 @@ impl Shell {
                 .focus_visible(|s| s.border_color(color(p.accent)))
                 .child(
                     h_flex()
-                        .min_h(px(42.))
+                        .min_h(em(42.))
                         .px(px(12.))
                         .py(px(8.))
                         .gap(px(12.))
@@ -263,7 +274,7 @@ impl Shell {
                                 s.hover(|s| s.bg(color(p.background)))
                             }
                         })
-                        .child(icon(picture, detail, 20.))
+                        .when(has_symbols, |s| s.child(icon(picture, detail, 20.)))
                         .child(v_flex().child(name).children(waits.map(|w| {
                             soft(w, cx)
                                 .font_weight(gpui::FontWeight::NORMAL)
@@ -289,14 +300,9 @@ impl Shell {
                 waiting,
             ))
             .child(item(Page::Settings, "Settings", "settings-2", 0));
-        v_flex()
-            .w(px(216.))
-            .flex_none()
+        let content = v_flex()
             .p(px(12.))
             .gap(px(18.))
-            .bg(color(p.surface))
-            .border_r_1()
-            .border_color(color(p.border))
             .child(
                 h_flex()
                     .px(px(8.))
@@ -319,7 +325,15 @@ impl Shell {
                             },
                         ))
                     }))
-            }))
+            }));
+        div()
+            .w(width)
+            .h_full()
+            .flex_none()
+            .bg(color(p.surface))
+            .border_r_1()
+            .border_color(color(p.border))
+            .child(scroll("side", content))
     }
 
     fn broken(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -334,7 +348,7 @@ impl Shell {
             .child(big("Plop couldn't start", 24.))
             .child(
                 div()
-                    .max_w(px(460.))
+                    .max_w(em(460.))
                     .text_center()
                     .text_color(color(p.muted))
                     .child(why),
@@ -358,7 +372,7 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.colors();
         let content = match self.plop.read(cx).stage() {
             Stage::Broken => self.broken(cx),
@@ -371,7 +385,7 @@ impl Render for Shell {
             Stage::SignedOut | Stage::Waiting | Stage::Done => {
                 self.welcome.clone().into_any_element()
             }
-            Stage::Main => self.main(cx),
+            Stage::Main => self.main(window, cx),
         };
         div()
             .track_focus(&self.focus)
@@ -386,7 +400,7 @@ impl Render for Shell {
             .size_full()
             .bg(color(p.background))
             .text_color(color(p.text))
-            .text_size(px(15.))
+            .text_size(em(15.))
             .child(content)
     }
 }

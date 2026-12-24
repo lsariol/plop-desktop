@@ -21,7 +21,7 @@ use super::widgets::{
 use crate::app::{Page, Plop};
 use crate::present::{self, Stage, Tone};
 use crate::text::plain;
-use crate::theme::{Colors as _, color};
+use crate::theme::{Colors as _, color, em};
 
 /// How to get into an account.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -226,7 +226,7 @@ impl Welcome {
             .child(big("Welcome to Plop", 30.))
             .child(
                 div()
-                    .line_height(px(23.))
+                    .line_height(em(23.))
                     .child("Send messages, photos and files from your phone, and they land on this PC. Only your own devices can read them."),
             )
             .child(reach("ways",
@@ -344,7 +344,7 @@ impl Welcome {
                 .into_any_element(),
             None => v_flex()
                 .gap(px(16.))
-                .child(div().line_height(px(23.)).child(
+                .child(div().line_height(em(23.)).child(
                     "Open Plop on a device you already use and approve this PC there. Then compare a number on both.",
                 ))
                 .child(
@@ -429,7 +429,7 @@ impl Welcome {
             .child(big("This PC is ready", 28.))
             .child(
                 div()
-                    .line_height(px(23.))
+                    .line_height(em(23.))
                     .child("Whatever you send to it arrives by itself, and Plop tells you."),
             )
             .children(message.map(|(tone, words)| banner(tone, words, cx)))
@@ -492,7 +492,7 @@ impl Render for Welcome {
                         .justify_center()
                         .px(px(44.))
                         .py(px(32.))
-                        .child(v_flex().w_full().max_w(px(440.)).child(step)),
+                        .child(v_flex().w_full().max_w(em(440.)).child(step)),
                 )),
             )
     }

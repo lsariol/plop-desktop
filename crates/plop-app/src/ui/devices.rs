@@ -16,6 +16,7 @@ use super::widgets::{
 use crate::app::{Asking, Plop};
 use crate::present::{self, Tone};
 use crate::text::{plain, when_in_sentence};
+use crate::theme::em;
 
 pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
     let Some(snapshot) = &plop.read(cx).snapshot else {
@@ -57,7 +58,7 @@ pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
                         "To add another PC, sign in to Plop there. It shows up here so you can approve it.",
                         cx,
                     )
-                    .line_height(px(21.)),
+                    .line_height(em(21.)),
                 )
             }),
     )
@@ -108,7 +109,7 @@ pub fn waiting_card(
                 .gap(px(14.))
                 .child(
                     div()
-                        .line_height(px(22.))
+                        .line_height(em(22.))
                         .child("Approve it only if it's yours and you're signing in on it right now. You'll compare a number on both."),
                 )
                 .child(

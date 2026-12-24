@@ -144,8 +144,8 @@ impl Items {
             cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_part(Part::Dates(only), cx)),
         );
         let month = v_flex()
-            .flex_none()
-            .w(em(DAY.0 * 7.))
+            .w_full()
+            .max_w(em(DAY.0 * 7.))
             .gap(px(10.))
             .child(title)
             .child(self.grid(day, cx))
@@ -178,16 +178,21 @@ impl Items {
             .border_color(gpui::transparent_black())
             .rounded(px(12.))
             .focus_visible(|s| s.border_color(color(cx.colors().accent)))
-            .child(h_flex().children(
-                names.map(|name| soft(name, cx).w(em(DAY.0)).text_center().text_size(em(12.))),
-            ))
+            .child(h_flex().children(names.map(|name| {
+                soft(name, cx)
+                    .flex_1()
+                    .min_w_0()
+                    .text_center()
+                    .text_size(em(12.))
+            })))
             .children(rows)
     }
 
     fn day(&self, date: Date, chosen: Date, cx: &mut Context<Self>) -> AnyElement {
         let p = cx.colors();
         let place = v_flex()
-            .w(em(DAY.0))
+            .flex_1()
+            .min_w_0()
             .h(em(DAY.1))
             .items_center()
             .justify_center();

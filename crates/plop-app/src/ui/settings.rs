@@ -23,7 +23,7 @@ use crate::preferences::{OnClose, SHORTCUTS};
 use crate::present::{self, Tone};
 use crate::quick::{Recording, Shortcut};
 use crate::text::{keeps_words, plain};
-use crate::theme::{Colors as _, color};
+use crate::theme::{Colors as _, color, em};
 use crate::updates::Update;
 
 pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
@@ -59,14 +59,15 @@ fn setting(
     cx: &App,
 ) -> gpui::Div {
     h_flex()
+        .flex_wrap()
         .gap(px(16.))
         .child(
             v_flex()
                 .flex_1()
-                .min_w_0()
+                .min_w(em(190.))
                 .gap(px(3.))
                 .child(strong(name))
-                .child(soft(meaning, cx).line_height(px(20.))),
+                .child(soft(meaning, cx).line_height(em(20.))),
         )
         .child(div().flex_none().child(control))
 }
@@ -458,7 +459,7 @@ fn version(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
                 .min_w_0()
                 .gap(px(3.))
                 .child(strong(concat!("Version ", env!("CARGO_PKG_VERSION"))))
-                .child(soft(update.words(), cx).line_height(px(20.))),
+                .child(soft(update.words(), cx).line_height(em(20.))),
         )
         .children(button)
 }

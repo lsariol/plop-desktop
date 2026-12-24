@@ -12,7 +12,7 @@ use qrcodegen::{QrCode, QrCodeEcc};
 
 use super::widgets::{plain_button, soft};
 use crate::app::Plop;
-use crate::theme::color;
+use crate::theme::{color, em};
 
 const SIDE: f32 = 232.;
 /// The empty edge a camera needs, in squares.
@@ -45,24 +45,24 @@ pub fn code(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
                 .gap(px(12.))
                 .child(
                     div()
-                        .line_height(px(22.))
+                        .line_height(em(22.))
                         .child("Point your phone's camera at this and follow the steps there."),
                 )
                 .child(
                     v_flex()
                         .gap(px(2.))
                         .child(
-                            soft("If Plop on the phone asks for a code:", cx).line_height(px(20.)),
+                            soft("If Plop on the phone asks for a code:", cx).line_height(em(20.)),
                         )
                         .child(
                             div()
-                                .text_size(px(22.))
-                                .line_height(px(30.))
+                                .text_size(em(22.))
+                                .line_height(em(30.))
                                 .font_weight(FontWeight::BOLD)
                                 .child(invite.code.0.clone()),
                         ),
                 )
-                .child(soft(until(invite), cx).line_height(px(20.))),
+                .child(soft(until(invite), cx).line_height(em(20.))),
         )
 }
 
