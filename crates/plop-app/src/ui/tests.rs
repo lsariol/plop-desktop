@@ -553,7 +553,7 @@ enum Act {
 /// A scene, the window's size, the keys pressed in it and the picture's name.
 type InLibrary = (&'static str, (f32, f32), &'static str, &'static str);
 
-const LIBRARY: [InLibrary; 51] = [
+const LIBRARY: [InLibrary; 54] = [
     ("received", (900., 1000.), "", "received-tiles"),
     ("received", (900., 1000.), "end", "received-tiles-end"),
     ("received", (640., 900.), "", "received-tiles-narrow"),
@@ -656,7 +656,10 @@ const LIBRARY: [InLibrary; 51] = [
     ("tags-none", (900., 660.), "", "tags-none"),
     ("forget", (900., 660.), "", "ask-forget"),
     ("forget-many", (900., 660.), "", "ask-forget-many"),
-    ("delete-files", (900., 660.), "", "ask-delete-files"),
+    ("delete", (900., 660.), "", "ask-delete"),
+    ("delete-both", (900., 660.), "", "ask-delete-both"),
+    ("delete-many", (900., 660.), "", "ask-delete-many"),
+    ("forget-sent", (900., 660.), "", "ask-forget-sent"),
     ("keeps", (900., 660.), "", "ask-keeps"),
     ("tag-merge", (900., 660.), "", "ask-tag-merge"),
     ("settings", (900., 1500.), "", "settings"),
@@ -687,7 +690,7 @@ const ENLARGED: [Enlarged; 10] = [
     ),
     ("details-both", (900., 900.), "", 2., "large-text-details"),
     ("tags", (900., 900.), "tab*8 enter", 2., "large-text-tags"),
-    ("delete-files", (640., 480.), "", 2.25, "largest-text-ask"),
+    ("delete-many", (640., 480.), "", 2.25, "largest-text-ask"),
     ("settings", (900., 900.), "", 2., "large-text-settings"),
 ];
 
