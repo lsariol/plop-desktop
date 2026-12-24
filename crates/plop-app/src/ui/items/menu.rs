@@ -302,6 +302,7 @@ pub fn offer_words(offer: &Offer, card: &Card, files: usize) -> &'static str {
         Offer::TryAgain => "Try again",
         Offer::Pause => "Pause",
         Offer::Resume => "Resume",
+        Offer::Redirect if card.is_redirected => "Change where it goes…",
         Offer::Redirect => "Send to another device…",
         Offer::Decline => "Don't receive",
         Offer::Cancel => "Cancel",

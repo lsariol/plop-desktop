@@ -326,3 +326,40 @@ fn a_device_that_was_removed_is_not_chosen_any_more(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui::test]
+fn a_redirect_while_offline_shows_and_can_be_undone(cx: &mut TestAppContext) {
+    draw("details-redirected", USUAL, cx, |plop, cx| {
+        let before = shown(plop, cx);
+        let elsewhere = before.redirect_to.expect("it goes elsewhere");
+        let at = cx.debug_bounds("redirect").unwrap().center();
+        click_at(at, cx);
+        let transfer = before.id;
+        let to = Some(elsewhere);
+        let asking = plop.read_with(cx, |plop, _| plop.asking.clone());
+        assert_eq!(asking, Some(Asking::Redirect { transfer, to }));
+
+        let choose = |to: Id, cx: &mut VisualTestContext| {
+            plop.update(cx, |plop, cx| plop.redirect(transfer, to, cx));
+            cx.executor().advance_clock(Duration::from_millis(400));
+            cx.run_until_parked();
+            let (asking, told) =
+                plop.read_with(cx, |plop, _| (plop.asking.clone(), plop.message.clone()));
+            assert_eq!(asking, None);
+            told.expect("it's told").1
+        };
+        let same = choose(elsewhere, cx);
+        assert!(same.starts_with("It goes to ") && same.ends_with(" already."));
+        assert_eq!(
+            choose(before.peer, cx),
+            "It goes to Kitchen laptop after all."
+        );
+        assert_eq!(shown(plop, cx).redirect_to, None);
+        let again = choose(elsewhere, cx);
+        assert!(
+            again.ends_with(" once this PC is connected again."),
+            "{again}"
+        );
+        assert_eq!(shown(plop, cx).redirect_to, Some(elsewhere));
+    });
+}

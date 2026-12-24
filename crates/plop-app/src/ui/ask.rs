@@ -356,10 +356,16 @@ impl Ask {
             };
             return (question(TITLE, words), false);
         };
-        let words = format!(
-            "{} hasn't received this yet. It's canceled there, and goes to the device you choose.",
-            present::peer_name(sent)
-        );
+        let first = present::peer_name(sent);
+        let words = match sent.redirect_to {
+            Some(to) => {
+                let name = present::short_device_name(snapshot, &to);
+                format!("It's about to go to {name} instead of {first}. You can still change that.")
+            }
+            None => format!(
+                "{first} hasn't received this yet. It's canceled there, and goes to the device you choose."
+            ),
+        };
         let others: Vec<(Id, String, &'static str)> = present::other_devices(sent, snapshot)
             .map(|device| {
                 let name = present::short_device_name(snapshot, &device.id);

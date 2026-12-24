@@ -425,7 +425,7 @@ impl Plop {
         let others: Vec<_> = present::other_devices(sent, snapshot).collect();
         let to = match others[..] {
             [only] => Some(only.id),
-            _ => None,
+            _ => sent.redirect_to,
         };
         self.message = None;
         self.ask(Some(Asking::Redirect { transfer, to }), cx);
@@ -447,15 +447,28 @@ impl Plop {
         };
         let first = present::peer_name(sent);
         let name = present::short_device_name(snapshot, &to);
-        let is_paused = present::is_paused(sent);
+        if sent.redirect_to.unwrap_or(sent.peer) == to {
+            self.ask(None, cx);
+            return self.tell(Tone::Calm, format!("It goes to {name} already."), cx);
+        }
+        let (is_paused, is_first) = (present::is_paused(sent), sent.peer == to);
+        let has_to_wait =
+            snapshot.sending.needs_online && snapshot.connection != Connection::Online;
         let work = move |plop: &Self, _: &App| {
             let answer = plop.run(Command::Redirect { transfer, to });
             async move {
                 match answer.await {
-                    Ok(_) if is_paused => {
+                    Ok(Reply::Sending(_)) if is_paused => {
                         Ok((Tone::Calm, format!("It goes to {name} once you resume it.")))
                     }
                     Ok(Reply::Sending(_)) => Ok((Tone::Good, format!("It goes to {name} now."))),
+                    Ok(_) if is_first => Ok((Tone::Good, format!("It goes to {name} after all."))),
+                    Err(problem) if problem.kind == ProblemKind::Refused && has_to_wait => {
+                        let words = format!(
+                            "It still goes to {first}. Your server doesn't keep anything, so sending it to {name} has to wait until this PC is connected."
+                        );
+                        Ok((Tone::Warning, words))
+                    }
                     Ok(_) => {
                         let words = format!("It goes to {name} once this PC is connected again.");
                         Ok((Tone::Calm, words))
@@ -1897,6 +1910,17 @@ pub(crate) mod tests {
             let told = trial.plop.read_with(cx, |plop, _| plop.message.clone());
             assert_eq!(told.unwrap().1, words);
         }
+        trial.plop.update(cx, |plop, cx| {
+            let snapshot = plop.snapshot.as_mut().unwrap();
+            snapshot.sending.needs_online = true;
+            snapshot.connection = Connection::Offline;
+            plop.engine = Some(Rc::new(Answers(Err(ProblemKind::Refused))));
+            plop.redirect(id(1), id(3), cx);
+        });
+        cx.run_until_parked();
+        let told = trial.plop.read_with(cx, |plop, _| plop.message.clone());
+        let words = told.unwrap().1;
+        assert!(words.starts_with("It still goes to iPhone."), "{words}");
         // It stays paused, wherever it goes.
         trial.plop.update(cx, |plop, cx| {
             let transfers = &mut plop.snapshot.as_mut().unwrap().transfers;

@@ -53,7 +53,7 @@ const TALL: [&str; 6] = [
     "sent-long",
 ];
 
-const PAGES: [&str; 72] = [
+const PAGES: [&str; 73] = [
     "welcome",
     "expired",
     "removed",
@@ -123,6 +123,7 @@ const PAGES: [&str; 72] = [
     "details-went",
     "details-paused",
     "details-waiting",
+    "details-redirected",
     "details-transfer",
     "tags",
     "tags-none",
@@ -141,7 +142,7 @@ const QUICK: [&str; 9] = [
     "quick-long",
 ];
 
-const QUESTIONS: [&str; 25] = [
+const QUESTIONS: [&str; 26] = [
     "remove",
     "remove-phone",
     "remove-both",
@@ -167,6 +168,7 @@ const QUESTIONS: [&str; 25] = [
     "tag-delete",
     "redirect",
     "redirect-one",
+    "redirect-again",
 ];
 
 pub(super) fn start(cx: &mut App) -> Entity<Plop> {
@@ -581,7 +583,7 @@ enum Act {
 /// A scene, the window's size, the keys pressed in it and the picture's name.
 type InLibrary = (&'static str, (f32, f32), &'static str, &'static str);
 
-const LIBRARY: [InLibrary; 66] = [
+const LIBRARY: [InLibrary; 68] = [
     ("received", (900., 1000.), "", "received-tiles"),
     ("received", (900., 1000.), "end", "received-tiles-end"),
     ("received", (640., 900.), "", "received-tiles-narrow"),
@@ -718,6 +720,13 @@ const LIBRARY: [InLibrary; 66] = [
     ),
     ("details-went", (1300., 1000.), "", "way-details-over"),
     ("redirect", (900., 660.), "", "ask-redirect"),
+    (
+        "details-redirected",
+        (900., 800.),
+        "",
+        "way-details-redirected",
+    ),
+    ("redirect-again", (900., 660.), "", "ask-redirect-again"),
 ];
 
 /// The same with the text enlarged in Windows: the scene, the window's size, the keys, how much

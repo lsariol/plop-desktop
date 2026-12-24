@@ -103,6 +103,8 @@ pub struct Card {
     pub is_paused: bool,
     /// Why `Pause` can't be pressed now. It keeps its place, so nothing else takes it.
     pub why_not_pause: Option<&'static str>,
+    /// It's to go to another device than it says, but doesn't yet.
+    pub is_redirected: bool,
     pub offers: Vec<Offer>,
 }
 
@@ -140,7 +142,26 @@ pub fn sent_card(
     if transfer.state == TransferState::Sent && trouble(transfer).is_none() {
         card.why = Some(waiting_words(transfer, now, zone));
     }
+    if let Some(goes) = goes_elsewhere(transfer, snapshot) {
+        let first = card
+            .why
+            .filter(|_| trouble(transfer).is_some_and(needs_person));
+        card.why = Some(first.map_or(goes.clone(), |first| format!("{first} {goes}")));
+        card.is_redirected = true;
+    }
     card
+}
+
+/// Where something goes that the person sent to another device, until it does.
+fn goes_elsewhere(transfer: &Transfer, snapshot: &Snapshot) -> Option<String> {
+    let to = transfer
+        .redirect_to
+        .filter(|_| !transfer.state.is_finished())?;
+    let name = short_device_name(snapshot, &to);
+    Some(match snapshot.connection {
+        Connection::Online => format!("Goes to {name} in a moment."),
+        _ => format!("Goes to {name} once this PC is connected."),
+    })
 }
 
 /// Whether the other device and everything that was sent are still there, as far as Plop knows.
@@ -153,14 +174,16 @@ fn can_send_again(transfer: &Transfer, snapshot: &Snapshot, pasted: Pasted<'_>) 
         && files.all(|path| path.is_some_and(is_there))
 }
 
-/// Where something that's on its way could go instead.
+/// Where something that's on its way could go instead. If it's about to go elsewhere, it can
+/// also stay with the first device.
 pub fn other_devices<'a>(
     transfer: &Transfer,
     snapshot: &'a Snapshot,
 ) -> impl Iterator<Item = &'a Device> + use<'a> {
-    let peer = transfer.peer;
+    let taken = transfer.peer;
+    let can_stay = transfer.redirect_to.is_some();
     let devices = snapshot.devices.iter();
-    devices.filter(move |device| device.id != peer && device.is_destination())
+    devices.filter(move |device| (can_stay || device.id != taken) && device.is_destination())
 }
 
 /// What keeps a transfer from going on. While it's paused, nothing does.
@@ -297,6 +320,7 @@ fn card(transfer: &Transfer, is_alone: bool) -> Card {
             .map(pace::time_left),
         is_paused: arriving && is_paused(transfer),
         why_not_pause: why_not_pause(transfer),
+        is_redirected: false,
         offers,
     }
 }
@@ -1002,6 +1026,44 @@ pub mod tests {
         waiting.state = TransferState::Delivered;
         waiting.stage = None;
         assert!(!shown(&waiting, &snapshot).contains(&Offer::Redirect));
+    }
+
+    #[test]
+    fn it_says_where_something_goes_once_that_is_possible() {
+        let mut snapshot = ready();
+        snapshot.devices.push(device(3, "Tablet"));
+        let shown = |transfer: &Transfer, snapshot: &Snapshot| {
+            let pasted = Pasted {
+                folder: Path::new(r"C:\Plop\pasted"),
+                kept: &HashSet::new(),
+            };
+            sent_card(transfer, snapshot, false, pasted, 0, &TimeZone::UTC)
+        };
+        let mut sent = outgoing(1, TransferState::Sent);
+        assert!(!shown(&sent, &snapshot).is_redirected);
+        sent.redirect_to = Some(id(3));
+        sent.trouble = Some(Trouble::Offline);
+        snapshot.connection = Connection::Offline;
+        let offline = shown(&sent, &snapshot);
+        assert!(offline.is_redirected);
+        let words = "Goes to Tablet once this PC is connected.";
+        assert_eq!(offline.why.as_deref(), Some(words));
+        let going_back: Vec<_> = other_devices(&sent, &snapshot).map(|d| d.id).collect();
+        assert_eq!(going_back, [id(2), id(3)]);
+
+        // What the person has to do first is still said.
+        sent.trouble = Some(Trouble::FolderMissing {
+            folder: r"C:\Plop".into(),
+        });
+        let why = shown(&sent, &snapshot).why.unwrap();
+        assert!(why.len() > words.len() && why.ends_with(words), "{why}");
+        sent.trouble = None;
+        snapshot.connection = Connection::Online;
+        let why = shown(&sent, &snapshot).why;
+        assert_eq!(why.as_deref(), Some("Goes to Tablet in a moment."));
+        sent.state = TransferState::Delivered;
+        let over = shown(&sent, &snapshot);
+        assert_eq!((over.why, over.is_redirected), (None, false));
     }
 
     fn outgoing(number: u8, state: TransferState) -> Transfer {

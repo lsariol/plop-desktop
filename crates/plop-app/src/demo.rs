@@ -334,6 +334,17 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             let number = if scene == "details-stuck" { 33 } else { 34 };
             wanted = Some((Direction::Outgoing, id(number)));
         }
+        "redirect-again" => {
+            page = Open::Sent;
+            redirected_offline(&mut s);
+            let (transfer, to) = (id(62), Some(id(TABLET)));
+            asking = Some(Asking::Redirect { transfer, to });
+        }
+        "details-redirected" => {
+            page = Open::Sent;
+            redirected_offline(&mut s);
+            wanted = Some((Direction::Outgoing, id(62)));
+        }
         "details-paused" | "details-waiting" | "details-transfer" => {
             page = Open::Sent;
             s.transfers = on_the_way();
@@ -522,15 +533,22 @@ impl Demo {
     fn redirect(&self, old: Id, to: Id) -> Result<Reply, Problem> {
         let mut state = self.state.lock().unwrap();
         let (snapshot, library) = &mut *state;
-        let known = snapshot.transfers.iter().find(|t| t.id == old);
-        let Some(mut new) = known.filter(|t| !t.state.is_finished()).cloned() else {
+        let known = snapshot.transfers.iter_mut().find(|t| t.id == old);
+        let Some(known) = known.filter(|t| !t.state.is_finished()) else {
             return Err(Problem {
                 kind: ProblemKind::Delivered,
                 message: "It was received already.".into(),
             });
         };
+        if snapshot.connection != Connection::Online {
+            known.redirect_to = Some(to).filter(|to| *to != known.peer);
+            let changed = Event::Transfer(Box::new(known.clone()));
+            let _ = self.sender.unbounded_send(changed);
+            return Ok(Reply::Done);
+        }
+        let mut new = known.clone();
         new.id = id(SENT.fetch_add(1, Ordering::Relaxed));
-        new.peer = to;
+        (new.peer, new.redirect_to) = (to, None);
         new.peer_name = crate::present::device_name(snapshot, &to);
         let reply = Reply::Sending(new.id);
         let new = Box::new(new);
@@ -1087,6 +1105,15 @@ fn on_the_way() -> Vec<Transfer> {
         halted(film(66, 600), 0., Stage::Preparing),
         waiting,
     ]
+}
+
+/// Something that goes to another device as soon as that's possible.
+fn redirected_offline(s: &mut Snapshot) {
+    s.connection = Connection::Offline;
+    s.transfers = on_the_way();
+    let waiting = s.transfers.iter_mut().find(|t| t.id == id(62)).unwrap();
+    waiting.redirect_to = Some(id(TABLET));
+    waiting.trouble = Some(Trouble::Offline);
 }
 
 fn attached(name: &str, size: u64) -> Attached {
