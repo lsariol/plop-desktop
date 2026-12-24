@@ -1,5 +1,6 @@
 //! What something is, worked out from names only. Nothing is opened or run to find out.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -256,9 +257,8 @@ pub(crate) fn of_item(text: Option<&str>, files: impl IntoIterator<Item = Kind>)
     if !links.is_empty() {
         found.push(Kind::Link);
     }
-    let words = text.split_whitespace();
-    let is_link = |word: &str| links.iter().any(|link| link == word);
-    if words.into_iter().any(|word| !is_link(word)) {
+    let links: HashSet<&str> = links.iter().map(String::as_str).collect();
+    if text.split_whitespace().any(|word| !links.contains(word)) {
         found.push(Kind::Text);
     }
     let mut kinds = KINDS.to_vec();
@@ -281,6 +281,7 @@ pub(crate) fn from_bits(bits: i64) -> Vec<Kind> {
 /// could start a program. One with a name before the host is left out: it looks like the name's own.
 pub fn links(text: &str, most: usize) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
+    let mut known = HashSet::new();
     for word in text.split(|c: char| c.is_whitespace() || c.is_control() || "<>\"`".contains(c)) {
         if found.len() >= most {
             break;
@@ -291,12 +292,13 @@ pub fn links(text: &str, most: usize) -> Vec<String> {
             continue;
         };
         let mut link = &word[start..];
+        let (has_round, has_square) = (link.contains('('), link.contains('['));
         loop {
             let trimmed = link.trim_end_matches(['.', ',', ';', ':', '!', '?', '\'', '*']);
             // A closing bracket belongs to the link only if it was opened in it.
             let trimmed = match trimmed.chars().last() {
-                Some(')') if !trimmed.contains('(') => &trimmed[..trimmed.len() - 1],
-                Some(']') if !trimmed.contains('[') => &trimmed[..trimmed.len() - 1],
+                Some(')') if !has_round => &trimmed[..trimmed.len() - 1],
+                Some(']') if !has_square => &trimmed[..trimmed.len() - 1],
                 _ => trimmed,
             };
             if trimmed == link {
@@ -308,7 +310,7 @@ pub fn links(text: &str, most: usize) -> Vec<String> {
             let host = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
             host.starts_with(|c: char| c.is_alphanumeric() || c == '[') && !host.contains('@')
         });
-        if has_host && !found.iter().any(|known| known == link) {
+        if has_host && known.insert(link) {
             found.push(link.to_owned());
         }
     }
@@ -405,6 +407,19 @@ mod tests {
         ] {
             assert_eq!(format(name).as_deref(), want, "{name:?}");
         }
+    }
+
+    #[test]
+    fn a_very_long_message_takes_no_time() {
+        // Longer than any message, so the difference is plain on every PC.
+        let many: String = (0..60_000).map(|n| format!("http://{n:x} ")).collect();
+        let brackets = format!("https://a.example/{}", ")".repeat(1_000_000));
+        let started = std::time::Instant::now();
+        assert_eq!(of_item(Some(&many), []), [Kind::Link]);
+        assert_eq!(links(&many, usize::MAX).len(), 60_000);
+        assert_eq!(links(&brackets, usize::MAX), ["https://a.example/"]);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
