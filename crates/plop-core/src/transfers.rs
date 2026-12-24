@@ -237,7 +237,13 @@ async fn run(
             stop => stop,
         };
         let (trouble, wait) = match stop {
-            Stop::Asked => continue,
+            Stop::Asked => {
+                // With what moved until just now.
+                if let Err(error) = core.show(&id) {
+                    core.heed(&error);
+                }
+                continue;
+            }
             // Looking again at once is right a few times, but never forever.
             Stop::Changed | Stop::Failed(_) | Stop::Vanished(_) => {
                 changes += 1;

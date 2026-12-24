@@ -55,7 +55,8 @@ pub(crate) enum Lane {
 }
 
 impl Lane {
-    /// The most requests of large transfers at once, and what small ones may use on top.
+    /// The most requests of large transfers at once, and what small ones may use on top. Small ones
+    /// may use all but one, so a stream of them never stops a large one for good.
     ///
     /// The server allows 16 uploads and may count ones whose connection died for minutes, so there
     /// has to be room for a second round.
@@ -92,18 +93,27 @@ impl Traffic {
         }
     }
 
-    /// Heeds what went wrong with a chunk. True if it's only to be tried again, after a break
-    /// the server asked for.
-    pub fn heed(&self, lane: Lane, error: &Error, backoff: &mut Backoff) -> bool {
-        if matches!(error.code(), Some(Code::BufferFull | Code::RateLimited)) {
-            let wait = retry_after(error).unwrap_or_default();
-            self.queue.hold(lane, wait.max(backoff.next()));
-            return true;
+    /// How long a chunk waits, without its turn, before it's tried again. None if what went wrong
+    /// isn't only about this chunk.
+    pub fn retry_in(&self, lane: Lane, error: &Error, backoff: &mut Backoff) -> Option<Duration> {
+        let wait = |backoff: &mut Backoff| {
+            let asked = retry_after(error).unwrap_or_default();
+            asked.max(backoff.next())
+        };
+        match error.code() {
+            // There may be room for other transfers.
+            Some(Code::BufferFull) => Some(wait(backoff)),
+            Some(Code::RateLimited) => {
+                self.queue.hold(lane, wait(backoff));
+                Some(Duration::ZERO)
+            }
+            _ => {
+                if matches!(error, Error::Network(_)) {
+                    self.queue.learn(lane, false);
+                }
+                None
+            }
         }
-        if matches!(error, Error::Network(_)) {
-            self.queue.learn(lane, false);
-        }
-        false
     }
 
     pub fn set_limits(&self, limits: Limits) {
@@ -166,7 +176,7 @@ impl LaneState {
         }
         let ahead = self.limit.map(|limit| limit * AHEAD);
         match need.class {
-            Class::Small => true,
+            Class::Small => self.used.1 - self.used.0 < large + extra - 1,
             Class::Large => {
                 self.used.0 < self.window
                     // One always may, however slow the limit is.
@@ -424,6 +434,20 @@ mod tests {
         assert!(poll_all(&mut waiting).is_empty());
         drop((first, second, third));
         assert_eq!(poll_all(&mut waiting).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn many_small_ones_leave_room_for_a_large_one() {
+        let queue = Queue::new(Limits::default());
+        let small = |n| ask(&queue, n, Class::Small, Lane::Upload, 1 << 20);
+        let mut many: Vec<_> = (10..30).map(small).collect();
+        let mut turns = poll_all(&mut many);
+        assert_eq!(turns.len(), 6);
+        let mut large = upload(&queue, 1);
+        let large = poll(&mut large);
+        assert!(large.is_some());
+        turns.clear();
+        assert_eq!(poll_all(&mut many).len(), 6);
     }
 
     #[tokio::test]

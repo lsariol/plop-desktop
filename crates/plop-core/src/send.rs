@@ -903,7 +903,7 @@ impl Uploading {
                 lane: Lane::Upload,
                 bytes: piece.size,
             });
-            let _turn = turn.await;
+            let turn = turn.await;
             let carried = Arc::new(self.meter.begin(chunk, &piece));
             let this = self.clone();
             let (sealed, hash) = spawn_blocking(move || {
@@ -923,9 +923,12 @@ impl Uploading {
                 }
                 Err(error) => {
                     self.meter.retry();
-                    if !traffic.heed(Lane::Upload, &error, &mut backoff) {
+                    let wait = traffic.retry_in(Lane::Upload, &error, &mut backoff);
+                    let Some(wait) = wait else {
                         return Err(error.into());
-                    }
+                    };
+                    drop((carried, turn));
+                    tokio::time::sleep(wait).await;
                 }
             }
         }

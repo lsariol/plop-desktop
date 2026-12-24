@@ -576,10 +576,13 @@ impl Fetching {
                 }
                 Err(error) => {
                     self.meter.retry();
-                    if traffic.heed(Lane::Download, &error, &mut backoff) {
-                        continue;
-                    }
-                    return Err(error.into());
+                    let wait = traffic.retry_in(Lane::Download, &error, &mut backoff);
+                    let Some(wait) = wait else {
+                        return Err(error.into());
+                    };
+                    drop((flow, carried, turn));
+                    tokio::time::sleep(wait).await;
+                    continue;
                 }
             };
             drop(flow);

@@ -16,7 +16,9 @@ pub(crate) const PART: usize = 64 << 10;
 const CREDIT: Duration = Duration::from_millis(100);
 /// How long after a small piece began large ones may be held back for it.
 const COURTESY: Duration = Duration::from_secs(10);
-/// How often a part of a large one passes meanwhile, so that no connection seems dead.
+/// A part of a large one still passes after so many of small ones, or this long after the last, so
+/// that a stream of small ones doesn't make a large one run out of time.
+const SHARE: usize = 8;
 const SIGN_OF_LIFE: Duration = Duration::from_secs(1);
 
 pub(crate) struct Pace {
@@ -33,13 +35,14 @@ struct State {
     small: usize,
     courtesy_until: Instant,
     large_passed_at: Instant,
+    small_since: usize,
 }
 
 impl State {
     /// When to ask again. None if the bytes may go now.
     fn wait(&self, class: Class, now: Instant) -> Option<Instant> {
         let mut until = now;
-        if class == Class::Large && self.small > 0 {
+        if class == Class::Large && self.small > 0 && self.small_since < SHARE {
             let sign_of_life = self.large_passed_at + SIGN_OF_LIFE;
             until = until.max(self.courtesy_until.min(sign_of_life));
         }
@@ -54,8 +57,9 @@ impl State {
             let from = self.free_at.max(now.checked_sub(CREDIT).unwrap_or(now));
             self.free_at = from + Duration::from_secs_f64(bytes as f64 / limit as f64);
         }
-        if class == Class::Large {
-            self.large_passed_at = now;
+        match class {
+            Class::Small => self.small_since += 1,
+            Class::Large => (self.small_since, self.large_passed_at) = (0, now),
         }
     }
 }
@@ -70,6 +74,7 @@ impl Pace {
                 small: 0,
                 courtesy_until: now,
                 large_passed_at: now,
+                small_since: 0,
             }),
             news: Notify::new(),
         }
@@ -93,6 +98,9 @@ impl Pace {
                 let now = Instant::now();
                 let Some(wait) = state.wait(class, now) else {
                     state.pass(class, bytes, now);
+                    if state.small_since == SHARE {
+                        self.news.notify_waiters();
+                    }
                     return;
                 };
                 wait
