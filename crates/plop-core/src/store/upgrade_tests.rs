@@ -401,6 +401,41 @@ fn a_database_is_upgraded_without_a_copy_if_there_is_no_room() {
 }
 
 #[test]
+fn an_upgrade_that_keeps_failing_makes_only_one_copy() {
+    let folder = Folder::new();
+    let file = folder.database();
+    let copy = folder.0.join("plop.v2.db");
+    let change = |sql: &str| Connection::open(&file).unwrap().execute_batch(sql).unwrap();
+    change("CREATE TABLE item_tags (in_the_way INTEGER)");
+    let made = || std::fs::metadata(&copy).unwrap().modified().unwrap();
+    let fails = || assert!(Store::open(&file, has_room).is_err());
+    fails();
+    let first = made();
+    fails();
+    fails();
+    assert_eq!(made(), first);
+
+    // The version before was used meanwhile, so the copy is too old.
+    change("INSERT INTO meta VALUES ('new', '1')");
+    fails();
+    let second = made();
+    assert_ne!(second, first);
+    let new = "SELECT value FROM meta WHERE key = 'new'";
+    let has_new = Connection::open(&copy)
+        .unwrap()
+        .query_row(new, [], |_| Ok(()));
+    assert!(has_new.is_ok());
+    // It isn't enough to remember that there was one.
+    std::fs::remove_file(&copy).unwrap();
+    fails();
+    assert!(copy.exists());
+
+    change("DROP TABLE item_tags");
+    assert_eq!(version(&Store::open(&file, has_room).unwrap().db()), 3);
+    assert_eq!(files(&folder), ["plop.db", "plop.v2.db"]);
+}
+
+#[test]
 fn a_new_database_has_no_copy() {
     let folder = Folder::new();
     drop(Store::open(&folder.0.join("plop.db"), has_room).unwrap());

@@ -25,6 +25,7 @@ use crate::error::{Error, Result};
 use crate::kinds;
 use crate::view::{Direction, RECENT_TRANSFERS, Transfer, TransferFile, TransferState, Trouble};
 
+use copies::Copied;
 pub(crate) use library::{Ended, Saved};
 
 /// What SQL can't work out of a migration. It follows in the same transaction.
@@ -144,15 +145,29 @@ impl Store {
         if let Some(folder) = file.parent() {
             std::fs::create_dir_all(folder).map_err(Error::disk(folder))?;
         }
+        let before = Copied::look_at(file);
         let mut db = Connection::open(file)?;
         let version = Self::check(&db)?;
+        let mut is_copied = false;
         if version > 0 && version < MIGRATIONS.len() as i64 {
-            // The upgrade is one transaction, so it's safe without a copy too.
-            if let Err(error) = copies::make(&db, file, version, free_space) {
-                tracing::warn!(err = %error.for_log(), "upgrading the database without a copy");
+            is_copied = before.is_some_and(|before| before.is_known(version));
+            if !is_copied {
+                // The upgrade is one transaction, so it's safe without a copy too.
+                match copies::make(&db, file, version, free_space) {
+                    Ok(()) => is_copied = true,
+                    Err(error) => {
+                        tracing::warn!(err = %error.for_log(), "upgrading the database without a copy");
+                    }
+                }
             }
         }
-        Self::upgrade(&mut db, version)?;
+        if let Err(error) = Self::upgrade(&mut db, version) {
+            drop(db);
+            if is_copied && let Some(copied) = Copied::look_at(file) {
+                copied.remember();
+            }
+            return Err(error);
+        }
         let last = "SELECT max(forgotten_at) FROM forgotten";
         let last: Option<i64> = db.query_row(last, [], |row| row.get(0))?;
         let newest = copies::newest(file).unwrap_or_default();
