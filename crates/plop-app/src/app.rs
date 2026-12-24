@@ -1,7 +1,7 @@
 //! Plop while it runs: follows the engine, and looks after the tray icon, notifications, the
 //! window and updates.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 #[cfg(test)]
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -124,6 +124,8 @@ pub struct Plop {
     /// What a click on a notification leads to, until its page shows it.
     pub wanted: Option<(Direction, Id)>,
     pub asking: Option<Asking>,
+    /// Asked once the open question is closed.
+    more_questions: VecDeque<Asking>,
     pub(crate) engine: Option<Rc<dyn Engine>>,
     arrivals: Arrivals,
     /// Transfers that ended without arriving and weren't told yet.
@@ -179,6 +181,7 @@ impl Plop {
             tags: Vec::new(),
             wanted: None,
             asking: None,
+            more_questions: VecDeque::new(),
             engine: None,
             arrivals: Arrivals::default(),
             lost: Vec::new(),
@@ -471,7 +474,7 @@ impl Plop {
             }
             Notice::TagNotRenamed { tag, existing, .. } => {
                 let (tag, into) = (*tag, *existing);
-                self.asking = Some(Asking::MergeTag { tag, into });
+                self.ask_in_turn(Asking::MergeTag { tag, into }, cx);
             }
             Notice::TagsFull { name } => {
                 let name = text::shorten(&text::plain(name), present::SHORT_NAME);
@@ -648,9 +651,45 @@ impl Plop {
         cx.notify();
     }
 
+    /// Asks something, or closes the question that's open. Only a question's own answer may lead
+    /// from it to another.
     pub fn ask(&mut self, asking: Option<Asking>, cx: &mut Context<Self>) {
         self.asking = asking;
+        if self.asking.is_none() && !self.more_questions.is_empty() {
+            // A second click would land on the next question's buttons.
+            let pause = cx.background_executor().timer(DOUBLE_CLICK);
+            cx.spawn(async move |this, cx| {
+                pause.await;
+                let _ = this.update(cx, Self::ask_next);
+            })
+            .detach();
+        }
         cx.notify();
+    }
+
+    /// Asks something once no other question is open.
+    pub fn ask_in_turn(&mut self, asking: Asking, cx: &mut Context<Self>) {
+        let is_open = self.asking.as_ref() == Some(&asking);
+        if self.asking.is_none() && self.more_questions.is_empty() {
+            self.ask(Some(asking), cx);
+        } else if !is_open && !self.more_questions.contains(&asking) {
+            self.more_questions.push_back(asking);
+        }
+    }
+
+    fn ask_next(&mut self, cx: &mut Context<Self>) {
+        while self.asking.is_none()
+            && let Some(next) = self.more_questions.pop_front()
+        {
+            match next {
+                // Whatever was on its way may have arrived by now.
+                Asking::Quit => self.ask_to_quit(cx),
+                Asking::Install => self.ask_to_install(cx),
+                Asking::MergeTag { tag, into }
+                    if self.tag(&tag).is_none() || self.tag(&into).is_none() => {}
+                next => self.ask(Some(next), cx),
+            }
+        }
     }
 
     /// Asks about removing a device, once the engine said what else it would take along.
@@ -661,19 +700,17 @@ impl Plop {
             let plan = plan.await;
             let _ = this.update(cx, |this, cx| match plan {
                 Ok(Reply::WouldLose(lost)) => {
-                    let removal = match this.asking.take() {
-                        Some(Asking::Remove(mut old)) if old.device == device => {
-                            old.renew(lost);
-                            old
-                        }
-                        _ => {
-                            let devices = this.snapshot.iter().flat_map(|s| &s.devices);
-                            let mut kind =
-                                devices.filter(|d| d.id == device).map(|d| d.kind.as_str());
-                            Removal::new(device, kind.next_back().unwrap_or_default(), lost)
-                        }
-                    };
-                    this.ask(Some(Asking::Remove(removal)), cx);
+                    if let Some(Asking::Remove(open)) = &mut this.asking
+                        && open.device == device
+                    {
+                        open.renew(lost);
+                        return cx.notify();
+                    }
+                    let devices = this.snapshot.iter().flat_map(|s| &s.devices);
+                    let mut kind = devices.filter(|d| d.id == device).map(|d| d.kind.as_str());
+                    let kind = kind.next_back().unwrap_or_default();
+                    let removal = Removal::new(device, kind, lost);
+                    this.ask_in_turn(Asking::Remove(removal), cx);
                 }
                 Ok(_) => {}
                 Err(problem) => this.tell(Tone::Bad, present::problem_words(&problem), cx),
@@ -809,6 +846,7 @@ impl Plop {
         if self.window.as_ref().is_some_and(is_closed) {
             self.window = None;
             self.asking = None;
+            self.more_questions.clear();
             self.message = None;
             self.stop_recording(cx);
         }
@@ -918,9 +956,8 @@ impl Plop {
     /// Quits, but asks first if that would interrupt a transfer.
     pub fn ask_to_quit(&mut self, cx: &mut Context<Self>) {
         if self.is_transferring() {
-            self.asking = Some(Asking::Quit);
+            self.ask_in_turn(Asking::Quit, cx);
             self.open(None, cx);
-            cx.notify();
         } else {
             self.quit(cx);
         }
@@ -929,9 +966,8 @@ impl Plop {
     /// Installs an update, but asks first if that would interrupt a transfer.
     pub fn ask_to_install(&mut self, cx: &mut Context<Self>) {
         if self.is_transferring() {
-            self.asking = Some(Asking::Install);
+            self.ask_in_turn(Asking::Install, cx);
             self.open(None, cx);
-            cx.notify();
         } else {
             self.install_update(cx);
         }
@@ -1442,6 +1478,49 @@ pub(crate) mod tests {
         cx.executor().advance_clock(DOUBLE_CLICK);
         cx.run_until_parked();
         assert_eq!(click(cx), 4);
+    }
+
+    #[gpui::test]
+    fn an_open_question_stays_until_it_is_answered(cx: &mut TestAppContext) {
+        let trial = Trial::new("questions", cx);
+        let tag = |number: u8| Tag {
+            id: id(number),
+            name: format!("tag {number}"),
+            color: None,
+            pinned: false,
+            count: 0,
+        };
+        let merge = |tag, into| Asking::MergeTag {
+            tag: id(tag),
+            into: id(into),
+        };
+        trial.plop.update(cx, |plop, cx| {
+            plop.tags = vec![tag(1), tag(2)];
+            plop.ask(Some(Asking::DeleteTag(id(1))), cx);
+        });
+        for (tag, existing) in [(1, 9), (1, 2), (1, 2)] {
+            let notice = Notice::TagNotRenamed {
+                tag: id(tag),
+                name: "trip".into(),
+                existing: id(existing),
+            };
+            trial.tell.unbounded_send(Event::Notice(notice)).unwrap();
+        }
+        cx.run_until_parked();
+        let asking = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            trial.plop.update(cx, |plop, _| plop.asking.clone())
+        };
+        assert_eq!(asking(cx), Some(Asking::DeleteTag(id(1))));
+        trial.plop.update(cx, |plop, cx| plop.ask(None, cx));
+        // The second click of a double-click hits nothing.
+        assert_eq!(asking(cx), None);
+        cx.executor().advance_clock(DOUBLE_CLICK);
+        // Tag 9 isn't there any more.
+        assert_eq!(asking(cx), Some(merge(1, 2)));
+        trial.plop.update(cx, |plop, cx| plop.ask(None, cx));
+        cx.executor().advance_clock(DOUBLE_CLICK);
+        assert_eq!(asking(cx), None);
     }
 
     #[gpui::test]
