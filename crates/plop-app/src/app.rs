@@ -756,6 +756,19 @@ impl Plop {
             self.ask(Some(asking), cx);
         } else if !is_open && !self.more_questions.contains(&asking) {
             self.more_questions.push_back(asking);
+            cx.notify();
+        }
+    }
+
+    /// What a person asked for that waits behind the open question.
+    pub fn asks_next(&self) -> Option<&'static str> {
+        let waits = |asking| self.more_questions.contains(&asking);
+        if waits(Asking::Quit) {
+            Some("After this, Plop asks about quitting.")
+        } else if waits(Asking::Install) {
+            Some("After this, Plop asks about the update.")
+        } else {
+            None
         }
     }
 
@@ -765,8 +778,8 @@ impl Plop {
         {
             match next {
                 // Whatever was on its way may have arrived by now.
-                Asking::Quit => self.ask_to_quit(cx),
-                Asking::Install => self.ask_to_install(cx),
+                Asking::Quit if !self.is_transferring() => return self.quit(cx),
+                Asking::Install if !self.is_transferring() => self.install_update(cx),
                 Asking::MergeTag { tag, into }
                     if self.tag(&tag).is_none() || self.tag(&into).is_none() => {}
                 next => self.ask(Some(next), cx),
@@ -1712,6 +1725,34 @@ pub(crate) mod tests {
         trial.plop.update(cx, |plop, cx| plop.ask(None, cx));
         cx.executor().advance_clock(DOUBLE_CLICK);
         assert_eq!(asking(cx), None);
+    }
+
+    #[gpui::test]
+    fn quitting_and_updating_wait_for_each_other(cx: &mut TestAppContext) {
+        let trial = Trial::new("quit-and-install", cx);
+        trial.show_windows(cx);
+        let mut moving = arrived(1, Some("hi"), &["a.jpg"]);
+        moving.state = plop_core::TransferState::Receiving;
+        let moving = everything(vec![moving]);
+        trial.tell.unbounded_send(moving).unwrap();
+        cx.run_until_parked();
+        trial.plop.update(cx, |plop, cx| {
+            plop.ask(Some(Asking::NewTag), cx);
+            assert_eq!(plop.asks_next(), None);
+            plop.ask_to_install(cx);
+            assert!(plop.asks_next().unwrap().contains("update"));
+            plop.ask_to_quit(cx);
+            assert!(plop.asks_next().unwrap().contains("quitting"));
+            assert_eq!(plop.asking, Some(Asking::NewTag));
+        });
+        for next in [Some(Asking::Install), Some(Asking::Quit), None] {
+            trial.plop.update(cx, |plop, cx| plop.ask(None, cx));
+            cx.executor().advance_clock(DOUBLE_CLICK);
+            cx.run_until_parked();
+            trial
+                .plop
+                .update(cx, |plop, _| assert_eq!(plop.asking, next));
+        }
     }
 
     #[gpui::test]

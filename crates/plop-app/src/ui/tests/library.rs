@@ -8,7 +8,7 @@ use gpui::{
 use plop_core::{Direction, Id, ItemDetails, Kind, Query};
 
 use super::*;
-use crate::app::{Asking, Page};
+use crate::app::Page;
 use crate::engine::{Engine, Found};
 
 const ROOMY: Size<Pixels> = Size {

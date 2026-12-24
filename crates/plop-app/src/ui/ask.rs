@@ -412,6 +412,11 @@ impl Ask {
                     .clone()
                     .map(|words| status_line(Tone::Bad, words, cx)),
             )
+            .children(self.plop.read(cx).asks_next().map(|next| {
+                soft(next, cx)
+                    .debug_selector(|| "asks next".into())
+                    .line_height(em(22.))
+            }))
             .child(
                 h_flex()
                     .debug_selector(|| "buttons".into())
@@ -516,7 +521,7 @@ impl Ask {
             }))
             .children(below);
         let buttons = self.buttons("Cancel", "Remove", Self::remove, cx);
-        if is_large {
+        if is_large || self.plop.read(cx).asks_next().is_some() {
             return self.whole(content, buttons, window, cx);
         }
         let all = v_flex().gap(px(16.)).child(content).child(buttons);
@@ -601,7 +606,10 @@ impl Ask {
         window: &Window,
         cx: &App,
     ) -> AnyElement {
-        let lines = if self.error.is_some() { 120. } else { 60. };
+        let mut lines = if self.error.is_some() { 120. } else { 60. };
+        if self.plop.read(cx).asks_next().is_some() {
+            lines += 60.;
+        }
         let taken = px(65. + lines * cx.text_scale());
         let most = (window.viewport_size().height - taken).max(px(80.));
         // Room for the ring around the control that has the focus.
