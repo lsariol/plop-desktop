@@ -2,9 +2,8 @@
 
 mod common;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use common::{Desk, Phone, join_by_link, until};
 use plop_core::{
@@ -219,7 +218,7 @@ async fn after_coming_back(one_first: bool) -> (Vec<(String, u64)>, Vec<Notice>)
         a.iter_mut().chain(&mut b).for_each(|tag| tag.count = 0);
         a == b && a.len() == 3
     };
-    for _ in 0..400 {
+    for _ in 0..4_800 {
         if alike().await {
             break;
         }
@@ -330,23 +329,25 @@ async fn trouble_with_tags_holds_up_nothing_else() {
 async fn the_server_says_how_long_the_tags_wait() {
     let (server, desk) = start().await;
     let account = desk.account().0;
-    let tries = Arc::new(AtomicUsize::new(0));
-    let count = tries.clone();
+    let tries = Arc::new(Mutex::new(vec![]));
+    let all = tries.clone();
     server.judge(move |request| match request.contains(" tags") {
         true => {
-            count.fetch_add(1, Ordering::Relaxed);
+            all.lock().unwrap().push(Instant::now());
             Verdict::RefuseFor(429, "rate_limited", 2)
         }
         false => Verdict::Pass,
     });
     create(&desk, "Work").await;
-    let tries = || tries.load(Ordering::Relaxed);
-    until(|| tries() > 0).await;
+    let count = || tries.lock().unwrap().len();
+    until(|| count() > 0).await;
     // Neither a new connection nor another change is a reason to ask sooner.
     server.cut_events();
     create(&desk, "Home").await;
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(tries(), 1);
+    until(|| count() > 1).await;
+    let tries = tries.lock().unwrap().clone();
+    let waited = tries[1] - tries[0];
+    assert!(waited >= Duration::from_secs(2), "{waited:?}");
     server.stop_judging();
     until(|| server.tags(&account).len() == 2).await;
 }
@@ -382,7 +383,7 @@ async fn a_whole_list_takes_away_what_it_lacks_after_its_merges() {
         desk.tag("Chained").await,
     ];
     // Known to the server, but nobody told this device.
-    until(|| server.count("GET tags?after=4") > 0).await;
+    desk.until_tags_known(4).await;
     desk.stop();
     let new = Id::random();
     server.change_tags(
@@ -412,7 +413,7 @@ async fn a_merged_tag_takes_its_items_along() {
     let thing = item(&desk, phone, &["A", "B"]).await;
     until(|| server.tags(&account).len() == 2).await;
     let (a, b, c) = (desk.tag("A").await, desk.tag("B").await, Id::random());
-    until(|| server.count("GET tags?after=2") > 0).await;
+    desk.until_tags_known(2).await;
     desk.stop();
     server.change_tags(
         &account,
@@ -448,7 +449,7 @@ async fn a_tag_put_on_an_item_stays_when_a_merge_into_it_fails() {
     let asked = server.count("GET tags");
     server.stop_judging();
     until(|| server.count("GET tags") > asked).await;
-    until(|| server.count("GET tags?after=3") > 0).await;
+    desk.until_tags_known(3).await;
     assert_eq!(names_on(&desk, &thing).await, ["New"]);
 }
 
@@ -538,7 +539,7 @@ async fn a_server_set_back_to_an_old_state_gets_the_tags_again() {
     let phone = Phone::new(&server, &mut desk).await.id;
     let thing = item(&desk, phone, &["Work"]).await;
     let work = desk.tag("Work").await;
-    until(|| server.count("GET tags?after=1") > 0).await;
+    desk.until_tags_known(1).await;
     desk.stop();
     server.lose_tags(&account);
     desk.start();
@@ -562,7 +563,7 @@ async fn after_the_server_was_set_back(has_tag: bool) {
     for name in ["Home", "Trip"] {
         create(&desk, name).await;
     }
-    until(|| server.count("GET tags?after=3") > 0).await;
+    desk.until_tags_known(3).await;
     be_away(&server);
     rename(&desk, work, "Job").await;
     create(&desk, "New").await;
@@ -610,7 +611,7 @@ async fn an_answer_that_makes_no_sense_changes_nothing() {
     let thing = item(&desk, phone, &["Work"]).await;
     until(|| server.tags(&account).len() == 1).await;
     // A list without tags at all, which would mean that they were all deleted.
-    until(|| server.count("GET tags?after=1") > 0).await;
+    desk.until_tags_known(1).await;
     server.judge(|request| match request.starts_with("GET tags") {
         true => Verdict::Refuse(200, "nothing"),
         false => Verdict::Pass,

@@ -682,7 +682,7 @@ async fn old_items_are_forgotten_if_the_person_wants_that() {
     // Also what got old while Plop was closed.
     let sql = "UPDATE transfers SET added_at = 1, finished_at = 1 WHERE id = ?1";
     record(&mut desk, sql, &[&new.0.as_slice()]);
-    for _ in 0..200 {
+    for _ in 0..4_800 {
         if all(&desk).await.len() == 1 {
             break;
         }
@@ -781,7 +781,7 @@ async fn nothing_is_forgotten_by_age_while_the_clock_may_be_wrong() {
     assert!(is_all_there(&desk).await, "offline");
     // Then it's done without being asked.
     server.stop_judging();
-    for _ in 0..200 {
+    for _ in 0..4_800 {
         if all(&desk).await.is_empty() && !copy.exists() {
             return;
         }

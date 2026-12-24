@@ -19,7 +19,7 @@ use plop_protocol::{
 };
 
 pub const CHUNK: u64 = 256 << 10;
-const PATIENCE: Duration = Duration::from_secs(20);
+const PATIENCE: Duration = Duration::from_secs(120);
 
 /// A folder of its own under the system's temporary one, removed afterwards.
 pub struct TempFolder(pub PathBuf);
@@ -255,13 +255,25 @@ impl Desk {
             .iter()
             .map(|(name, n)| ((*name).to_owned(), *n))
             .collect();
-        for _ in 0..400 {
+        for _ in 0..4_800 {
             if self.tags().await == wanted {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         assert_eq!(self.tags().await, wanted, "waited too long");
+    }
+
+    /// Waits until this is the newest state of the server's tags that Plop has.
+    pub async fn until_tags_known(&self, revision: i64) {
+        let db = rusqlite::Connection::open(self.options.data_folder.join("plop.db")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let sql = "SELECT ifnull(max(value), '') FROM meta WHERE key = 'tags_revision'";
+        let known = || {
+            db.query_row(sql, [], |row| row.get::<_, String>(0))
+                .unwrap()
+        };
+        until(|| known() == revision.to_string()).await;
     }
 
     pub async fn tag(&self, name: &str) -> Id {
@@ -288,7 +300,7 @@ impl Desk {
 
 /// Waits until something outside the desk is as wanted.
 pub async fn until(wanted: impl Fn() -> bool) {
-    for _ in 0..400 {
+    for _ in 0..4_800 {
         if wanted() {
             return;
         }

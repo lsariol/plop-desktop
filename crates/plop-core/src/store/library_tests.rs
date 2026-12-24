@@ -429,7 +429,6 @@ fn child_that_writes_until_it_is_killed() {
         return;
     };
     let store = Store::open(Path::new(&file), |_| Ok(u64::MAX)).unwrap();
-    println!("it writes");
     let mut there = vec![];
     // Far more than it gets to, but it ends if nobody kills it.
     for n in 0..20_000 {
@@ -441,6 +440,10 @@ fn child_that_writes_until_it_is_killed() {
             .unwrap();
         if n % 3 == 0 {
             store.forget(&[there.remove(there.len() / 2)]).unwrap();
+        }
+        // The first one is forgotten at once: from the second on, there is always something.
+        if n == 1 {
+            println!("it writes");
         }
     }
 }

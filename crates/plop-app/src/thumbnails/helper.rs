@@ -254,7 +254,7 @@ mod tests {
         std::fs::copy(&photo, &link).unwrap();
         let mut helper = beside().unwrap();
         let mut about = |ask: Ask| {
-            let answer = helper.ask(&ask).unwrap();
+            let answer = helper.ask_within(&ask, 8 * PATIENCE).unwrap();
             let size = answer.picture.map(|p| p.dimensions());
             (size, answer.about.is_icon, answer.about.is_missing)
         };
