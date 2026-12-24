@@ -82,7 +82,8 @@ struct Driver {
     side: Side,
     channel: Option<RTCDataChannelId>,
     channel_open: bool,
-    channel_closed: bool,
+    /// The connection is gone, but what arrived before is still taken.
+    lost: bool,
     /// The other side's description was checked and set.
     described: bool,
     sockets: Vec<(SocketAddr, UdpSocket)>,
@@ -319,7 +320,7 @@ impl Driver {
             side,
             channel,
             channel_open: false,
-            channel_closed: false,
+            lost: false,
             described: channel.is_none(),
             loopback: start.sockets.iter().any(|(at, _)| at.ip().is_loopback()),
             sockets: start.sockets,
@@ -419,8 +420,12 @@ impl Driver {
         }
         self.take_events()?;
         let full = self.take_messages()?;
-        if self.channel_closed {
-            return Err(Error::Broken);
+        if self.lost {
+            return Err(if self.is_open() {
+                Error::Broken
+            } else {
+                Error::NotOpened
+            });
         }
         self.send_packets().await;
 
@@ -537,13 +542,7 @@ impl Driver {
                     RTCPeerConnectionState::Disconnected
                     | RTCPeerConnectionState::Failed
                     | RTCPeerConnectionState::Closed,
-                ) => {
-                    return Err(if self.is_open() {
-                        Error::Broken
-                    } else {
-                        Error::NotOpened
-                    });
-                }
+                ) => self.lost = true,
                 RTCPeerConnectionEvent::OnDataChannel(event) => self.take_channel_event(event)?,
                 _ => {}
             }
@@ -575,9 +574,8 @@ impl Driver {
                 }
                 self.open_if_ready()
             }
-            // What arrived before this is still taken first.
             RTCDataChannelEvent::OnClose(_) | RTCDataChannelEvent::OnClosing(_) => {
-                self.channel_closed = true;
+                self.lost = true;
                 Ok(())
             }
             _ => Ok(()),
