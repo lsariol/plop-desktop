@@ -4936,6 +4936,7 @@ dependencies = [
  "gpui-kit-assets",
  "gpui-pre",
  "gpui-pre-platform",
+ "image",
  "jiff",
  "plop-core",
  "plop-os",
