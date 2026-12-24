@@ -485,6 +485,29 @@ async fn a_folder_that_isnt_the_items_own_loses_only_its_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_old_note_whose_file_isnt_known_isnt_said_to_be_deleted() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let shared = desk.folder.0.join("recipes");
+    fs::create_dir(&shared).unwrap();
+    let note = shared.join("2025-05-01_0a1b2c3d.txt");
+    for name in ["2025-05-01_0a1b2c3e_cake.jpg", "2025-05-01_0a1b2c3d.txt"] {
+        fs::write(shared.join(name), "soup").unwrap();
+    }
+    let id = phone.send(&phone.pack(&desk, Some("soup"), &[]));
+    desk.until_state(&id, TransferState::Delivered).await;
+    let folder = shared.to_str().unwrap();
+    let as_imported = "UPDATE transfers SET folder = ?1 WHERE id = ?2";
+    record(&mut desk, as_imported, &[&folder, &id.0.as_slice()]);
+    stays(&desk, id, None, "its file isn't known").await;
+    assert!(note.exists() && recycled(&desk).is_empty());
+    // Once the person deleted it, there's nothing left to do.
+    fs::remove_file(&note).unwrap();
+    assert_eq!(delete(&desk, id).await, []);
+    assert_eq!(names(&shared), ["2025-05-01_0a1b2c3e_cake.jpg"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_drive_that_is_away_isnt_an_empty_one() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;

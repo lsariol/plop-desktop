@@ -22,6 +22,8 @@ type Refusal = (Option<String>, String);
 const SOMETHING_ELSE: &str =
     "Something else is in its place now. Look at it in File Explorer, then remove the item.";
 
+const OLD_NOTE: &str = "An earlier version of Plop saved it, and its file isn't known. If you don't want to keep it, delete it in File Explorer, then remove the item.";
+
 /// The files that sends under way still have to read.
 pub(crate) struct InUse {
     paths: Vec<PathBuf>,
@@ -82,6 +84,25 @@ fn is_old_file(name: &str) -> bool {
     old_name(name).is_some_and(|rest| rest.starts_with(['_', '.']))
 }
 
+/// Whether the first Plop's file of a message without any files is called that.
+fn is_old_note(name: &str) -> bool {
+    let is_text = |ending: &str| ending.eq_ignore_ascii_case("txt");
+    name.rsplit_once('.')
+        .is_some_and(|(name, ending)| is_text(ending) && old_name(without_number(name)) == Some(""))
+}
+
+/// Whether a folder has such messages. Which item each is of isn't recorded.
+fn has_old_note(folder: &Path) -> Result<bool, Refusal> {
+    let unreadable = |error: io::Error| (None, why(&error));
+    for file in fs::read_dir(folder).map_err(unreadable)? {
+        let name = file.map_err(unreadable)?.file_name();
+        if name.to_str().is_some_and(is_old_note) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Moves everything Plop saved of an item to the Recycle Bin. What's gone already is fine.
 pub(crate) fn move_to_bin(
     core: &Core,
@@ -112,6 +133,7 @@ pub(crate) fn move_to_bin(
     if kind == Folder::Own && saved.has_message && !files.iter().any(|(name, _)| name == MESSAGE) {
         files.push((MESSAGE.into(), folder.join(MESSAGE)));
     }
+    let is_unknown = kind == Folder::Shared && files.is_empty();
     // All of them before the first is moved, so most refusals leave the item as it was.
     let mut there = Vec::new();
     for (name, path) in files {
@@ -124,6 +146,9 @@ pub(crate) fn move_to_bin(
     if held.is_none() {
         // Whatever turned up there since isn't what Plop saved.
         return Ok(());
+    }
+    if is_unknown && has_old_note(folder)? {
+        return Err((None, OLD_NOTE.into()));
     }
     let paths: Vec<PathBuf> = there.iter().map(|(_, path)| path.clone()).collect();
     let moved = (core.options.recycle)(&paths);
@@ -239,5 +264,10 @@ mod tests {
         assert!(is_old_file("2025-05-01_0a1b2c3d.jpg"));
         assert!(!is_old_file("2025-05-01_0a1b2c3dcat.jpg"));
         assert!(!is_old_file("cat.jpg"));
+        assert!(is_old_note("2025-05-01_0a1b2c3d.txt"));
+        assert!(is_old_note("2025-05-01_0a1b2c3d (2).TXT"));
+        assert!(!is_old_note("2025-05-01_0a1b2c3d_list.txt"));
+        assert!(!is_old_note("2025-05-01_0a1b2c3d.jpg"));
+        assert!(!is_old_note("list.txt"));
     }
 }
