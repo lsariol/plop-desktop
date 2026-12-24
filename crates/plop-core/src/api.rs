@@ -1031,6 +1031,65 @@ mod tests {
         );
     }
 
+    /// Refuses every request before it read more than its start, as the server does: it stops
+    /// sending, and goes on listening for a moment.
+    async fn refusing_server() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut start = [0; 4096];
+                    let _ = socket.read(&mut start).await;
+                    let body = r#"{"error":{"code":"buffer_full","message":"full"}}"#;
+                    let answer = format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 7\r\nConnection: close\r\n\
+                         Content-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(answer.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                });
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_in_the_middle_of_a_chunk_is_heard() {
+        use plop_protocol::{Piece, Place};
+
+        use crate::pace::Pace;
+        use crate::progress::Meter;
+        use crate::queue::Class;
+
+        let api = Api::new(&refusing_server().await, "desktop/0.0.0", None).unwrap();
+        for _ in 0..20 {
+            let place = Place {
+                chunk: 0,
+                file: 0,
+                piece: 0,
+                last: true,
+            };
+            let piece = Piece {
+                place,
+                offset: 0,
+                size: 4 << 20,
+            };
+            let meter = Meter::new(vec![0], crate::store::Tally::default());
+            let carried = std::sync::Arc::new(meter.begin(0, &piece));
+            let pace = std::sync::Arc::new(Pace::new(None));
+            let flow = Flow::new(&pace, Class::Large, &carried);
+            let (id, sealed) = (Id::random(), vec![7; 4 << 20]);
+            let hash = plop_protocol::sha256(&sealed);
+            let refused = api.put_chunk(&id, 0, sealed, &hash, flow).await;
+            let refused = refused.unwrap_err();
+            assert!(refused.is(Code::BufferFull), "{refused}");
+        }
+    }
+
     #[test]
     fn only_safe_addresses_are_used() {
         for (address, base) in [

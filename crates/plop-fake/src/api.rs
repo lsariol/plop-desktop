@@ -100,7 +100,7 @@ async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next
     let _upload = if line.starts_with("PUT transfers/") {
         let upload = Upload::start(&fake);
         if upload.others >= MOST_UPLOADS {
-            return Refusal::new(429, "rate_limited").after(1).into_response();
+            return refused(request, Refusal::new(429, "rate_limited").after(1)).await;
         }
         Some(upload)
     } else {
@@ -109,9 +109,9 @@ async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next
     let date = fake.date();
     let mut response = match verdict {
         Verdict::Pass => next.run(request).await,
-        Verdict::Refuse(status, code) => Refusal::new(status, code).into_response(),
+        Verdict::Refuse(status, code) => refused(request, Refusal::new(status, code)).await,
         Verdict::RefuseFor(status, code, seconds) => {
-            Refusal::new(status, code).after(seconds).into_response()
+            refused(request, Refusal::new(status, code).after(seconds)).await
         }
         Verdict::LoseAnswer => {
             next.run(request).await;
@@ -130,6 +130,13 @@ async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next
     };
     response.headers_mut().insert("date", date);
     response
+}
+
+/// Reads the whole request first: closing a connection with something unread would lose the answer.
+/// The real server goes on listening for a moment instead.
+async fn refused(request: Request, refusal: Refusal) -> Response {
+    let _ = axum::body::to_bytes(request.into_body(), usize::MAX).await;
+    refusal.into_response()
 }
 
 /// An answer whose connection ends before its body does.

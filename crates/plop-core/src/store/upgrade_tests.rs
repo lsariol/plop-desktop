@@ -488,6 +488,19 @@ fn an_upgrade_that_keeps_failing_makes_only_one_copy() {
 }
 
 #[test]
+fn the_library_answers_while_something_is_being_recorded() {
+    let folder = Folder::new();
+    let store = Arc::new(Store::open(&folder.database(), has_room).unwrap());
+    let recording = store.db();
+    let (answers, answer) = std::sync::mpsc::channel();
+    let asking = store.clone();
+    std::thread::spawn(move || answers.send(found(&asking, "").len()));
+    let answer = answer.recv_timeout(Duration::from_secs(60));
+    drop(recording);
+    assert_eq!(answer, Ok(5));
+}
+
+#[test]
 fn a_new_database_has_no_copy() {
     let folder = Folder::new();
     drop(Store::open(&folder.0.join("plop.db"), has_room).unwrap());

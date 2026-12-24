@@ -527,9 +527,15 @@ async fn each_file_says_how_far_it_is_and_what_compression_saved() {
     assert_eq!(moving.saved_bytes, size + 29 - stored[0].1.len() as u64);
 
     // What Plop knew of it is still there after a restart, and once it's over.
+    desk.run(Command::Pause { transfer: id }).await;
+    desk.until_transfer(&id, "a record of it", |t| {
+        t.stage == Some(Stage::Paused) && t.saved_bytes == moving.saved_bytes
+    })
+    .await;
     server.stop_judging();
     desk.stop();
     desk.start();
+    desk.run(Command::Resume { transfer: id }).await;
     desk.until_state(&id, TransferState::Sent).await;
     phone.sign_for(&id, Outcome::Delivered);
     let done = desk.until_state(&id, TransferState::Delivered).await;
@@ -554,4 +560,32 @@ async fn trouble_is_shown_as_waiting() {
         .await;
     assert_eq!(waiting.trouble, Some(Trouble::ServerBusy));
     assert_eq!(waiting.stage, Some(Stage::Waiting));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_without_room_on_the_server_holds_up_no_other() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let mut full = None;
+    server.judge(move |request| {
+        let Some((transfer, _)) = request.split_once("/chunks/") else {
+            return Verdict::Pass;
+        };
+        if !request.starts_with("PUT") {
+            return Verdict::Pass;
+        }
+        match full.get_or_insert(transfer.to_owned()) == transfer {
+            true => Verdict::RefuseFor(429, "buffer_full", 3600),
+            false => Verdict::Pass,
+        }
+    });
+    let large = desk.file("large.bin", &noise(24 * MIB, 9));
+    let stuck = desk.send(phone.id, None, vec![large.clone()]).await;
+    until(|| chunk_requests(&server, &stuck) == 6).await;
+    let waiting = desk
+        .until_transfer(&stuck, "waiting", |t| t.stage == Some(Stage::Waiting))
+        .await;
+    assert_eq!(waiting.trouble, None);
+    let other = desk.send(phone.id, None, vec![large]).await;
+    desk.until_state(&other, TransferState::Sent).await;
 }

@@ -120,3 +120,65 @@ impl Body for Upload {
         SizeHint::with_exact(self.left.len() as u64)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::task::Waker;
+
+    use plop_protocol::{Piece, Place};
+
+    use super::*;
+    use crate::pace::Pace;
+    use crate::progress::Meter;
+    use crate::queue::Class;
+    use crate::store::Tally;
+
+    fn poll(body: &mut Upload) -> Poll<Option<usize>> {
+        let mut cx = Context::from_waker(Waker::noop());
+        let frame = Pin::new(body).poll_frame(&mut cx);
+        frame.map(|frame| frame.map(|frame| frame.unwrap().into_data().unwrap().len()))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_the_limit_is_no_stall_but_a_silent_network_is() {
+        const PATIENCE: Duration = Duration::from_secs(60);
+        let pace = Arc::new(Pace::new(Some(1 << 10)));
+        let place = Place {
+            chunk: 0,
+            file: 0,
+            piece: 0,
+            last: true,
+        };
+        let (offset, size) = (0, 3 * PART as u64);
+        let meter = Meter::new(vec![0], Tally::default());
+        let carried = Arc::new(meter.begin(
+            0,
+            &Piece {
+                place,
+                offset,
+                size,
+            },
+        ));
+        let flow = Flow::new(&pace, Class::Large, &carried);
+        let (mut body, signs) = Upload::new(vec![0; 2 * PART + 1], flow);
+        assert_eq!(body.size_hint().exact(), Some(2 * PART as u64 + 1));
+
+        assert_eq!(poll(&mut body), Poll::Ready(Some(PART)));
+        assert_eq!(poll(&mut body), Poll::Pending);
+        let held = tokio::time::timeout(PATIENCE * 10, signs.stall(PATIENCE)).await;
+        assert!(held.is_err());
+
+        pace.set_limit(None);
+        assert_eq!(poll(&mut body), Poll::Ready(Some(PART)));
+        let started = Instant::now();
+        signs.stall(PATIENCE).await;
+        assert_eq!(started.elapsed().as_secs(), 60);
+
+        // The last bytes may still be on their way, so the answer gets longer.
+        assert_eq!(poll(&mut body), Poll::Ready(Some(1)));
+        assert_eq!(poll(&mut body), Poll::Ready(None));
+        let started = Instant::now();
+        signs.stall(PATIENCE).await;
+        assert_eq!(started.elapsed().as_secs(), 60 + 16);
+    }
+}

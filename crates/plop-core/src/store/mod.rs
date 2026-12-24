@@ -51,6 +51,9 @@ fn nothing_more(_: &Connection) -> Result<()> {
 const PATIENCE: Duration = Duration::from_secs(5);
 
 pub(crate) struct Store {
+    /// Only for the library's questions, so that none waits until a change has reached the disk.
+    /// None for a database in memory. It's closed first, so that the other one tidies up.
+    reader: Option<Mutex<Connection>>,
     db: Mutex<Connection>,
     /// None only for a database in memory.
     file: Option<PathBuf>,
@@ -182,7 +185,11 @@ impl Store {
         let newest = copies::newest(file).unwrap_or_default();
         // Plop was closed before it could remove them.
         let must_go = last.is_some_and(|last| newest.is_some_and(|n| last > n.cast_signed()));
+        let reader = Connection::open(file)?;
+        reader.execute_batch("PRAGMA query_only = ON;")?;
+        reader.busy_timeout(PATIENCE)?;
         Ok(Self {
+            reader: Some(Mutex::new(reader)),
             db: Mutex::new(db),
             file: Some(file.to_owned()),
             copies_must_go: must_go.into(),
@@ -194,6 +201,7 @@ impl Store {
         let version = Self::check(&db)?;
         Self::upgrade(&mut db, version)?;
         Ok(Self {
+            reader: None,
             db: Mutex::new(db),
             file: None,
             copies_must_go: false.into(),
@@ -231,6 +239,11 @@ impl Store {
     fn db(&self) -> MutexGuard<'_, Connection> {
         // A panic while holding the lock can't leave a transaction half done: it's rolled back.
         self.db.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn reader(&self) -> MutexGuard<'_, Connection> {
+        let reader = self.reader.as_ref().unwrap_or(&self.db);
+        reader.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
