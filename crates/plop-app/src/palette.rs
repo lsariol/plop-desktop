@@ -34,8 +34,15 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub fn tag(&self, color: TagColor) -> u32 {
-        self.tags[color as usize]
+    /// The dot of a tag, also one without a color, on `selected` or anywhere else.
+    pub fn tag(&self, color: Option<TagColor>, on_selected: bool) -> u32 {
+        match color.map(|color| self.tags[color as usize]) {
+            // A contrast theme's own text color can't be seen on its highlight.
+            Some(tint) if on_selected && tint == self.text => self.on_selected,
+            Some(tint) => tint,
+            None if on_selected => self.on_selected,
+            None => self.muted,
+        }
     }
 }
 

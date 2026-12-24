@@ -43,6 +43,8 @@ use composer::{Composer, drop_area};
 use items::{Find, Items};
 pub use quick::QuickSend;
 use scroll::scroll;
+#[cfg(test)]
+pub use tags::COLORS as TAG_COLORS;
 use tags::Tags;
 use welcome::Welcome;
 use widgets::{FirstClick, banner, big, icon, logo, main_button, plain_button, soft, status_line};

@@ -379,12 +379,12 @@ pub fn chip(
 }
 
 /// A tag's color, always beside its name or as a sign that there's a tag.
-pub fn tag_dot(tint: Option<TagColor>, size: f32, cx: &App) -> Div {
-    let p = cx.colors();
+pub fn tag_dot(tint: Option<TagColor>, on_selected: bool, size: f32, cx: &App) -> Div {
+    let seen = color(cx.colors().tag(tint, on_selected));
     let dot = div().flex_none().size(em(size)).rounded_full();
-    match tint.map(|tint| p.tag(tint)) {
-        Some(tint) => dot.bg(color(tint)),
-        None => dot.border_2().border_color(color(p.muted)),
+    match tint {
+        Some(_) => dot.bg(seen),
+        None => dot.border_2().border_color(seen),
     }
 }
 

@@ -145,7 +145,7 @@ pub fn tile(thing: &Thing, width: f32, looks: &[Option<Look>], marks: Marks, cx:
                         .truncate()
                         .child(thing.peer.clone()),
                 )
-                .children(dots(&thing.tags, cx))
+                .children(dots(&thing.tags, marks, cx))
                 .when(thing.is_favorite, |s| s.child(star(marks, cx)))
                 .when(delivered, |s| {
                     let tint = if marks.is_selected { detail } else { p.success };
@@ -220,9 +220,9 @@ fn star(marks: Marks, cx: &App) -> impl IntoElement + use<> {
 }
 
 /// Tags where there's no room for their names.
-fn dots(tags: &[TagLook], cx: &App) -> Option<Div> {
+fn dots(tags: &[TagLook], marks: Marks, cx: &App) -> Option<Div> {
     let shown = tags.iter().take(MOST_DOTS);
-    let dots = shown.map(|tag| tag_dot(tag.color, 9., cx));
+    let dots = shown.map(|tag| tag_dot(tag.color, marks.is_selected, 9., cx));
     (!tags.is_empty()).then(|| h_flex().flex_none().gap(px(3.)).children(dots))
 }
 
@@ -586,10 +586,15 @@ pub fn play_mark(shorter: f32, cx: &App) -> Div {
 }
 
 /// The names of tags, as many as a line has room for.
-fn tag_names(tags: &[TagLook], width: f32, cx: &App) -> Option<Div> {
+fn tag_names(tags: &[TagLook], width: f32, marks: Marks, cx: &App) -> Option<Div> {
     let p = cx.colors();
+    let detail = if marks.is_selected {
+        p.on_selected
+    } else {
+        p.muted
+    };
     if tags.is_empty() || width < ROOM_FOR_TAGS * cx.text_scale() {
-        return dots(tags, cx);
+        return dots(tags, marks, cx);
     }
     let names = tags.iter().take(3).map(|tag| {
         h_flex()
@@ -604,7 +609,7 @@ fn tag_names(tags: &[TagLook], width: f32, cx: &App) -> Option<Div> {
             .text_color(color(p.text))
             .text_size(em(13.))
             .line_height(em(18.))
-            .child(tag_dot(tag.color, 9., cx))
+            .child(tag_dot(tag.color, false, 9., cx))
             .child(div().min_w_0().truncate().child(tag.name.clone()))
     });
     let more = tags.len().saturating_sub(3);
@@ -613,7 +618,9 @@ fn tag_names(tags: &[TagLook], width: f32, cx: &App) -> Option<Div> {
             .flex_none()
             .gap(px(6.))
             .children(names)
-            .when(more > 0, |s| s.child(soft(format!("+{more}"), cx))),
+            .when(more > 0, |s| {
+                s.child(div().text_color(color(detail)).child(format!("+{more}")))
+            }),
     )
 }
 
@@ -717,7 +724,7 @@ pub fn line(thing: &Thing, width: f32, look: Option<&Look>, marks: Marks, cx: &A
                         .map(|done| div().pt(px(3.)).child(bar(done, cx))),
                 ),
         )
-        .children(tag_names(&thing.tags, width, cx))
+        .children(tag_names(&thing.tags, width, marks, cx))
         .when(thing.is_favorite, |s| s.child(star(marks, cx)))
         .child(
             v_flex()

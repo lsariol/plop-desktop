@@ -229,6 +229,33 @@ mod tests {
     }
 
     #[test]
+    fn the_dot_of_a_tag_can_be_seen_wherever_it_is() {
+        // The colors of Windows' own dark and light contrast themes.
+        let contrasts = [
+            [0x202020, 0xFFFFFF, 0x75E9FC, 0x8EE3F0, 0x263B50],
+            [0xFFFAEF, 0x3D3D3D, 0x1C5E75, 0x903909, 0xFFF5E3],
+        ];
+        let contrasts = contrasts.map(|[window, text, link, highlight, on_highlight]| {
+            in_contrast(ContrastTheme {
+                window,
+                text,
+                link,
+                highlight,
+                on_highlight,
+            })
+        });
+        let colors = crate::ui::TAG_COLORS.map(|(tint, _)| tint);
+        for p in [LIGHT, DARK].into_iter().chain(contrasts) {
+            for tint in colors {
+                for (ground, is_selected) in [(p.surface, false), (p.selected, true)] {
+                    let dot = p.tag(tint, is_selected);
+                    assert!(contrast(dot, ground) >= 3.0, "{dot:06X} on {ground:06X}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_contrast_theme_decides_which_logo_shows() {
         let theme = |window, text| ContrastTheme {
             window,

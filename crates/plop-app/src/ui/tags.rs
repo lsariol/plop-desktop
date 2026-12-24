@@ -23,7 +23,7 @@ use crate::theme::{Colors as _, color};
 /// Tags listed at first, and how many more each time.
 const TAGS_SHOWN: usize = 50;
 
-const COLORS: [(Option<TagColor>, &str); 9] = [
+pub const COLORS: [(Option<TagColor>, &str); 9] = [
     (None, "No color"),
     (Some(TagColor::Red), "Red"),
     (Some(TagColor::Orange), "Orange"),
@@ -92,7 +92,7 @@ impl Tags {
             .child(
                 h_flex()
                     .gap(px(12.))
-                    .child(tag_dot(tag.color, 14., cx))
+                    .child(tag_dot(tag.color, false, 14., cx))
                     .child(widgets::strong(name).flex_1().min_w_0().truncate())
                     .when(tag.pinned, |s| s.child(icon("pin", p.accent, 16.)))
                     .child(soft(things, cx).flex_none())
@@ -123,7 +123,7 @@ impl Tags {
     fn changes(&self, tag: &Tag, all: &[Tag], cx: &mut Context<Self>) -> AnyElement {
         let id = tag.id;
         let colors = COLORS.into_iter().enumerate().map(|(n, (tint, name))| {
-            let dot = tag_dot(tint, 12., cx).into_any_element();
+            let dot = tag_dot(tint, tag.color == tint, 12., cx).into_any_element();
             chip(
                 ("color", n),
                 name.to_owned(),

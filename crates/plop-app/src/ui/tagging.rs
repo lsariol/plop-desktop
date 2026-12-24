@@ -229,7 +229,7 @@ impl Render for Tagging {
             .into_iter()
             .enumerate()
             .map(|(n, (id, words, tint))| {
-                let dot = tag_dot(tint, 10., cx).into_any_element();
+                let dot = tag_dot(tint, true, 10., cx).into_any_element();
                 let spoken = format!("Remove the tag {words}");
                 removable(("worn", n), words, spoken, Some(dot), cx).on_click(cx.listener(
                     move |this, _: &ClickEvent, _, cx| {
@@ -242,7 +242,7 @@ impl Render for Tagging {
             .into_iter()
             .enumerate()
             .map(|(n, tag)| {
-                let dot = tag_dot(tag.color, 10., cx).into_any_element();
+                let dot = tag_dot(tag.color, false, 10., cx).into_any_element();
                 let id = tag.id;
                 let name = plain(&tag.name);
                 chip(("offered", n), name.clone(), false, Some(dot), cx)

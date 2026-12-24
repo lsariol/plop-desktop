@@ -388,7 +388,14 @@ impl Items {
             .map(|(n, part)| {
                 let words = self.part_words(part, cx);
                 let spoken = format!("Remove the filter {words}");
-                removable(("part", n), words, spoken, self.part_dot(part, cx), cx).on_click(
+                removable(
+                    ("part", n),
+                    words,
+                    spoken,
+                    self.part_dot(part, true, cx),
+                    cx,
+                )
+                .on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_part(part, cx)),
                 )
             })
@@ -404,11 +411,11 @@ impl Items {
             .child(text_button("clear-all", "Clear all").on_click(clear))
     }
 
-    fn part_dot(&self, part: Part, cx: &App) -> Option<AnyElement> {
+    fn part_dot(&self, part: Part, is_on: bool, cx: &App) -> Option<AnyElement> {
         match part {
             Part::Tag(id) => {
                 let tag = self.plop.read(cx).tag(&id)?;
-                Some(tag_dot(tag.color, 10., cx).into_any_element())
+                Some(tag_dot(tag.color, is_on, 10., cx).into_any_element())
             }
             _ => None,
         }
@@ -478,7 +485,7 @@ impl Items {
                     part => self.part_words(part, cx),
                 };
                 let is_on = self.filter.has(part);
-                chip((name, n), words, is_on, self.part_dot(part, cx), cx).on_click(
+                chip((name, n), words, is_on, self.part_dot(part, is_on, cx), cx).on_click(
                     cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_part(part, cx)),
                 )
             })
