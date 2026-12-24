@@ -4931,7 +4931,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plop-app"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "embed-resource",
  "futures",
@@ -4957,7 +4957,7 @@ dependencies = [
 
 [[package]]
 name = "plop-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.23.1",
  "futures-executor",
@@ -4980,7 +4980,7 @@ dependencies = [
 
 [[package]]
 name = "plop-dev"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "jiff",
  "plop-core",
@@ -4990,7 +4990,7 @@ dependencies = [
 
 [[package]]
 name = "plop-fake"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -5005,7 +5005,7 @@ dependencies = [
 
 [[package]]
 name = "plop-os"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "global-hotkey",
  "tracing",
@@ -5019,7 +5019,7 @@ dependencies = [
 
 [[package]]
 name = "plop-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes-gcm",
  "base64 0.23.1",

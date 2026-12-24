@@ -1,5 +1,41 @@
 # Changelog
 
+## v0.3.0 (unreleased)
+
+Received and Sent show what's in them, and everything can be found again. Tags are the same on all
+devices with a server that has Plop v0.7.0.
+
+The first start after the update brings the list up to date, which can take a few seconds if it's
+long.
+
+### Added
+
+- Received and Sent show photos, videos, messages, links and files as tiles, instead of a list of
+  transfers. They can also be shown as a list, or as a gallery with only photos and videos.
+- Search looks through messages, links, file names, tags and devices. Filters narrow it down by kind,
+  date, device, tag, favorites and what's new, and a calendar leads to any day.
+- Opening something shows a large preview, all its files, its message and its tags. A file that was
+  moved can be pointed out again.
+- Tags can be put on anything and taken off again, for several things at once too. A new page gives
+  them colors, pins, renames, merges and deletes them.
+- Favorites, and a mark on what's new.
+- What was received can be deleted, which moves it to the Recycle Bin, or only removed from the list.
+- A setting removes old things from the list by themselves. It's off unless you turn it on.
+- The list can be exported as a JSON file.
+- A right-click menu, which the keyboard opens too.
+- Plop follows the text size set in Windows.
+
+### Changed
+
+- Clicking a notification opens what it's about.
+- Dates and times follow the regional settings of Windows.
+- A copy of Plop's database is kept for two weeks before an update changes it, or until something is
+  removed.
+
+### Fixed
+
+- The installer opens on a PC without Microsoft's Visual C++ runtime.
+
 ## v0.2.0 (2026-12-23)
 
 Plop for Windows can now send, not only receive. Sending to a phone or browser needs a server with
