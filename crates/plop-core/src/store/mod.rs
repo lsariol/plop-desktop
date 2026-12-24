@@ -1,5 +1,6 @@
 //! The database: devices, statements, transfers, settings, and what the library adds to them.
 
+mod copies;
 mod library;
 #[cfg(test)]
 mod library_tests;
@@ -7,8 +8,11 @@ mod tags;
 #[cfg(test)]
 mod upgrade_tests;
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use plop_protocol::{ContentKey, Fixed, Hash, Id, KeyStatement, Manifest, Signature, Statement};
 use rusqlite::types::Type;
@@ -37,7 +41,16 @@ fn nothing_more(_: &Connection) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct Store(Mutex<Connection>);
+/// How long a change waits for another program that uses the database.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+pub(crate) struct Store {
+    db: Mutex<Connection>,
+    /// None only for a database in memory.
+    file: Option<PathBuf>,
+    /// Something was forgotten that copies from before an upgrade still have.
+    copies_must_go: AtomicBool,
+}
 
 /// A device as this one knows it.
 #[derive(Clone, Debug)]
@@ -115,20 +128,56 @@ pub(crate) struct Unreadable<'a> {
     pub manifest_hash: Hash,
 }
 
+/// Removes every copy of a database that was made before an upgrade.
+pub(crate) fn remove_copies(database: &Path) -> Result<()> {
+    copies::remove_all(database)
+}
+
 pub(crate) fn now() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
 impl Store {
-    /// Opens the database, refusing one made by a newer version without touching it.
-    pub fn open(file: &Path) -> Result<Self> {
+    /// Opens the database, refusing one made by a newer version without touching it. One made by an
+    /// older version is copied before it's brought up to this one.
+    pub fn open(file: &Path, free_space: fn(&Path) -> io::Result<u64>) -> Result<Self> {
         if let Some(folder) = file.parent() {
             std::fs::create_dir_all(folder).map_err(Error::disk(folder))?;
         }
-        Self::prepare(Connection::open(file)?)
+        let mut db = Connection::open(file)?;
+        let version = Self::check(&db)?;
+        if version > 0 && version < MIGRATIONS.len() as i64 {
+            // The upgrade is one transaction, so it's safe without a copy too.
+            if let Err(error) = copies::make(&db, file, version, free_space) {
+                tracing::warn!(err = %error.for_log(), "upgrading the database without a copy");
+            }
+        }
+        Self::upgrade(&mut db, version)?;
+        let last = "SELECT max(forgotten_at) FROM forgotten";
+        let last: Option<i64> = db.query_row(last, [], |row| row.get(0))?;
+        let newest = copies::newest(file).unwrap_or_default();
+        // Plop was closed before it could remove them.
+        let must_go = last.is_some_and(|last| newest.is_some_and(|n| last > n.cast_signed()));
+        Ok(Self {
+            db: Mutex::new(db),
+            file: Some(file.to_owned()),
+            copies_must_go: must_go.into(),
+        })
     }
 
+    #[cfg(test)]
     fn prepare(mut db: Connection) -> Result<Self> {
+        let version = Self::check(&db)?;
+        Self::upgrade(&mut db, version)?;
+        Ok(Self {
+            db: Mutex::new(db),
+            file: None,
+            copies_must_go: false.into(),
+        })
+    }
+
+    /// Sets a database up for use, and returns its version.
+    fn check(db: &Connection) -> Result<i64> {
         let found: i64 = db.query_row("PRAGMA user_version", [], |row| row.get(0))?;
         let known = MIGRATIONS.len() as i64;
         if found > known {
@@ -139,9 +188,13 @@ impl Store {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
-             PRAGMA secure_delete = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA secure_delete = ON;",
         )?;
+        db.busy_timeout(PATIENCE)?;
+        Ok(found)
+    }
+
+    fn upgrade(db: &mut Connection, found: i64) -> Result<()> {
         for (at, (sql, rest)) in MIGRATIONS.iter().enumerate().skip(found as usize) {
             let change = db.transaction()?;
             change.execute_batch(sql)?;
@@ -149,12 +202,12 @@ impl Store {
             change.pragma_update(None, "user_version", at as i64 + 1)?;
             change.commit()?;
         }
-        Ok(Self(Mutex::new(db)))
+        Ok(())
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
         // A panic while holding the lock can't leave a transaction half done: it's rolled back.
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
@@ -340,7 +393,21 @@ impl Store {
             [now()],
         )?;
         change.commit()?;
+        self.copies_must_go.store(true, Ordering::Relaxed);
         Ok(())
+    }
+
+    // Copies from before an upgrade
+
+    pub fn has_copies(&self) -> bool {
+        let newest = self.file.as_deref().map(copies::newest);
+        newest.is_some_and(|newest| newest.is_ok_and(|newest| newest.is_some()))
+    }
+
+    /// Removes the copies nobody needs any more. The clock has to be right.
+    pub fn remove_old_copies(&self) -> Result<()> {
+        let file = self.file.as_deref();
+        file.map_or(Ok(()), |file| copies::remove_old(file, now()))
     }
 
     // Transfers
@@ -445,11 +512,11 @@ impl Store {
     pub fn recent_transfers(&self) -> Result<Vec<Transfer>> {
         let db = self.db();
         let mut query = db.prepare(&format!(
-            "{SELECT_TRANSFER} WHERE finished_at IS NULL OR id IN
+            "{SELECT_TRANSFER} WHERE finished_at IS NULL AND NOT damaged OR id IN
                 (SELECT id FROM transfers WHERE finished_at IS NOT NULL AND direction = 'incoming'
-                 ORDER BY added_at DESC, rowid DESC LIMIT ?1) OR id IN
+                 AND NOT damaged ORDER BY added_at DESC, rowid DESC LIMIT ?1) OR id IN
                 (SELECT id FROM transfers WHERE finished_at IS NOT NULL AND direction = 'outgoing'
-                 ORDER BY added_at DESC, rowid DESC LIMIT ?1)
+                 AND NOT damaged ORDER BY added_at DESC, rowid DESC LIMIT ?1)
              ORDER BY added_at DESC, rowid DESC"
         ))?;
         let found: Vec<_> = query
@@ -468,8 +535,8 @@ impl Store {
     pub fn unsettled_transfers(&self) -> Result<Vec<(Id, Direction)>> {
         let db = self.db();
         let mut query = db.prepare(
-            "SELECT * FROM (SELECT id, direction FROM transfers WHERE settled = 0
-                ORDER BY added_at, rowid)
+            "SELECT * FROM (SELECT id, direction FROM transfers
+                WHERE settled = 0 AND NOT damaged ORDER BY added_at, rowid)
              UNION ALL SELECT id, direction FROM forgotten WHERE settled = 0",
         )?;
         let found = query
@@ -577,11 +644,19 @@ impl Store {
         Ok(())
     }
 
+    /// Whether something of a transfer from an earlier version can't be read. Nothing can be done
+    /// with it.
+    pub fn is_damaged(&self, id: &Id) -> Result<bool> {
+        let db = self.db();
+        let mut query = db.prepare_cached("SELECT 1 FROM transfers WHERE id = ?1 AND damaged")?;
+        Ok(query.exists([blob(id)])?)
+    }
+
     /// Every folder transfers were received in.
     pub fn roots(&self) -> Result<Vec<PathBuf>> {
         let db = self.db();
         let mut query = db.prepare(
-            "SELECT root FROM transfers WHERE root IS NOT NULL
+            "SELECT root FROM transfers WHERE root IS NOT NULL AND NOT damaged
              UNION SELECT root FROM forgotten WHERE root IS NOT NULL",
         )?;
         let found = query
@@ -925,7 +1000,7 @@ mod tests {
         drop(db);
         let before = std::fs::read(&file).unwrap();
         assert!(matches!(
-            Store::open(&file),
+            Store::open(&file, |_| Ok(u64::MAX)),
             Err(Error::NewerDatabase {
                 found: 99,
                 known: 3

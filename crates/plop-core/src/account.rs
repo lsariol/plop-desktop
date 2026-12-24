@@ -26,7 +26,7 @@ use crate::transfers::Transfers;
 use crate::view::{
     Account, Connection, Event, LostDevice, Notice, Private, Sending, SignedIn, SignedOut,
 };
-use crate::{devices, pairing, partial};
+use crate::{devices, library, pairing, partial};
 
 const ACCOUNT: &str = "account";
 const SIGNED_OUT: &str = "signed_out";
@@ -78,8 +78,6 @@ pub(crate) struct Session {
     pub refreshing: tokio::sync::Mutex<()>,
     /// The same for what the server says about the account.
     refreshing_account: tokio::sync::Mutex<()>,
-    /// Held while lining up the tags, so changes reach the server in order.
-    pub syncing_tags: tokio::sync::Mutex<()>,
     has_tags: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -283,7 +281,6 @@ fn start_session(
         upload_slots: Arc::new(Semaphore::new(UPLOADS)),
         refreshing: tokio::sync::Mutex::default(),
         refreshing_account: tokio::sync::Mutex::default(),
-        syncing_tags: tokio::sync::Mutex::default(),
         has_tags: AtomicBool::new(false),
         tasks: Mutex::default(),
     });
@@ -293,6 +290,7 @@ fn start_session(
     core.emit(Event::Account(session.view()));
     *lock(&session.tasks) = vec![
         tokio::spawn(events::work(core.clone(), session.clone())),
+        tokio::spawn(events::keep_tags(core.clone(), session.clone())),
         tokio::spawn(events::stay_connected(core.clone(), session.clone())),
     ];
     Ok(session)
@@ -686,6 +684,7 @@ fn end(core: &Arc<Core>, why: Option<SignedOut>) -> Result<()> {
 fn forget_keys(core: &Arc<Core>) -> Result<()> {
     core.vault.forget_keys()?;
     core.store.forget_account()?;
+    library::clear_traces(core);
     partial::sweep(core);
     core.store.unset(PASSWORD_SEEN)?;
     core.store.unset(SENDING)?;

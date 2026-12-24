@@ -32,6 +32,9 @@ pub(crate) struct Work {
     wake: Notify,
     /// The server can be reached again, so there's no use in waiting before the next try.
     connected: Notify,
+    /// The same two for the tags, which nothing else waits for.
+    tags: Notify,
+    tags_connected: Notify,
 }
 
 #[derive(Default)]
@@ -40,7 +43,6 @@ struct Pending {
     pairing: bool,
     account: bool,
     all_transfers: bool,
-    tags: bool,
     transfers: Vec<(Id, ServerState)>,
 }
 
@@ -56,6 +58,7 @@ impl Work {
             (p.devices, p.pairing, p.account, p.all_transfers) = (true, true, true, true);
         });
         self.connected.notify_one();
+        self.tags_connected.notify_one();
     }
 
     pub fn devices(&self) {
@@ -67,7 +70,7 @@ impl Work {
     }
 
     pub fn tags(&self) {
-        self.add(|p| p.tags = true);
+        self.tags.notify_one();
     }
 
     pub fn pairing(&self) {
@@ -90,6 +93,33 @@ pub(crate) async fn work(core: Arc<Core>, session: Arc<Session>) {
             tokio::select! {
                 () = tokio::time::sleep(backoff.next()) => {}
                 () = session.work.connected.notified() => {}
+            }
+        }
+        backoff.reset();
+    }
+}
+
+/// Lines up the tags with the server whenever either has news, for as long as the session lasts.
+/// It's on its own, so that no trouble with them holds up a transfer.
+pub(crate) async fn keep_tags(core: Arc<Core>, session: Arc<Session>) {
+    let mut backoff = Backoff::new(&core.options.timing);
+    loop {
+        session.work.tags.notified().await;
+        // Asking about the account says whether the server keeps any, and then leads here again.
+        if !session.has_tags() {
+            continue;
+        }
+        while let Err(error) = tags::sync(&core, &session).await {
+            if session.ended_by(&core, &error) {
+                return;
+            }
+            tracing::warn!(err = %error.for_log(), "couldn't line up the tags");
+            core.heed(&error);
+            // What the server asked for counts even when it was reached anew.
+            tokio::time::sleep(retry_after(&error).unwrap_or_default()).await;
+            tokio::select! {
+                () = tokio::time::sleep(backoff.next()) => {}
+                () = session.work.tags_connected.notified() => {}
             }
         }
         backoff.reset();
@@ -147,13 +177,6 @@ async fn work_once(core: &Arc<Core>, session: &Arc<Session>) -> Result<()> {
             .await
             .inspect_err(|_| lock(pending).account = true);
         result = result.and(checked);
-    }
-    // Asking about the account said whether the server keeps any.
-    if std::mem::take(&mut lock(pending).tags) && session.has_tags() {
-        let synced = tags::sync(core, session)
-            .await
-            .inspect_err(|_| lock(pending).tags = true);
-        result = result.and(synced);
     }
     result
 }
@@ -309,7 +332,10 @@ enum ServerEvent {
 
 fn heed(core: &Core, session: &Session, event: ServerEvent) {
     match event {
-        ServerEvent::Hello => session.work.everything(),
+        ServerEvent::Hello => {
+            session.work.everything();
+            core.connected.notify_one();
+        }
         ServerEvent::Transfer { id, state } => {
             // A running transfer hears at once; the rest is looked up.
             if !session.transfers.hint(&id, Some(state)) {

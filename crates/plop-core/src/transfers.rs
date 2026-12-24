@@ -393,7 +393,7 @@ pub(crate) fn changed(
     id: Id,
     state: ServerState,
 ) -> Result<()> {
-    if session.transfers.is_running(&id) {
+    if session.transfers.is_running(&id) || core.store.is_damaged(&id)? {
         return Ok(());
     }
     let direction = match core.store.transfer(&id)? {

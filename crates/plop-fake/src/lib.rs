@@ -11,6 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use axum::body::Bytes as Body;
+use axum::http::HeaderValue;
+use jiff::fmt::rfc2822::DateTimePrinter;
+use jiff::{SignedDuration, Timestamp};
 use plop_protocol::{Bytes, Id, Identity, KeyStatement, Signature, Statement, StatementKind};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -59,6 +62,7 @@ pub(crate) struct Fake {
     uploads: AtomicUsize,
     number: AtomicU64,
     heartbeat: Duration,
+    clock: Mutex<Option<i64>>,
 }
 
 impl FakeServer {
@@ -82,6 +86,7 @@ impl FakeServer {
             uploads: AtomicUsize::new(0),
             number: AtomicU64::new(0),
             heartbeat: Duration::from_secs(30),
+            clock: Mutex::new(Some(0)),
         });
         let router = api::router(fake.clone());
         let task = tokio::spawn(async move {
@@ -146,6 +151,13 @@ impl FakeServer {
         self.fake.state().account(account).tags = Default::default();
     }
 
+    /// Makes a backup of the tags. Call what it returns to go back to it.
+    pub fn back_up_tags(&self, account: &Id) -> impl FnOnce() + use<> {
+        let (fake, account) = (self.fake.clone(), *account);
+        let backup = fake.state().account(&account).tags.clone();
+        move || fake.state().account(&account).tags = backup
+    }
+
     /// Lets a device be woken while it's offline.
     pub fn wake(&self, account: &Id, device: &Id) {
         let mut state = self.fake.state();
@@ -176,6 +188,12 @@ impl FakeServer {
     /// Changes each step of an introduction as it's handed out.
     pub fn alter_steps(&self, alter: impl FnMut(&mut Value) + Send + 'static) {
         *self.fake.alter_steps.lock().unwrap() = Some(Box::new(alter));
+    }
+
+    /// Makes the server's clock differ from this PC's by so many seconds. Without, its answers have
+    /// no date that can be read.
+    pub fn set_clock(&self, ahead: Option<i64>) {
+        *self.fake.clock.lock().unwrap() = ahead;
     }
 
     /// Every request so far.
@@ -377,6 +395,18 @@ impl Drop for FakeServer {
 }
 
 impl Fake {
+    /// What the server says the time is.
+    fn date(&self) -> HeaderValue {
+        let ahead = *self.clock.lock().unwrap();
+        let date = ahead.map(|ahead| {
+            let at = Timestamp::now() + SignedDuration::from_secs(ahead);
+            DateTimePrinter::new().timestamp_to_rfc9110_string(&at)
+        });
+        let date = date.map(|date| date.expect("a year with four digits"));
+        let date = date.unwrap_or("no date".into());
+        HeaderValue::from_str(&date).expect("a date is plain text")
+    }
+
     fn state(&self) -> MutexGuard<'_, State> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.expire_overdue();

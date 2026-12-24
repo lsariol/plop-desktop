@@ -1,14 +1,15 @@
 //! The library: reading it, and what the person does with its items.
 
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use plop_protocol::Id;
+use tokio::sync::Notify;
 
-use crate::engine::Core;
+use crate::engine::{Backoff, Core, blocking};
 use crate::error::{Error, Result, disk_words};
 use crate::recycling::{InUse, move_to_bin};
 use crate::store::{StoredTransfer, now};
@@ -152,6 +153,41 @@ fn tell_gone(core: &Core, items: Vec<Id>) {
     }
 }
 
+// Leaving no traces
+
+/// Clears the words of what was forgotten out of the database's other files, or has it done soon.
+pub(crate) fn clear_traces(core: &Core) {
+    if !are_traces_cleared(core) {
+        core.traces.notify_one();
+    }
+}
+
+fn are_traces_cleared(core: &Core) -> bool {
+    core.store.clear_traces().unwrap_or_else(|error| {
+        tracing::warn!(err = %error.for_log(), "couldn't clear the traces of what was forgotten");
+        false
+    })
+}
+
+/// Clears traces that couldn't be cleared at once, also those of an earlier run that was cut off.
+pub(crate) async fn keep_clear(core: Weak<Core>, traces: Arc<Notify>) {
+    let Some(mut backoff) = core.upgrade().map(|c| Backoff::new(&c.options.timing)) else {
+        return;
+    };
+    loop {
+        traces.notified().await;
+        loop {
+            tokio::time::sleep(backoff.next()).await;
+            let Some(core) = core.upgrade() else { return };
+            let clearing = tokio::task::spawn_blocking(move || are_traces_cleared(&core));
+            if clearing.await.unwrap_or(false) {
+                break;
+            }
+        }
+        backoff.reset();
+    }
+}
+
 // Changing
 
 pub(crate) fn set_tags(core: &Core, items: &[Id], add: &[Id], remove: &[Id]) -> Result<()> {
@@ -222,20 +258,26 @@ pub(crate) fn forget(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> {
             });
         }
     }
-    tell_gone(core, core.store.forget(items)?);
+    let gone = core.store.forget(items)?;
+    if !gone.is_empty() {
+        clear_traces(core);
+    }
+    tell_gone(core, gone);
     Ok(left)
 }
 
 /// Moves what Plop saved to the Recycle Bin. An item is forgotten only once all of it is there.
 pub(crate) fn delete_files(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> {
-    let in_use = InUse::new(core.store.files_being_sent()?);
-    let mut left = Vec::new();
+    let mut in_use = InUse::default();
+    let (mut left, mut has_traces) = (Vec::new(), false);
     for some in items.chunks(AT_ONCE) {
         let mut done = Vec::new();
         for id in some {
             let Some(saved) = core.store.saved(id)? else {
                 continue;
             };
+            // Anew for each, since a send may have been started meanwhile.
+            in_use.set(core.store.files_being_sent()?);
             let moved = match saved.is_finished {
                 true => move_to_bin(core, id, &saved, &in_use),
                 false => Err((None, NOT_OVER.to_owned())),
@@ -250,7 +292,11 @@ pub(crate) fn delete_files(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> 
                 }),
             }
         }
+        has_traces |= !done.is_empty();
         tell_gone(core, done);
+    }
+    if has_traces {
+        clear_traces(core);
     }
     Ok(left)
 }
@@ -267,37 +313,63 @@ pub(crate) fn why(error: &std::io::Error) -> String {
 
 // Forgetting by age
 
-pub(crate) fn set_keeps(core: &Core, days: Option<u32>) -> Result<()> {
+pub(crate) async fn set_keeps(core: &Arc<Core>, days: Option<u32>) -> Result<()> {
     if days == Some(0) {
         return Err(Error::refused(
             "The library has to keep things for at least a day.",
         ));
     }
     core.set_library_keeps(days)?;
-    tidy(core)
+    try_to_tidy(core).await;
+    Ok(())
 }
 
-/// Forgets what's older than the person wants it kept, at the start and a few times a day.
-pub(crate) async fn keep_tidy(core: Weak<Core>) {
-    while let Some(core) = core.upgrade() {
-        let tidying = tokio::task::spawn_blocking(move || {
-            if let Err(error) = tidy(&core) {
-                tracing::warn!(err = %error.for_log(), "couldn't forget old items");
-            }
-        });
-        let _ = tidying.await;
-        tokio::time::sleep(TIDY_AGAIN).await;
+/// Forgets what's older than the person wants it kept, after each connection and a few times a day.
+pub(crate) async fn keep_tidy(core: Weak<Core>, connected: Arc<Notify>) {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(TIDY_AGAIN) => {}
+            () = connected.notified() => {}
+        }
+        let Some(core) = core.upgrade() else { return };
+        try_to_tidy(&core).await;
     }
 }
 
-fn tidy(core: &Core) -> Result<()> {
+async fn try_to_tidy(core: &Arc<Core>) {
+    if let Err(error) = tidy(core).await {
+        tracing::warn!(err = %error.for_log(), "couldn't forget old items");
+    }
+}
+
+/// A clock that's far ahead would make everything old, so it's compared with the server's first.
+/// Without a connection it waits for the next one.
+async fn tidy(core: &Arc<Core>) -> Result<()> {
+    let is_wanted = core.library_keeps().is_some() || core.store.has_copies();
+    if !is_wanted || !core.is_online() {
+        return Ok(());
+    }
+    let there = core.session()?.api.time().await?;
+    if there.is_none_or(|there| there.abs_diff(now()) > DAY.unsigned_abs()) {
+        tracing::warn!(
+            "nothing is forgotten by age: the server's clock doesn't agree with this PC's"
+        );
+        return Ok(());
+    }
+    blocking(core, forget_old).await
+}
+
+fn forget_old(core: &Core) -> Result<()> {
+    core.store.remove_old_copies()?;
     let Some(days) = core.library_keeps() else {
         return Ok(());
     };
-    let old = core.store.items_before(now() - i64::from(days) * DAY)?;
-    let forgotten = core.store.forget(&old)?;
+    let moment = now() - i64::from(days) * DAY;
+    let old = core.store.items_before(moment)?;
+    let forgotten = core.store.forget_old(&old, moment)?;
     if !forgotten.is_empty() {
         tracing::info!(items = forgotten.len(), "forgot items older than wanted");
+        clear_traces(core);
     }
     tell_gone(core, forgotten);
     Ok(())

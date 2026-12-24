@@ -370,15 +370,16 @@ fn pages_have_every_item_once_whatever_arrives_meanwhile() {
 }
 
 /// Compares the index with one made anew from what's recorded now, down to each word's place.
-fn check_index(db: &Connection) {
+pub(super) fn check_index(db: &Connection) {
     db.execute_batch(
         "INSERT INTO search (search) VALUES ('integrity-check');
          CREATE VIRTUAL TABLE temp.anew USING fts5
             (words, content = '', tokenize = 'unicode61 remove_diacritics 2', prefix = '1 2 3');
          INSERT INTO temp.anew (rowid, words)
-            SELECT rowid << 20, ifnull(text, '') || char(10) || peer_name FROM transfers;
+            SELECT rowid << 20, ifnull(text, '') || char(10) || peer_name
+            FROM transfers WHERE NOT damaged;
          INSERT INTO temp.anew (rowid, words) SELECT (t.rowid << 20) + f.position + 1, f.name
-            FROM files f JOIN transfers t ON t.id = f.transfer;
+            FROM files f JOIN transfers t ON t.id = f.transfer WHERE NOT t.damaged;
          CREATE VIRTUAL TABLE temp.found USING fts5vocab(main, search, instance);
          CREATE VIRTUAL TABLE temp.wanted USING fts5vocab(temp, anew, instance);",
     )
@@ -427,7 +428,7 @@ fn child_that_writes_until_it_is_killed() {
     let Ok(file) = std::env::var(DATABASE) else {
         return;
     };
-    let store = Store::open(Path::new(&file)).unwrap();
+    let store = Store::open(Path::new(&file), |_| Ok(u64::MAX)).unwrap();
     println!("it writes");
     let mut there = vec![];
     // Far more than it gets to, but it ends if nobody kills it.
@@ -463,7 +464,7 @@ fn the_index_is_right_after_plop_was_killed() {
         std::thread::sleep(std::time::Duration::from_millis(150 + round * 37));
         child.kill().unwrap();
         child.wait().unwrap();
-        check_index(&Store::open(&file).unwrap().db());
+        check_index(&Store::open(&file, |_| Ok(u64::MAX)).unwrap().db());
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -473,7 +474,7 @@ fn nothing_of_a_forgotten_item_stays_in_the_file() {
     let name = crate::partial::hex(&Id::random().0);
     let folder = std::env::temp_dir().join(format!("plop-test-forgotten-{name}"));
     let file = folder.join("plop.db");
-    let store = Store::open(&file).unwrap();
+    let store = Store::open(&file, |_| Ok(u64::MAX)).unwrap();
     for n in 0..50 {
         receive(&store, Some(&format!("filler {n}")), &[], &["filler.txt"]);
     }
@@ -548,7 +549,14 @@ fn whats_under_way_or_dear_isnt_forgotten_by_age() {
     set_time(&store, &open, 100);
     let db = "UPDATE transfers SET finished_at = NULL WHERE id = ?1";
     store.db().execute(db, [blob(&open)]).unwrap();
-    assert_eq!(store.items_before(200).unwrap(), [old]);
+    let found = store.items_before(200).unwrap();
+    assert_eq!(found, [old]);
+    // What was done to it since it was looked up counts.
+    store.set_favorite(&found, true).unwrap();
+    assert_eq!(store.forget_old(&found, 200).unwrap(), []);
+    store.set_favorite(&found, false).unwrap();
+    assert_eq!(store.forget_old(&[young], 200).unwrap(), []);
+    assert_eq!(store.forget_old(&found, 200).unwrap(), [old]);
     assert_eq!(store.forget(&[open]).unwrap(), [], "whoever asks");
 }
 

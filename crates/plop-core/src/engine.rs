@@ -1,5 +1,6 @@
 //! The engine an interface holds, and the state its parts share.
 
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -7,14 +8,14 @@ use std::time::Duration;
 
 use plop_protocol::Id;
 use tokio::runtime::Handle;
-use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
 use crate::partial::hex;
 use crate::secrets::{SecretStore, Vault};
-use crate::store::{Store, now};
+use crate::store::{Store, now, remove_copies};
 use crate::view::{
     Account, Choices, Command, Connection, Cursor, Day, Event, ItemDetails, MissingFile, Notice,
     Page, Problem, Query, Reply, Sending, Settings, Snapshot, Tag, Transfer, Trouble,
@@ -23,6 +24,7 @@ use crate::{account, devices, export, library, pairing, tags, transfers};
 
 /// How many events an interface may fall behind before it gets the whole snapshot instead.
 const EVENT_BACKLOG: usize = 256;
+const DATABASE: &str = "plop.db";
 const RECEIVE_FOLDER: &str = "receive_folder";
 const LIBRARY_KEEPS: &str = "library_keeps";
 const PARTIALS: &str = "partials";
@@ -99,7 +101,8 @@ impl Default for Timing {
 pub struct Engine {
     core: Arc<Core>,
     runtime: Handle,
-    tidying: JoinHandle<()>,
+    /// What it does by itself, whether or not anyone is signed in.
+    tasks: [JoinHandle<()>; 2],
 }
 
 impl Engine {
@@ -114,8 +117,18 @@ impl Engine {
         let core = open().inspect_err(|error: &Error| {
             tracing::error!(err = %error.for_log(), "the engine couldn't start");
         })?;
+        core.traces.notify_one();
         Ok(Self {
-            tidying: tokio::spawn(library::keep_tidy(Arc::downgrade(&core))),
+            tasks: [
+                tokio::spawn(library::keep_tidy(
+                    Arc::downgrade(&core),
+                    core.connected.clone(),
+                )),
+                tokio::spawn(library::keep_clear(
+                    Arc::downgrade(&core),
+                    core.traces.clone(),
+                )),
+            ],
             core,
             runtime: Handle::current(),
         })
@@ -219,7 +232,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.tidying.abort();
+        self.tasks.iter().for_each(JoinHandle::abort);
         self.core.end_session();
     }
 }
@@ -228,12 +241,15 @@ impl Drop for Engine {
 /// keys and sign-in even when the server can't be told within `patience`.
 pub async fn remove_for_good(options: Options, patience: Duration) -> Result<(), Problem> {
     let vault = Vault(options.secrets.clone());
+    let database = options.data_folder.join(DATABASE);
     if let Ok(engine) = Engine::start(options) {
         // If it isn't told, the account's other devices still show this one, and can remove it.
         let _ = tokio::time::timeout(patience, engine.run(Command::Leave)).await;
     }
+    let copies = remove_copies(&database);
     vault.forget_sign_in()?;
-    Ok(vault.forget_keys()?)
+    vault.forget_keys()?;
+    Ok(copies?)
 }
 
 /// A stream of events. It ends when the engine is dropped.
@@ -381,14 +397,14 @@ async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
             return Ok(Reply::Exported { items });
         }
         C::SetLibraryKeeps { days } => {
-            blocking(core, move |core| library::set_keeps(core, days)).await?;
+            library::set_keeps(core, days).await?;
         }
     }
     Ok(Reply::Done)
 }
 
 /// For work that may touch thousands of items, or files.
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     core: &Arc<Core>,
     work: impl FnOnce(&Core) -> Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -408,6 +424,10 @@ pub(crate) struct Core {
     session: Mutex<Option<Arc<crate::account::Session>>>,
     /// How often the database failed since it last worked. None while it works.
     database_failures: Mutex<Option<u64>>,
+    /// Something that was forgotten left traces that couldn't be cleared yet.
+    pub traces: Arc<Notify>,
+    /// The server was reached.
+    pub connected: Arc<Notify>,
     /// Held by a command that changes who is signed in.
     pub signing: tokio::sync::Mutex<()>,
 }
@@ -419,7 +439,7 @@ struct View {
 
 impl Core {
     fn open(options: Options) -> Result<Arc<Self>> {
-        let store = Store::open(&options.data_folder.join("plop.db"))?;
+        let store = Store::open(&options.data_folder.join(DATABASE), options.free_space)?;
         let receive_folder = store.setting(RECEIVE_FOLDER)?;
         let partials = match store.setting(PARTIALS)? {
             Some(partials) => partials,
@@ -454,6 +474,8 @@ impl Core {
             }),
             session: Mutex::new(None),
             database_failures: Mutex::new(None),
+            traces: Arc::default(),
+            connected: Arc::default(),
             signing: tokio::sync::Mutex::new(()),
         }))
     }
@@ -575,17 +597,27 @@ impl Core {
         self.view().snapshot.settings.receive_folder.clone()
     }
 
+    /// Refuses a path the person chose if it's in the folder of Plop's own data.
+    pub fn check_isnt_own(&self, path: &Path) -> Result<()> {
+        // Where it really is, since links and other cases lead there too.
+        let own = fs::canonicalize(&self.options.data_folder)
+            .map_err(Error::disk(&self.options.data_folder))?;
+        let mut nearest = path.ancestors().filter_map(|at| fs::canonicalize(at).ok());
+        match nearest.next().is_some_and(|there| there.starts_with(&own)) {
+            true => Err(Error::refused(
+                "That folder holds Plop's own data. Choose another one.",
+            )),
+            false => Ok(()),
+        }
+    }
+
     fn set_receive_folder(&self, folder: PathBuf) -> Result<()> {
         if !folder.is_absolute() {
             return Err(Error::refused(
                 "The folder must be a full path, like C:\\Users\\You\\Documents\\Plop.",
             ));
         }
-        if folder.starts_with(&self.options.data_folder) {
-            return Err(Error::refused(
-                "That folder holds Plop's own data. Choose another one.",
-            ));
-        }
+        self.check_isnt_own(&folder)?;
         if folder.to_str().is_none() {
             return Err(Error::refused(
                 "That folder's name can't be written as text.",

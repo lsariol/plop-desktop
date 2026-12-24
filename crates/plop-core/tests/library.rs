@@ -6,6 +6,8 @@ use std::fs;
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use common::{CHUNK, Desk, Phone, noise, until};
 use plop_core::{
@@ -108,7 +110,9 @@ fn link(link: &Path, to: &Path) {
 fn record(desk: &mut Desk, sql: &str, values: &[&dyn rusqlite::ToSql]) {
     desk.stop();
     let db = rusqlite::Connection::open(desk.options.data_folder.join("plop.db")).unwrap();
-    db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    // As Plop itself does.
+    db.execute_batch("PRAGMA secure_delete = ON").unwrap();
     db.execute(sql, values).unwrap();
     drop(db);
     desk.start();
@@ -273,6 +277,29 @@ async fn whats_under_way_isnt_touched() {
     phone.upload(&parcel, [1]);
     phone.complete(&parcel);
     desk.until_state(&parcel.id, TransferState::Delivered).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_transfer_holds_up_no_other() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let parcel = phone.pack(&desk, None, &[("a.bin", &noise(2 * CHUNK as usize, 1))]);
+    phone.create(&parcel);
+    phone.upload(&parcel, [0]);
+    let half = |t: &plop_core::Transfer| t.done_bytes == CHUNK;
+    desk.until_transfer(&parcel.id, "half of it", half).await;
+    let after = phone.pack(&desk, Some("after it"), &[]);
+    // As the upgrade marks one from an earlier version. The other arrives while Plop is closed.
+    desk.stop();
+    phone.send(&after);
+    let sql = "UPDATE transfers SET peer_name = X'00', damaged = 1 WHERE id = ?1";
+    record(&mut desk, sql, &[&parcel.id.0.as_slice()]);
+    desk.until_state(&after.id, TransferState::Delivered).await;
+    let transfers = desk.snapshot().transfers;
+    assert_eq!(
+        transfers.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [after.id]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -460,6 +487,52 @@ async fn a_folder_that_isnt_the_items_own_loses_only_its_file() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_old_note_whose_file_isnt_known_isnt_said_to_be_deleted() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let shared = desk.folder.0.join("recipes");
+    fs::create_dir(&shared).unwrap();
+    let note = shared.join("2025-05-01_0a1b2c3d.txt");
+    for name in ["2025-05-01_0a1b2c3e_cake.jpg", "2025-05-01_0a1b2c3d.txt"] {
+        fs::write(shared.join(name), "soup").unwrap();
+    }
+    let id = phone.send(&phone.pack(&desk, Some("soup"), &[]));
+    desk.until_state(&id, TransferState::Delivered).await;
+    let folder = shared.to_str().unwrap();
+    let as_imported = "UPDATE transfers SET folder = ?1 WHERE id = ?2";
+    record(&mut desk, as_imported, &[&folder, &id.0.as_slice()]);
+    stays(&desk, id, None, "its file isn't known").await;
+    assert!(note.exists() && recycled(&desk).is_empty());
+    // Once the person deleted it, there's nothing left to do.
+    fs::remove_file(&note).unwrap();
+    assert_eq!(delete(&desk, id).await, []);
+    assert_eq!(names(&shared), ["2025-05-01_0a1b2c3e_cake.jpg"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_goes_into_plops_own_folder_however_its_written() {
+    let (_server, desk) = start().await;
+    let own = desk.options.data_folder.clone();
+    let mirror = desk.folder.0.join("mirror");
+    link(&mirror, &own);
+    let shouted = PathBuf::from(own.to_str().unwrap().to_uppercase());
+    let around = desk.folder.0.join("nothing").join("..").join("MIRROR");
+    let before = names(&own);
+    for folder in [own, shouted, mirror, around] {
+        let (path, new) = (folder.join("library.json"), folder.join("a").join("b"));
+        for refused in [
+            Command::ExportLibrary { path },
+            Command::SetReceiveFolder { folder: new },
+            Command::SetReceiveFolder { folder },
+        ] {
+            let problem = desk.engine().run(refused.clone()).await.unwrap_err();
+            assert!(problem.message.contains("own data"), "{refused:?}");
+        }
+    }
+    assert_eq!(names(&desk.options.data_folder), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_drive_that_is_away_isnt_an_empty_one() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
@@ -495,6 +568,51 @@ async fn a_file_thats_being_sent_on_waits() {
     server.stop_judging();
     desk.until_state(&sent, TransferState::Sent).await;
     assert_eq!(delete(&desk, id).await, []);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_waits_too_when_its_sent_on_while_others_are_deleted() {
+    static HAS_BEGUN: AtomicBool = AtomicBool::new(false);
+    static MAY_GO_ON: AtomicBool = AtomicBool::new(false);
+    fn slow_bin(files: &[PathBuf]) -> Vec<io::Result<PathBuf>> {
+        HAS_BEGUN.store(true, Ordering::SeqCst);
+        while !MAY_GO_ON.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        bin(files)
+    }
+    let server = FakeServer::start().await;
+    let mut desk = Desk::with(|options| options.recycle = slow_bin);
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let (first, _) = receive(&phone, &mut desk, None, &[("a.txt", b"a")]).await;
+    let (second, folder) = receive(&phone, &mut desk, None, &[("b.txt", b"b")]).await;
+    server.judge(|request| match request.starts_with("PUT transfers/") {
+        true => Verdict::Refuse(503, "unavailable"),
+        false => Verdict::Pass,
+    });
+    let items = vec![first, second];
+    let deleting = desk.run(Command::DeleteFiles { items });
+    let sending = async {
+        until(|| HAS_BEGUN.load(Ordering::SeqCst)).await;
+        let (to, files) = (phone.id, vec![folder.join("b.txt")]);
+        let send = Command::Send {
+            to,
+            text: None,
+            tags: vec![],
+            files,
+        };
+        desk.run(send).await;
+        MAY_GO_ON.store(true, Ordering::SeqCst);
+    };
+    let (left, ()) = tokio::join!(deleting, sending);
+    let Reply::LeftAlone(left) = left else {
+        panic!("{left:?}")
+    };
+    assert_eq!(left.iter().map(|l| l.item).collect::<Vec<_>>(), [second]);
+    assert!(left[0].why.contains("still sending it"), "{}", left[0].why);
+    assert!(folder.join("b.txt").exists());
+    assert_eq!(recycled(&desk), ["a.txt"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -547,6 +665,7 @@ async fn old_items_are_forgotten_if_the_person_wants_that() {
         "UPDATE transfers SET added_at = added_at - 864000, finished_at = finished_at - 864000
          WHERE id <> ?1";
     record(&mut desk, sql, &[&new.0.as_slice()]);
+    desk.until_online().await;
     assert_eq!(all(&desk).await.len(), 3, "off unless it's wanted");
     let keeps = |days| Command::SetLibraryKeeps { days };
     let never = desk.engine().run(keeps(Some(0))).await.unwrap_err();
@@ -567,11 +686,173 @@ async fn old_items_are_forgotten_if_the_person_wants_that() {
         if all(&desk).await.len() == 1 {
             break;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(all(&desk).await[0].id, dear);
     desk.run(keeps(None)).await;
     assert_eq!(desk.snapshot().settings.library_keeps, None);
+}
+
+/// Which of these words are in the database's files, just as they are on the disk.
+fn on_disk<'a>(desk: &Desk, words: &[&'a str]) -> Vec<&'a str> {
+    let files = names(&desk.options.data_folder).into_iter();
+    let files = files.filter(|name| !name.ends_with("-shm"));
+    let read = |name| fs::read(desk.options.data_folder.join(name)).unwrap();
+    let files: Vec<Vec<u8>> = files.map(|name| read(name).to_ascii_lowercase()).collect();
+    let is_there = |word: &&str| {
+        let has = |file: &Vec<u8>| file.windows(word.len()).any(|w| w == word.as_bytes());
+        files.iter().any(has)
+    };
+    words.iter().copied().filter(is_there).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_file_of_the_database_keeps_forgotten_words() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let words = ["zanzibarquokka", "wombatplatypus", "axolotlnarwhal"];
+    let mut items = vec![];
+    for word in words {
+        items.push(receive(&phone, &mut desk, Some(word), &[]).await.0);
+    }
+    assert_eq!(on_disk(&desk, &words), words);
+    let items: [Id; 3] = items.try_into().unwrap();
+    let forget = vec![items[0]];
+    desk.run(Command::Forget { items: forget }).await;
+    assert_eq!(on_disk(&desk, &words), words[1..]);
+    assert_eq!(delete(&desk, items[1]).await, []);
+    assert_eq!(on_disk(&desk, &words), words[2..]);
+    let sql = "UPDATE transfers SET added_at = 1, finished_at = 1";
+    record(&mut desk, sql, &[]);
+    desk.until_online().await;
+    desk.run(Command::SetLibraryKeeps { days: Some(9) }).await;
+    assert!(all(&desk).await.is_empty());
+    assert_eq!(on_disk(&desk, &words), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgotten_words_go_once_nobody_reads_the_database() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let words = ["zanzibarquokka"];
+    let (id, _) = receive(&phone, &mut desk, Some(words[0]), &[]).await;
+    let reader = rusqlite::Connection::open(desk.options.data_folder.join("plop.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let count = "SELECT count(*) FROM transfers";
+    let count = || reader.query_row(count, [], |row| row.get::<_, i64>(0));
+    assert_eq!(count().unwrap(), 1);
+    let started = std::time::Instant::now();
+    desk.run(Command::Forget { items: vec![id] }).await;
+    assert!(started.elapsed().as_secs() < 3, "nobody waits for a reader");
+    assert_eq!(count().unwrap(), 1, "it still sees the database as it was");
+    assert_eq!(on_disk(&desk, &words), words);
+    drop(reader);
+    until(|| on_disk(&desk, &words).is_empty()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_forgotten_by_age_while_the_clock_may_be_wrong() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    receive(&phone, &mut desk, Some("old"), &[]).await;
+    let sql =
+        "UPDATE transfers SET added_at = added_at - 864000, finished_at = finished_at - 864000";
+    let day = 24 * 3600;
+    let copy = desk.options.data_folder.join("plop.v2.db");
+    server.set_clock(None);
+    record(&mut desk, sql, &[]);
+    desk.until_online().await;
+    let file = fs::File::create(&copy).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    let is_all_there = async |desk: &Desk| all(desk).await.len() == 1 && copy.exists();
+    // The server doesn't say what time it is, or this PC's clock is far ahead of it or behind.
+    for ahead in [None, Some(-400 * day), Some(-2 * day), Some(2 * day)] {
+        server.set_clock(ahead);
+        desk.run(Command::SetLibraryKeeps { days: Some(9) }).await;
+        assert!(is_all_there(&desk).await, "{ahead:?}");
+    }
+    // Without a connection nobody can tell.
+    server.set_clock(Some(0));
+    server.judge(|_| Verdict::Refuse(503, "unavailable"));
+    desk.stop();
+    desk.start();
+    desk.run(Command::SetLibraryKeeps { days: Some(8) }).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(is_all_there(&desk).await, "offline");
+    // Then it's done without being asked.
+    server.stop_judging();
+    for _ in 0..200 {
+        if all(&desk).await.is_empty() && !copy.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("it's still there");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_from_before_an_upgrade_goes_once_something_is_forgotten() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let copy = desk.options.data_folder.join("plop.v2.db");
+    let is_there = |copy: &Path| copy.exists();
+    let mut items = vec![];
+    for _ in 0..4 {
+        items.push(receive(&phone, &mut desk, Some("words"), &[]).await.0);
+    }
+    let items: [Id; 4] = items.try_into().unwrap();
+
+    fs::write(&copy, "a copy").unwrap();
+    let (forget, unknown) = (vec![items[0]], vec![Id::random()]);
+    desk.run(Command::Forget { items: unknown }).await;
+    assert!(is_there(&copy), "nothing was forgotten");
+    desk.run(Command::Forget { items: forget }).await;
+    assert!(!is_there(&copy));
+
+    fs::write(&copy, "a copy").unwrap();
+    assert_eq!(delete(&desk, items[1]).await, []);
+    assert!(!is_there(&copy));
+
+    // One that's open goes later.
+    fs::write(&copy, "a copy").unwrap();
+    let open = fs::File::options().read(true).share_mode(1).open(&copy);
+    let forget = vec![items[2]];
+    desk.run(Command::Forget { items: forget }).await;
+    assert!(is_there(&copy));
+    drop(open);
+    until(|| !is_there(&copy)).await;
+
+    // Also if Plop was closed before that.
+    desk.stop();
+    let hour = Duration::from_secs(3600);
+    let made = |ago| {
+        let file = fs::File::create(&copy).unwrap();
+        file.set_modified(std::time::SystemTime::now() - ago)
+            .unwrap();
+    };
+    made(hour);
+    desk.start();
+    until(|| !is_there(&copy)).await;
+
+    // By age, whether or not old items are forgotten.
+    let day = 24 * hour;
+    for (ago, stays) in [(13 * day, true), (15 * day, false)] {
+        record(&mut desk, "DELETE FROM forgotten", &[]);
+        made(ago);
+        desk.until_online().await;
+        desk.run(Command::SetLibraryKeeps { days: None }).await;
+        assert_eq!(is_there(&copy), stays);
+    }
+
+    // And with the account.
+    made(hour);
+    desk.run(Command::Leave).await;
+    assert!(!is_there(&copy));
+    made(hour);
+    let options = desk.options.clone();
+    desk.stop();
+    plop_core::remove_for_good(options, hour).await.unwrap();
+    assert!(!is_there(&copy));
 }
 
 #[tokio::test(flavor = "multi_thread")]

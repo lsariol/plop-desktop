@@ -2,6 +2,10 @@
 
 mod common;
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
 use common::{Desk, Phone, join_by_link, until};
 use plop_core::{
     Command, Id, Notice, ProblemKind, Query, Reply, TagChange, TagColor, TransferState,
@@ -300,6 +304,54 @@ async fn what_was_done_to_a_new_tag_is_done_to_the_one_that_had_its_name() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn trouble_with_tags_holds_up_nothing_else() {
+    let server = FakeServer::start().await;
+    // Any wait for another try is longer than this test.
+    let mut desk = Desk::with(|options| {
+        options.timing.first_retry = Duration::from_secs(60);
+        options.timing.longest_retry = Duration::from_secs(60);
+    });
+    desk.register(&server).await;
+    let phone = Phone::new(&server, &mut desk).await;
+    be_away(&server);
+    let asked = server.count("POST tags") + server.count("GET tags");
+    create(&desk, "Work").await;
+    // The second time it does wait, since the connection's own news was heard the first time.
+    until(|| server.count("POST tags") + server.count("GET tags") >= asked + 2).await;
+    for text in ["one", "two"] {
+        let id = phone.send(&phone.pack(&desk, Some(text), &[]));
+        desk.until_state(&id, TransferState::Delivered).await;
+    }
+    let sent = desk.send(phone.id, Some("three"), vec![]).await;
+    desk.until_state(&sent, TransferState::Sent).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_server_says_how_long_the_tags_wait() {
+    let (server, desk) = start().await;
+    let account = desk.account().0;
+    let tries = Arc::new(AtomicUsize::new(0));
+    let count = tries.clone();
+    server.judge(move |request| match request.contains(" tags") {
+        true => {
+            count.fetch_add(1, Ordering::Relaxed);
+            Verdict::RefuseFor(429, "rate_limited", 2)
+        }
+        false => Verdict::Pass,
+    });
+    create(&desk, "Work").await;
+    let tries = || tries.load(Ordering::Relaxed);
+    until(|| tries() > 0).await;
+    // Neither a new connection nor another change is a reason to ask sooner.
+    server.cut_events();
+    create(&desk, "Home").await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(tries(), 1);
+    server.stop_judging();
+    until(|| server.tags(&account).len() == 2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_change_whose_answer_was_lost_is_made_once() {
     let (server, one) = start().await;
     let account = one.account().0;
@@ -373,6 +425,31 @@ async fn a_merged_tag_takes_its_items_along() {
     desk.start();
     desk.until_tags(&[("C", 1)]).await;
     assert_eq!(names_on(&desk, &thing).await, ["C"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tag_put_on_an_item_stays_when_a_merge_into_it_fails() {
+    let (server, mut desk) = start().await;
+    let (account, _) = desk.account();
+    let phone = Phone::new(&server, &mut desk).await.id;
+    let thing = item(&desk, phone, &["Old"]).await;
+    let (old, new) = (desk.tag("Old").await, create(&desk, "New").await);
+    until(|| server.tags(&account).len() == 2).await;
+    be_away(&server);
+    let merge = Command::MergeTags {
+        tag: old,
+        into: new,
+    };
+    desk.run(merge).await;
+    // It shows this tag already, but only because of the merge.
+    put(&desk, thing, new).await;
+    assert_eq!(desk.tags().await, [("New".to_owned(), 1)]);
+    server.change_tags(&account, &[json!({"op": "delete", "id": old})]);
+    let asked = server.count("GET tags");
+    server.stop_judging();
+    until(|| server.count("GET tags") > asked).await;
+    until(|| server.count("GET tags?after=3") > 0).await;
+    assert_eq!(names_on(&desk, &thing).await, ["New"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -469,6 +546,60 @@ async fn a_server_set_back_to_an_old_state_gets_the_tags_again() {
     assert_eq!(server.tags(&account)[0].id, work);
     desk.until_tags(&[("Work", 1)]).await;
     assert_eq!(names_on(&desk, &thing).await, ["Work"]);
+}
+
+/// What was done while away has to reach a server that was set back meanwhile, whether it still
+/// has the tag or not.
+async fn after_the_server_was_set_back(has_tag: bool) {
+    let (server, mut desk) = start().await;
+    let (account, _) = desk.account();
+    let phone = Phone::new(&server, &mut desk).await.id;
+    let empty = server.back_up_tags(&account);
+    let thing = item(&desk, phone, &["Work"]).await;
+    let work = desk.tag("Work").await;
+    until(|| server.tags(&account).len() == 1).await;
+    let with_work = server.back_up_tags(&account);
+    for name in ["Home", "Trip"] {
+        create(&desk, name).await;
+    }
+    until(|| server.count("GET tags?after=3") > 0).await;
+    be_away(&server);
+    rename(&desk, work, "Job").await;
+    create(&desk, "New").await;
+    let home = desk.tag("Home").await;
+    let color = TagChange::Color(Some(TagColor::Teal));
+    desk.run(Command::ChangeTag {
+        tag: home,
+        change: color,
+    })
+    .await;
+    desk.stop();
+    match has_tag {
+        true => with_work(),
+        false => empty(),
+    }
+    server.stop_judging();
+    desk.start();
+    // One that nothing has and nobody changed is lost with the server's state.
+    desk.until_tags(&[("Home", 0), ("Job", 1), ("New", 0)])
+        .await;
+    until(|| server.tags(&account).len() == 3).await;
+    let there = server.tags(&account);
+    assert!(there.iter().any(|tag| tag.id == work && tag.name == "Job"));
+    let home = there.iter().find(|tag| tag.id == home).unwrap();
+    assert_eq!(home.color.as_deref(), Some("teal"));
+    assert_eq!(names_on(&desk, &thing).await, ["Job"]);
+    assert!(desk.notices.is_empty(), "{:?}", desk.notices);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_changed_while_a_server_lost_its_tags_reaches_it() {
+    after_the_server_was_set_back(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_changed_while_a_server_was_set_back_a_little_reaches_it() {
+    after_the_server_was_set_back(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
