@@ -4,6 +4,7 @@
 mod api;
 mod error;
 mod state;
+mod tags;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,6 +18,7 @@ use tokio::task::JoinHandle;
 
 use state::{Device, State, Tell};
 pub use state::{DeviceState, NewTransfer, Policy};
+pub use tags::Tag;
 
 /// The invite code that makes a new account.
 pub const INVITE: &str = "invite";
@@ -103,7 +105,40 @@ impl FakeServer {
 
     /// Answers as a server did before there were default destinations, waking and kept Inboxes.
     pub fn be_older(&self) {
-        self.fake.state().is_older = true;
+        let mut state = self.fake.state();
+        (state.is_older, state.has_no_tags) = (true, true);
+    }
+
+    /// Whether it keeps the accounts' tags, as servers do since protocol revision 3.
+    pub fn keep_tags(&self, on: bool) {
+        self.fake.state().has_no_tags = !on;
+    }
+
+    /// Every tag of an account, also those that are gone, in the order of their last change.
+    pub fn tags(&self, account: &Id) -> Vec<Tag> {
+        self.fake.state().account(account).tags.list.clone()
+    }
+
+    /// Changes tags as another device would. Returns the results.
+    pub fn change_tags(&self, account: &Id, changes: &[Value]) -> Vec<Value> {
+        let answer = self.fake.state().change_tags(account, changes);
+        let mut answer = answer.expect("between 1 and 100 changes");
+        let results = answer["results"].take();
+        results.as_array().expect("a list").clone()
+    }
+
+    pub fn allow_tags(&self, account: &Id, most: usize) {
+        self.fake.state().account(account).tags.most = most;
+    }
+
+    /// Forgets the tags that are gone, as the server does after 180 days.
+    pub fn forget_gone_tags(&self, account: &Id) {
+        self.fake.state().account(account).tags.forget_gone();
+    }
+
+    /// Loses every tag, as when an old backup is restored.
+    pub fn lose_tags(&self, account: &Id) {
+        self.fake.state().account(account).tags = Default::default();
     }
 
     /// Lets a device be woken while it's offline.
