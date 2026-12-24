@@ -6,12 +6,11 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Waker};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use plop_protocol::{Attempt, Fixed, Id, Identity, device_id, random, sign_answer, sign_offer};
+use plop_protocol::{Attempt, Fixed, Id, Identity, random, sign_answer, sign_offer};
 use serde_json::{Value, json};
 
 use self::link::{Link, Weather};
@@ -21,7 +20,7 @@ use crate::*;
 type SenderEnd = (Outgoing, Gots);
 type DestinationEnd = (Incoming, Stored);
 
-const PIECE: u64 = 1 << 20;
+const PIECE: u64 = 4 << 20;
 const CHUNKS: u32 = 40;
 
 fn id() -> Id {
@@ -41,8 +40,8 @@ impl Pair {
             account: id(),
             transfer: id(),
             session: id(),
-            sender: device_id(&sender.sign_pub()),
-            destination: device_id(&destination.sign_pub()),
+            sender: sender.device_id(),
+            destination: destination.device_id(),
         };
         Self {
             attempt,
@@ -514,26 +513,27 @@ async fn the_17th_chunk_waits_for_a_got() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_destination_holds_the_sender_back() {
     let ((mut outgoing, _gots), (mut incoming, _stored)) = connect().await;
-    let sent = Arc::new(AtomicUsize::new(0));
-    let counter = sent.clone();
+    let (counter, mut sent) = tokio::sync::watch::channel(0);
     tokio::spawn(async move {
         for chunk in 0..16 {
-            let mut parts = outgoing.begin(chunk, sealed(chunk, 1 << 20)).await.unwrap();
+            let mut parts = outgoing.begin(chunk, sealed(chunk, 4 << 20)).await.unwrap();
             while let Some(size) = parts.next_size() {
                 parts.send_next().await.unwrap();
-                counter.fetch_add(size, Ordering::SeqCst);
+                counter.send_modify(|sent| *sent += size);
             }
         }
         // Dropped only at the end of the test, or what's on its way would be lost.
         std::future::pending::<()>().await;
         drop(outgoing);
     });
+    // The sender fills everything it may before anyone takes a part.
+    sent.wait_for(|sent| *sent >= 24 << 20).await.unwrap();
     let mut received = 0;
-    // What's in the queues of both sides, in the channel, and in the window.
-    let most = UNSENT + (4 << 20) + 20 * LONGEST_MESSAGE;
-    while received < 16 << 20 {
+    // What's in the channel, in the window, in the 256 messages `rtc` keeps, and in the queues.
+    let most = UNSENT + (4 << 20) + (256 + 20) * LONGEST_MESSAGE;
+    while received < 64 << 20 {
         received += incoming.next().await.unwrap().unwrap().bytes;
-        assert!(sent.load(Ordering::SeqCst) <= received + most);
+        assert!(*sent.borrow() <= received + most);
     }
 }
 

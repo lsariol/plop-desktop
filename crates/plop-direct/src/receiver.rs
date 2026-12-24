@@ -29,7 +29,8 @@ pub struct Arrived {
     pub chunk: Option<Chunk>,
 }
 
-/// Receives chunks. While nobody asks for the next part, the sender has to wait too.
+/// Receives chunks. While nobody asks for the next part, at most about 20 MiB are kept, and then the
+/// sender has to wait.
 pub struct Incoming {
     pub(crate) parts: mpsc::Receiver<Part>,
     pub(crate) line: Line,

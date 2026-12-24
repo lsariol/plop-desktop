@@ -126,9 +126,7 @@ pub(crate) fn offer(
     destination: PublicKey,
     chunks: u32,
 ) -> Result<(Opening<(Outgoing, Gots)>, Signals), Error> {
-    if device_id(&sender.sign_pub()) != attempt.sender
-        || device_id(&destination) != attempt.destination
-    {
+    if sender.device_id() != attempt.sender || device_id(&destination) != attempt.destination {
         return Err(Error::Refused(plop_protocol::Error::WrongDevice));
     }
     let mut start = Start::new(config)?;
@@ -184,7 +182,7 @@ pub(crate) fn answer(
     offer: &Signal,
     rules: receiver::Rules,
 ) -> Result<(Opening<(Incoming, Stored)>, Signals), Error> {
-    if device_id(&destination.sign_pub()) != attempt.destination {
+    if destination.device_id() != attempt.destination {
         return Err(Error::Refused(plop_protocol::Error::WrongDevice));
     }
     let unsigned = Error::Refused(plop_protocol::Error::Signature);
