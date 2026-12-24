@@ -23,6 +23,7 @@ pub struct Link {
     ends: [Arc<UdpSocket>; 2],
     real: Arc<[OnceLock<SocketAddr>; 2]>,
     cut: Arc<AtomicBool>,
+    no_checks: Arc<AtomicBool>,
 }
 
 impl Link {
@@ -32,10 +33,12 @@ impl Link {
             ends: [bind().await, bind().await],
             real: Arc::default(),
             cut: Arc::default(),
+            no_checks: Arc::default(),
         };
         for from in 0..2 {
             let (arrives, leaves) = (link.ends[1 - from].clone(), link.ends[from].clone());
             let (real, cut) = (link.real.clone(), link.cut.clone());
+            let no_checks = link.no_checks.clone();
             tokio::spawn(async move {
                 let mut random = fastrand::Rng::with_seed(7 + from as u64);
                 let mut waiting = BinaryHeap::<Reverse<(Instant, u64, Vec<u8>)>>::new();
@@ -47,6 +50,8 @@ impl Link {
                     tokio::select! {
                         Ok((size, _)) = arrives.recv_from(&mut packet) => {
                             if random.u32(0..1000) < weather.lost { continue }
+                            // STUN's first byte is always below 4.
+                            if packet[0] < 4 && no_checks.load(Ordering::Relaxed) { continue }
                             let late = random.u32(0..1000) < weather.late;
                             let delay = weather.delay * if late { 2 } else { 1 };
                             number += 1;
@@ -72,6 +77,11 @@ impl Link {
     pub fn hide(&self, end: usize, real: SocketAddr) -> SocketAddr {
         self.real[end].get_or_init(|| real);
         self.ends[end].local_addr().unwrap()
+    }
+
+    /// From now on only the checks whether the other end is still there get lost.
+    pub fn lose_checks(&self) {
+        self.no_checks.store(true, Ordering::Relaxed);
     }
 
     pub fn cut(&self) {

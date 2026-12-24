@@ -7,7 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use plop_protocol::{Attempt, Fixed, Id, Identity, random, sign_answer, sign_offer};
@@ -273,6 +273,26 @@ async fn a_cut_line_breaks_both_ends() {
     assert_eq!(received.map(|chunk| chunk.is_some()), Err(Error::Broken));
     drop(parts);
     assert!(outgoing.begin(2, Bytes::new()).await.is_err());
+}
+
+/// On a busy line the checks can all get lost while the chunks still arrive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chunks_that_arrive_are_a_sign_of_life() {
+    let link = Arc::new(Link::new(Weather::default()).await);
+    let mut pair = Pair::new();
+    pair.times.silence = Times::default().silence;
+    // One it has is confirmed every time, so there's always something to send.
+    let have = vec![(0, 0)];
+    let (sender, destination) = connect_pair(pair, &config(), have, Some(link.clone())).await;
+    let ((mut outgoing, mut gots), (mut incoming, _stored)) =
+        (sender.unwrap(), destination.unwrap());
+    link.lose_checks();
+    let start = Instant::now();
+    while start.elapsed() < 2 * Times::default().silence {
+        send(&mut outgoing, 0, 1000).await.unwrap();
+        incoming.next().await.unwrap().unwrap();
+        assert_eq!(gots.next().await, Ok(0));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -887,7 +907,9 @@ async fn nothing_is_accepted_once_the_end_was_waited_for() {
 async fn what_arrived_can_be_read_after_the_sender_is_gone() {
     let mut pair = Pair::new();
     pair.times.silence = Times::default().silence;
-    let (sender, destination) = connect_pair(pair, &config(), vec![], None).await;
+    // What it has is among what it can't confirm anymore.
+    let have = vec![(10, 10)];
+    let (sender, destination) = connect_pair(pair, &config(), have, None).await;
     let ((mut outgoing, _gots), (mut incoming, stored)) = (sender.unwrap(), destination.unwrap());
     // Far more than the queue to the app holds, and less than the 256 messages `rtc` keeps.
     let size = 900_000;
@@ -899,7 +921,7 @@ async fn what_arrived_can_be_read_after_the_sender_is_gone() {
     while stored.got(CHUNKS - 1).await.is_ok() {
         tokio::task::yield_now().await;
     }
-    for number in 0..16 {
+    for number in (0..16).filter(|number| *number != 10) {
         let chunk = receive(&mut incoming).await.unwrap().unwrap();
         assert!(chunk.number == number && chunk.sealed == sealed(number, size));
     }

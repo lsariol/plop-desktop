@@ -50,6 +50,10 @@ const QUEUED: usize = 8;
 const PACKETS_AT_ONCE: usize = 64;
 const MOST_CANDIDATES: usize = 32;
 const MOST_NAMES: usize = 4;
+/// Packets alone don't prove for longer than this that the other device is still there.
+const UNCHECKED: Duration = Duration::from_secs(25);
+/// A task that runs this much later than it wanted to was held up by the computer.
+const HELD_UP: Duration = Duration::from_secs(1);
 /// Too little room for a message to be worth it.
 const SHORTEST_MESSAGE: usize = 1 << 10;
 
@@ -108,6 +112,12 @@ struct Driver {
     channel_open: bool,
     /// The connection is gone, but what arrived before is still taken.
     lost: bool,
+    /// The other side didn't prove lately that it's still there.
+    unchecked: bool,
+    /// When a packet last came.
+    heard: Instant,
+    /// When the task wanted to go on at the latest.
+    wake: Instant,
     /// The other side's description was checked and set.
     described: bool,
     sockets: Vec<(SocketAddr, UdpSocket)>,
@@ -308,7 +318,7 @@ impl Start {
         let settings = SettingEngineBuilder::default()
             .with_multicast_dns_mode(MulticastDnsMode::Disabled)
             .with_include_loopback_candidate(true)
-            .with_ice_timeouts(Some(times.silence), Some(times.silence), Some(ms(2000)))
+            .with_ice_timeouts(Some(times.silence), Some(UNCHECKED), Some(ms(2000)))
             .with_srflx_acceptance_min_wait(Some(ms(300)))
             .with_prflx_acceptance_min_wait(Some(ms(200)))
             .with_sctp_max_receive_buffer_size(WINDOW)
@@ -372,6 +382,9 @@ impl Driver {
             channel,
             channel_open: false,
             lost: false,
+            unchecked: false,
+            heard: Instant::now(),
+            wake: Instant::now(),
             described: channel.is_none(),
             loopback: start.sockets.iter().any(|(at, _)| at.ip().is_loopback()),
             sockets: start.sockets,
@@ -471,6 +484,13 @@ impl Driver {
             self.lost = true;
         }
         self.take_events()?;
+        if now > self.wake + HELD_UP {
+            // It couldn't hear anything itself.
+            self.heard = now;
+        }
+        if self.unchecked && now >= self.heard + self.times.silence {
+            self.lost = true;
+        }
         let full = self.take_messages()?;
         if self.lost {
             if full {
@@ -525,8 +545,10 @@ impl Driver {
                 .flatten()
                 .min()
         };
-        let wake = [peer_due, own_due].into_iter().flatten().min();
+        let silent = self.unchecked.then(|| self.heard + self.times.silence);
+        let wake = [peer_due, own_due, silent].into_iter().flatten().min();
         let wake = wake.unwrap_or(now + self.times.silence);
+        self.wake = wake;
         let room = open && self.leaving.is_none() && self.has_room();
         let parts = self.parts();
 
@@ -611,11 +633,14 @@ impl Driver {
     fn take_events(&mut self) -> Result<(), Error> {
         while let Some(event) = self.peer.poll_event() {
             match event {
-                RTCPeerConnectionEvent::OnConnectionStateChangeEvent(
-                    RTCPeerConnectionState::Disconnected
-                    | RTCPeerConnectionState::Failed
-                    | RTCPeerConnectionState::Closed,
-                ) => self.lost = true,
+                RTCPeerConnectionEvent::OnConnectionStateChangeEvent(state) => match state {
+                    RTCPeerConnectionState::Connected => self.unchecked = false,
+                    RTCPeerConnectionState::Disconnected => self.unchecked = true,
+                    RTCPeerConnectionState::Failed | RTCPeerConnectionState::Closed => {
+                        self.lost = true;
+                    }
+                    _ => {}
+                },
                 RTCPeerConnectionEvent::OnDataChannel(event) => self.take_channel_event(event)?,
                 _ => {}
             }
@@ -710,7 +735,9 @@ impl Driver {
                     let part = rules.hear(message)?;
                     let again = (part.last && !part.is_new).then_some(part.chunk);
                     place.expect("reserved above for this side").send(part);
-                    if let Some(chunk) = again {
+                    if let Some(chunk) = again
+                        && !self.lost
+                    {
                         self.say(Message::Got(chunk).write())?;
                     }
                 }
@@ -753,6 +780,7 @@ impl Driver {
                 self.tell_seen(own, seen);
                 continue;
             }
+            self.heard = Instant::now();
             let transport = TransportContext {
                 local_addr: *at,
                 peer_addr: from,
