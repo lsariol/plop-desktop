@@ -51,6 +51,7 @@ pub(crate) fn router(fake: Arc<Fake>) -> Router {
             "/pairings/requests/{device}/messages",
             get(steps).post(post_step),
         )
+        .route("/tags", get(tags).post(change_tags))
         .route("/transfers", get(transfers).post(create_transfer))
         .route("/transfers/{id}", get(transfer))
         .route("/transfers/{id}/chunks", get(chunks))
@@ -257,6 +258,7 @@ async fn register(Shared(fake): Shared<Arc<Fake>>, Json(new): Json<Credentials>)
         devices: Default::default(),
         statements: vec![],
         default_destination: None,
+        tags: Default::default(),
     };
     fake.state().accounts.insert(id, account);
     start_session(&fake, id)
@@ -357,10 +359,14 @@ async fn change_password(
 }
 
 async fn server(Shared(fake): Shared<Arc<Fake>>) -> Json<Value> {
-    let features: &[&str] = match fake.state().is_older {
-        true => &["direct"],
-        false => &["direct", "push", "keep_received"],
-    };
+    let state = fake.state();
+    let mut features = vec!["direct"];
+    if !state.is_older {
+        features.extend(["push", "keep_received"]);
+    }
+    if !state.has_no_tags {
+        features.push("tags");
+    }
     Json(json!({ "protocol": 1, "features": features }))
 }
 
@@ -407,6 +413,45 @@ async fn change_account(
     state.account(&who.account).default_destination = to;
     state.tell_trusted(&who.account, &json!({"type": "account"}));
     describe_account(&mut state, &who)
+}
+
+// Tags
+
+#[derive(Deserialize)]
+struct After {
+    after: Option<i64>,
+}
+
+async fn tags(
+    Shared(fake): Shared<Arc<Fake>>,
+    who: Trusted,
+    Query(After { after }): Query<After>,
+) -> Answer {
+    let mut state = fake.state();
+    if state.has_no_tags {
+        return refuse(404, "not_found");
+    }
+    Ok(Json(state.account(&who.account).tags.after(after)))
+}
+
+#[derive(Deserialize)]
+struct TagChanges {
+    changes: Vec<Value>,
+}
+
+async fn change_tags(
+    Shared(fake): Shared<Arc<Fake>>,
+    who: Trusted,
+    Json(new): Json<TagChanges>,
+) -> Answer {
+    let mut state = fake.state();
+    if state.has_no_tags {
+        return refuse(404, "not_found");
+    }
+    let changed = state.change_tags(&who.account, &new.changes);
+    changed
+        .map(Json)
+        .ok_or(Refusal::new(400, "invalid_request"))
 }
 
 // Devices

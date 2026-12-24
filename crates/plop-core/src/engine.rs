@@ -9,20 +9,22 @@ use plop_protocol::Id;
 use tokio::runtime::Handle;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
 use crate::partial::hex;
 use crate::secrets::{SecretStore, Vault};
 use crate::store::{Store, now};
 use crate::view::{
-    Account, Command, Connection, Event, Notice, Problem, Reply, Sending, Settings, Snapshot,
-    Trouble,
+    Account, Choices, Command, Connection, Cursor, Day, Event, ItemDetails, MissingFile, Notice,
+    Page, Problem, Query, Reply, Sending, Settings, Snapshot, Tag, Transfer, Trouble,
 };
-use crate::{account, devices, pairing, transfers};
+use crate::{account, devices, export, library, pairing, tags, transfers};
 
 /// How many events an interface may fall behind before it gets the whole snapshot instead.
 const EVENT_BACKLOG: usize = 256;
 const RECEIVE_FOLDER: &str = "receive_folder";
+const LIBRARY_KEEPS: &str = "library_keeps";
 const PARTIALS: &str = "partials";
 const DATABASE_WORKED: &str = "database_worked";
 
@@ -39,6 +41,8 @@ pub struct Options {
     pub timing: Timing,
     /// How many bytes a folder's drive has left. Only tests change this.
     pub free_space: fn(&Path) -> io::Result<u64>,
+    /// Moves files to the Recycle Bin. Only tests change this.
+    pub recycle: fn(&[PathBuf]) -> Vec<io::Result<PathBuf>>,
 }
 
 impl Options {
@@ -56,6 +60,7 @@ impl Options {
             secrets,
             timing: Timing::default(),
             free_space: plop_os::free_space,
+            recycle: plop_os::recycle::recycle,
         }
     }
 }
@@ -94,6 +99,7 @@ impl Default for Timing {
 pub struct Engine {
     core: Arc<Core>,
     runtime: Handle,
+    tidying: JoinHandle<()>,
 }
 
 impl Engine {
@@ -109,6 +115,7 @@ impl Engine {
             tracing::error!(err = %error.for_log(), "the engine couldn't start");
         })?;
         Ok(Self {
+            tidying: tokio::spawn(library::keep_tidy(Arc::downgrade(&core))),
             core,
             runtime: Handle::current(),
         })
@@ -124,14 +131,79 @@ impl Engine {
             Ok(result) => Ok(result.inspect_err(|error| {
                 tracing::warn!(err = %error.for_log(), "a command failed");
             })?),
-            Err(_) => {
-                Err(Error::refused("Plop is closing, or ran into a mistake of its own.").into())
-            }
+            Err(_) => Err(closing()),
         }
     }
 
     pub fn snapshot(&self) -> Snapshot {
         self.core.view().snapshot.clone()
+    }
+
+    // The library, always read away from the caller's thread
+
+    /// A page of what `query` finds, from its first item or after a page's `next`.
+    pub async fn library(
+        &self,
+        query: Query,
+        after: Option<Cursor>,
+        limit: usize,
+    ) -> Result<Page, Problem> {
+        self.read(move |core| library::page(core, &query, after, limit))
+            .await
+    }
+
+    pub async fn library_count(&self, query: Query) -> Result<u64, Problem> {
+        self.read(move |core| core.store.count_items(&query)).await
+    }
+
+    /// How many items each day has, in the order of the query. Days without any are left out.
+    pub async fn library_days(&self, query: Query) -> Result<Vec<Day>, Problem> {
+        self.read(move |core| library::days(core, &query)).await
+    }
+
+    /// What there is to filter by.
+    pub async fn library_choices(&self) -> Result<Choices, Problem> {
+        self.read(library::choices).await
+    }
+
+    /// Everything about an item. None when it isn't in the library any more.
+    pub async fn item(&self, id: Id) -> Result<Option<ItemDetails>, Problem> {
+        self.read(move |core| library::item(core, &id)).await
+    }
+
+    /// Which files of these items aren't where they were. It looks at the disk, so ask only about
+    /// what's on the screen.
+    pub async fn look_for_files(&self, items: Vec<Id>) -> Result<Vec<MissingFile>, Problem> {
+        self.read(move |core| library::look_for_files(core, &items))
+            .await
+    }
+
+    /// Every tag, by name.
+    pub async fn tags(&self) -> Result<Vec<Tag>, Problem> {
+        self.read(tags::all).await
+    }
+
+    /// The few tags to show ready to tap where something is sent.
+    pub async fn quick_tags(&self) -> Result<Vec<Tag>, Problem> {
+        self.read(tags::quick).await
+    }
+
+    /// Tags that fit what was typed so far, the best first.
+    pub async fn suggest_tags(&self, typed: String) -> Result<Vec<Tag>, Problem> {
+        self.read(move |core| tags::suggest(core, &typed)).await
+    }
+
+    async fn read<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Core) -> Result<T> + Send + 'static,
+    ) -> Result<T, Problem> {
+        let core = self.core.clone();
+        match self.runtime.spawn_blocking(move || read(&core)).await {
+            Ok(result) => Ok(result.inspect_err(|error| {
+                tracing::warn!(err = %error.for_log(), "the library couldn't be read");
+            })?),
+            Err(_) => Err(closing()),
+        }
     }
 
     /// Follows what happens, starting with everything as it is now.
@@ -147,6 +219,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.tidying.abort();
         self.core.end_session();
     }
 }
@@ -186,6 +259,10 @@ impl Events {
             }
         }
     }
+}
+
+fn closing() -> Problem {
+    Error::refused("Plop is closing, or ran into a mistake of its own.").into()
 }
 
 async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
@@ -265,8 +342,59 @@ async fn carry_out(core: &Arc<Core>, command: Command) -> Result<Reply> {
         C::Decline { transfer } => transfers::decline(core, transfer).await?,
         C::Retry { transfer } => transfers::retry(core, transfer)?,
         C::SetReceiveFolder { folder } => core.set_receive_folder(folder)?,
+        C::SetTags { items, add, remove } => {
+            blocking(core, move |core| {
+                library::set_tags(core, &items, &add, &remove)
+            })
+            .await?;
+        }
+        C::SetFavorite { items, on } => {
+            blocking(core, move |core| library::set_favorite(core, &items, on)).await?;
+        }
+        C::SetRead { items, on } => {
+            blocking(core, move |core| library::set_read(core, &items, on)).await?;
+        }
+        C::Forget { items } => {
+            let forget = move |core: &Core| library::forget(core, &items);
+            return Ok(Reply::LeftAlone(blocking(core, forget).await?));
+        }
+        C::DeleteFiles { items } => {
+            let delete = move |core: &Core| library::delete_files(core, &items);
+            return Ok(Reply::LeftAlone(blocking(core, delete).await?));
+        }
+        C::Locate {
+            item,
+            position,
+            path,
+        } => {
+            blocking(core, move |core| {
+                library::locate(core, &item, position, &path)
+            })
+            .await?;
+        }
+        C::CreateTag { name, color } => return Ok(Reply::Tag(tags::create(core, &name, color)?)),
+        C::ChangeTag { tag, change } => tags::edit(core, &tag, change)?,
+        C::MergeTags { tag, into } => tags::merge(core, &tag, &into)?,
+        C::DeleteTag { tag } => tags::delete(core, &tag)?,
+        C::ExportLibrary { path } => {
+            let items = blocking(core, move |core| export::library(core, &path)).await?;
+            return Ok(Reply::Exported { items });
+        }
+        C::SetLibraryKeeps { days } => {
+            blocking(core, move |core| library::set_keeps(core, days)).await?;
+        }
     }
     Ok(Reply::Done)
+}
+
+/// For work that may touch thousands of items, or files.
+async fn blocking<T: Send + 'static>(
+    core: &Arc<Core>,
+    work: impl FnOnce(&Core) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let core = core.clone();
+    let working = tokio::task::spawn_blocking(move || work(&core));
+    working.await.expect("work on the library doesn't panic")
 }
 
 /// What every part of the engine shares.
@@ -311,6 +439,7 @@ impl Core {
             sending: store.setting(account::SENDING)?.unwrap_or_default(),
             settings: Settings {
                 receive_folder: receive_folder.unwrap_or_else(|| options.receive_folder.clone()),
+                library_keeps: store.setting(LIBRARY_KEEPS)?,
             },
             database_problem: None,
         };
@@ -380,11 +509,40 @@ impl Core {
         Ok(())
     }
 
-    /// Shows a transfer as it's recorded now.
+    /// Shows a transfer as it's recorded now, also in the library once it belongs there.
     pub fn show(&self, id: &Id) -> Result<()> {
-        if let Some(transfer) = self.store.transfer(id)? {
-            self.emit(Event::Transfer(Box::new(transfer.view)));
+        let Some(found) = self.store.transfer(id)? else {
+            return Ok(());
+        };
+        let known = |t: &&Transfer| t.id == *id;
+        let before = self.view().snapshot.transfers.iter().find(known).cloned();
+        let change = library::change(before.as_ref(), &found);
+        self.emit(Event::Transfer(Box::new(found.view)));
+        if let Some(change) = change {
+            self.emit(Event::Library(change));
         }
+        if !self.store.exists(id)? {
+            // The person removed it in between.
+            self.emit(library::gone(vec![*id]));
+        }
+        Ok(())
+    }
+
+    /// Tells that the tags changed, or what has them.
+    pub fn show_tags(&self) -> Result<()> {
+        let shown: Vec<_> = {
+            let view = self.view();
+            let shown = view.snapshot.transfers.iter();
+            shown.map(|t| (t.id, t.tags.clone())).collect()
+        };
+        for (id, tags) in shown {
+            if let Some(found) = self.store.transfer(&id)?
+                && found.view.tags != tags
+            {
+                self.emit(Event::Transfer(Box::new(found.view)));
+            }
+        }
+        self.emit(Event::Tags);
         Ok(())
     }
 
@@ -395,6 +553,22 @@ impl Core {
     /// What the server last said it allows this account and can do for it.
     pub fn sending(&self) -> Sending {
         self.view().snapshot.sending.clone()
+    }
+
+    fn change_settings(&self, change: impl FnOnce(&mut Settings)) {
+        let mut settings = self.view().snapshot.settings.clone();
+        change(&mut settings);
+        self.emit(Event::Settings(settings));
+    }
+
+    pub fn library_keeps(&self) -> Option<u32> {
+        self.view().snapshot.settings.library_keeps
+    }
+
+    pub fn set_library_keeps(&self, days: Option<u32>) -> Result<()> {
+        self.store.set(LIBRARY_KEEPS, &days)?;
+        self.change_settings(|settings| settings.library_keeps = days);
+        Ok(())
     }
 
     pub fn receive_folder(&self) -> PathBuf {
@@ -418,9 +592,7 @@ impl Core {
             ));
         }
         self.store.set(RECEIVE_FOLDER, &folder)?;
-        self.emit(Event::Settings(Settings {
-            receive_folder: folder,
-        }));
+        self.change_settings(|settings| settings.receive_folder = folder);
         if let Ok(session) = self.session() {
             session.transfers.hint_all();
         }

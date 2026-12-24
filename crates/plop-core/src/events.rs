@@ -20,7 +20,7 @@ use crate::engine::{Backoff, Core, lock};
 use crate::error::{Error, Result};
 use crate::store::now;
 use crate::view::{Connection, Event, SignedOut};
-use crate::{devices, pairing, transfers};
+use crate::{devices, pairing, tags, transfers};
 
 /// Far more than any event needs.
 const MAX_MESSAGE: usize = 256 << 10;
@@ -40,6 +40,7 @@ struct Pending {
     pairing: bool,
     account: bool,
     all_transfers: bool,
+    tags: bool,
     transfers: Vec<(Id, ServerState)>,
 }
 
@@ -63,6 +64,10 @@ impl Work {
 
     pub fn transfer(&self, id: Id, state: ServerState) {
         self.add(|p| p.transfers.push((id, state)));
+    }
+
+    pub fn tags(&self) {
+        self.add(|p| p.tags = true);
     }
 
     pub fn pairing(&self) {
@@ -142,6 +147,13 @@ async fn work_once(core: &Arc<Core>, session: &Arc<Session>) -> Result<()> {
             .await
             .inspect_err(|_| lock(pending).account = true);
         result = result.and(checked);
+    }
+    // Asking about the account said whether the server keeps any.
+    if std::mem::take(&mut lock(pending).tags) && session.has_tags() {
+        let synced = tags::sync(core, session)
+            .await
+            .inspect_err(|_| lock(pending).tags = true);
+        result = result.and(synced);
     }
     result
 }
@@ -287,6 +299,9 @@ enum ServerEvent {
     Pairing,
     PairingRequest,
     Account,
+    Tags {
+        revision: i64,
+    },
     Closing,
     #[serde(other)]
     Other,
@@ -307,6 +322,12 @@ fn heed(core: &Core, session: &Session, event: ServerEvent) {
         }
         ServerEvent::Pairing | ServerEvent::PairingRequest => session.work.pairing(),
         ServerEvent::Account => session.work.add(|p| p.account = true),
+        ServerEvent::Tags { revision } => {
+            // This device's own changes come back as events too.
+            if tags::is_news(core, revision) {
+                session.work.tags();
+            }
+        }
         ServerEvent::Closing | ServerEvent::Other => {}
     }
 }

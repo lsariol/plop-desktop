@@ -17,6 +17,7 @@ use zeroize::Zeroizing;
 
 use crate::chunks::Range;
 use crate::error::{Error, Result};
+use crate::tags::rules::Change;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// For requests other than chunks.
@@ -376,6 +377,63 @@ pub(crate) enum Chunk {
     NotYet(Duration),
 }
 
+/// A tag as the server gives it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct TagRecord {
+    pub id: Id,
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    pub revision: i64,
+    pub state: TagState,
+    #[serde(default)]
+    pub merged_into: Option<Id>,
+}
+
+/// The last two never come back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum TagState {
+    Live,
+    Deleted,
+    Merged,
+}
+
+/// What the server answers to one change.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Is(TagRecord),
+    /// Its error code, and the tag that's in the way.
+    Refused(String, Option<TagRecord>),
+}
+
+/// What changed about the account's tags, or all of them if it's `complete`.
+#[derive(Debug, Deserialize)]
+pub(crate) struct Tags {
+    pub revision: i64,
+    pub complete: bool,
+    // One that can't be read must not look like one that's gone, so it isn't left out.
+    pub tags: Vec<TagRecord>,
+}
+
+#[derive(Deserialize)]
+struct Answers {
+    results: Vec<RawAnswer>,
+}
+
+#[derive(Deserialize)]
+struct RawAnswer {
+    error: Option<RawRefusal>,
+    tag: Option<TagRecord>,
+}
+
+#[derive(Deserialize)]
+struct RawRefusal {
+    code: String,
+}
+
 /// The API with one sign-in, or with none.
 pub(crate) struct Api {
     http: reqwest::Client,
@@ -489,6 +547,30 @@ impl Api {
 
     pub async fn devices(&self) -> Result<Devices> {
         self.call(Method::GET, "devices", NOTHING).await
+    }
+
+    /// What changed about the tags after a revision, or without one, every tag.
+    pub async fn tags(&self, after: Option<i64>) -> Result<Tags> {
+        let path = match after {
+            Some(after) => format!("tags?after={after}"),
+            None => "tags".into(),
+        };
+        self.call(Method::GET, &path, NOTHING).await
+    }
+
+    /// Hands in changes to the tags. There's one answer for each.
+    pub async fn change_tags(&self, changes: &[&Change]) -> Result<Vec<Answer>> {
+        let body = json!({ "changes": changes });
+        let answers: Answers = self.call(Method::POST, "tags", Some(&body)).await?;
+        if answers.results.len() != changes.len() {
+            return Err(Error::BadAnswer("not one result for each change".into()));
+        }
+        let read = |answer: RawAnswer| match (answer.error, answer.tag) {
+            (Some(refusal), tag) => Ok(Answer::Refused(refusal.code, tag)),
+            (None, Some(tag)) => Ok(Answer::Is(tag)),
+            (None, None) => Err(Error::BadAnswer("a tag's result without the tag".into())),
+        };
+        answers.results.into_iter().map(read).collect()
     }
 
     pub async fn put_keys(&self, keys: &KeyStatement) -> Result<()> {

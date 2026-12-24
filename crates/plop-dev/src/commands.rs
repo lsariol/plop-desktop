@@ -2,13 +2,18 @@
 
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use plop_core::{
-    Account, Command, Connection, Device, Engine, Event, Events, Id, Notice, Private, Reply,
-    Snapshot, Transfer, TransferState,
+    Account, Command, Connection, Device, Engine, Event, Events, Id, Item, Notice, Private, Query,
+    Reply, Snapshot, Tag, TagChange, Transfer, TransferState,
 };
 
 use crate::Args;
+
+const MOST_LISTED: usize = 50;
+/// When nothing more is expected of the server.
+const QUIET: Duration = Duration::from_secs(1);
 
 pub const HELP: &str = "\
 Runs Plop's engine from a terminal, for development only.
@@ -41,6 +46,15 @@ Transfers
   send <device> [--text <text>] [file…] Send, and wait until it's delivered
   receive                               Receive until Ctrl+C
   transfers                             List the transfers
+
+Library
+  library [word…]                       List what was sent and received, or what has these words
+  tags                                  List the account's tags
+  tag <item> <name>                     Put a tag on an item, making it if it's new
+  untag <item> <name>                   Take a tag off an item
+  rename-tag <name> <new name>          Give a tag another name
+  merge-tags <name> <into>              Turn a tag into another one, on every device
+  delete-tag <name>                     Take a tag off everything, on every device
 
 Flags
   -p, --profile <name>    Which device of this PC to be; \"desk\" if left out
@@ -157,6 +171,15 @@ pub async fn run(engine: &Engine, command: &str, args: &Args, name: &str) -> Res
             for transfer in &engine.snapshot().transfers {
                 println!("{}", describe(transfer));
             }
+            Ok(())
+        }
+        "library" => plop.library(args.words[1..].join(" ")).await,
+        "tags" | "tag" | "untag" | "rename-tag" | "merge-tags" | "delete-tag" => {
+            plop.connect().await?;
+            // The account's list comes a moment after the connection.
+            plop.until_quiet().await;
+            plop.tags(command, &args.words[1..]).await?;
+            plop.until_quiet().await;
             Ok(())
         }
         other => Err(format!(
@@ -438,6 +461,86 @@ impl Plop<'_> {
         }
     }
 
+    async fn library(&self, text: String) -> Result<(), String> {
+        let query = Query {
+            text,
+            ..Query::default()
+        };
+        let engine = self.engine;
+        let tags = engine.tags().await.map_err(|e| e.message)?;
+        let count = engine.library_count(query.clone()).await;
+        let count = count.map_err(|e| e.message)?;
+        let page = engine.library(query, None, MOST_LISTED).await;
+        for item in &page.map_err(|e| e.message)?.items {
+            println!("{}", describe_item(item, &tags));
+        }
+        eprintln!("{count} items.");
+        Ok(())
+    }
+
+    async fn tags(&self, command: &str, words: &[String]) -> Result<(), String> {
+        let tags = self.engine.tags().await.map_err(|e| e.message)?;
+        let find = |name: &String| {
+            let found = tags.iter().find(|tag| tag.name == *name);
+            let found = found.ok_or(format!("There's no tag \"{name}\". See plop-dev tags."));
+            found.map(|tag| tag.id)
+        };
+        let id = |item: &String| {
+            let id = item.parse::<Id>();
+            id.map_err(|_| format!("\"{item}\" isn't an item. See plop-dev library."))
+        };
+        match (command, words) {
+            ("tags", []) => {
+                for tag in &tags {
+                    let color = tag.color.map(|color| format!("{color:?}"));
+                    let pinned = if tag.pinned { ", pinned" } else { "" };
+                    let color = color.unwrap_or("no color".into());
+                    println!("{}  {} items  {color}{pinned}", tag.name, tag.count);
+                }
+                return Ok(());
+            }
+            ("tag", [item, name]) => {
+                let create = Command::CreateTag {
+                    name: name.clone(),
+                    color: None,
+                };
+                let items = vec![id(item)?];
+                let Reply::Tag(tag) = self.run(create).await? else {
+                    return Err("The engine didn't make it.".into());
+                };
+                let (add, remove) = (vec![tag], vec![]);
+                self.run(Command::SetTags { items, add, remove }).await?;
+            }
+            ("untag", [item, name]) => {
+                let (items, add, remove) = (vec![id(item)?], vec![], vec![find(name)?]);
+                self.run(Command::SetTags { items, add, remove }).await?;
+            }
+            ("rename-tag", [name, new]) => {
+                let (tag, change) = (find(name)?, TagChange::Name(new.clone()));
+                self.run(Command::ChangeTag { tag, change }).await?;
+            }
+            ("merge-tags", [name, into]) => {
+                let (tag, into) = (find(name)?, find(into)?);
+                self.run(Command::MergeTags { tag, into }).await?;
+            }
+            ("delete-tag", [name]) => {
+                let tag = find(name)?;
+                self.run(Command::DeleteTag { tag }).await?;
+            }
+            _ => return Err("That isn't how it's used. See plop-dev help.".into()),
+        }
+        done("Done.")
+    }
+
+    /// Waits until nothing has happened for a while.
+    async fn until_quiet(&mut self) {
+        while let Ok(Some(event)) = tokio::time::timeout(QUIET, self.events.next()).await {
+            if let Event::Notice(notice) = event {
+                eprintln!("! {}", tell(&notice, &self.engine.snapshot()));
+            }
+        }
+    }
+
     async fn receive(&mut self) -> Result<(), String> {
         let mut shown = None;
         eprintln!("? Receiving. Press Ctrl+C to stop.");
@@ -518,6 +621,28 @@ fn describe(transfer: &Transfer) -> String {
     line
 }
 
+fn describe_item(item: &Item, tags: &[Tag]) -> String {
+    let mut line = format!(
+        "{}  {}  {:?}  \"{}\"  {:?}",
+        item.id,
+        local_time(item.at),
+        item.state,
+        item.peer_name,
+        item.kinds,
+    );
+    for tag in tags.iter().filter(|tag| item.tags.contains(&tag.id)) {
+        line += &format!("  #{}", tag.name);
+    }
+    if let Some(text) = &item.text {
+        let start: String = text.chars().take(80).collect();
+        line += &format!("\n  {}", start.replace(char::is_control, " "));
+    }
+    for file in &item.files {
+        line += &format!("\n  {}, {}", file.name, megabytes(file.size));
+    }
+    line
+}
+
 fn tell(notice: &Notice, now: &Snapshot) -> String {
     let name = |id: &Id| {
         let device = now.devices.iter().find(|d| d.id == *id);
@@ -534,6 +659,12 @@ fn tell(notice: &Notice, now: &Snapshot) -> String {
             Some(by) => format!("{} changed the account's password.", name(by)),
             None => "The account's password was changed.".into(),
         },
+        Notice::TagNotRenamed { name, .. } => {
+            format!("Another device has a tag \"{name}\" already, so nothing was renamed.")
+        }
+        Notice::TagsFull { name } => {
+            format!("The account has no room for the tag \"{name}\", so it's only on this device.")
+        }
         other => format!("{other:?}"),
     }
 }

@@ -5,6 +5,7 @@ mod credentials;
 pub mod hotkey;
 pub mod instance;
 pub mod process;
+pub mod recycle;
 pub mod startup;
 pub mod thumbnail;
 pub mod toast;
