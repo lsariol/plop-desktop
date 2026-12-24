@@ -11,6 +11,7 @@ use gpui::{
 };
 use gpui_component::{h_flex, v_flex};
 use jiff::Timestamp;
+use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use plop_core::{Command, Direction, Id, ItemDetails, ItemFile, Kind, Transfer, TransferState};
 
@@ -24,6 +25,7 @@ use super::widgets::{
     symbol_button, symbol_switch, text_button,
 };
 use crate::app::{Asking, News, Plop};
+use crate::dates;
 use crate::library::{self, Face, details_of, transfer_of};
 use crate::present::{self, Card, Offer, Part, Tone};
 use crate::removing::{self, DELETE, FORGET, Question};
@@ -83,10 +85,15 @@ fn is_picture(file: &ItemFile) -> bool {
     matches!(file.kind, Kind::Image | Kind::Video)
 }
 
-fn moment(at: i64, format: &str) -> String {
+fn moment(at: i64) -> DateTime {
     let time = Timestamp::from_second(at).unwrap_or_default();
-    let time = time.to_zoned_datetime(TimeZone::system());
-    time.strftime(format).to_string()
+    time.to_zoned_datetime(TimeZone::system()).datetime()
+}
+
+fn day_and_time(at: i64) -> String {
+    let at = moment(at);
+    let day = dates::weekday_and_date(at.date());
+    format!("{day}, {}", dates::time(at.time()))
 }
 
 fn state_words(state: TransferState, direction: Direction) -> &'static str {
@@ -660,7 +667,7 @@ impl Details {
                     .justify_between()
                     .text_size(em(14.))
                     .child(state_words(step.state, direction))
-                    .child(soft(moment(step.at, "%H:%M:%S"), cx))
+                    .child(soft(dates::time_with_seconds(moment(step.at).time()), cx))
             });
             fact(
                 "What happened",
@@ -685,7 +692,7 @@ impl Details {
                 )
             })
             .child(fact(from, words(plain(&item.peer_name))))
-            .child(fact("When", words(moment(item.at, "%A, %-d %B %Y, %H:%M"))))
+            .child(fact("When", words(day_and_time(item.at))))
             .when(item.file_count > 0, |s| {
                 let files = text::count(item.file_count as usize, "file", "files");
                 let size = format!("{files}, {}", text::size(item.total_bytes));

@@ -3,6 +3,7 @@
 
 mod alarms;
 mod app;
+mod dates;
 #[cfg(debug_assertions)]
 mod demo;
 mod drafts;
@@ -234,6 +235,7 @@ fn run(profile: Rc<Profile>, args: &[String], is_demo: bool) {
             ui::bind_keys(cx);
             theme::load_font(cx);
             theme::refresh(cx);
+            dates::refresh();
             let (sender, asks) = unbounded();
             let _ = ASKS.set(sender);
             listen(&profile, is_demo);

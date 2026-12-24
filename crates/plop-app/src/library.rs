@@ -11,6 +11,7 @@ use plop_core::{
     TransferFile, TransferState,
 };
 
+use crate::dates;
 use crate::present::{Card, Tone};
 use crate::text::{self, plain, shorten, show};
 use crate::thumbnails::File;
@@ -366,7 +367,7 @@ pub fn split_ending(name: &str) -> (&str, &str) {
 fn time(at: i64, zone: &TimeZone) -> String {
     let time = Timestamp::from_second(at).ok();
     let time = time.map(|time| time.to_zoned_datetime(zone.clone()));
-    time.map_or(String::new(), |time| time.strftime("%H:%M").to_string())
+    time.map_or(String::new(), |time| dates::time(time.time()))
 }
 
 /// Things below one title.
@@ -383,15 +384,16 @@ pub fn day_title(day: Date, today: Date) -> String {
     } else if today.yesterday().is_ok_and(|yesterday| yesterday == day) {
         "Yesterday".to_owned()
     } else if day.year() == today.year() {
-        day.strftime("%A, %-d %B").to_string()
+        dates::weekday_and_day(day)
     } else {
-        day.strftime("%-d %B %Y").to_string()
+        dates::date(day)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dates::tests::like_america;
     use crate::present::received_card;
     use crate::present::tests::arrived;
 
@@ -491,5 +493,9 @@ mod tests {
         assert_eq!(title("2026-12-21"), "Yesterday");
         assert_eq!(title("2026-12-05"), "Saturday, 5 December");
         assert_eq!(title("2025-12-05"), "5 December 2025");
+        like_america();
+        assert_eq!(title("2026-12-05"), "Saturday, December 5");
+        assert_eq!(title("2025-12-05"), "December 5, 2025");
+        assert_eq!(time(14 * 3600 + 300, &TimeZone::UTC), "2:05 PM");
     }
 }

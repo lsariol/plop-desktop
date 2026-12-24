@@ -32,6 +32,7 @@ use gpui_component::{WindowExt as _, h_flex, v_flex};
 use plop_core::Direction;
 
 use crate::app::{Page, Plop, window_number};
+use crate::dates;
 use crate::drafts::Place;
 use crate::present::{self, Stage, Tone};
 
@@ -443,7 +444,7 @@ impl Render for Shell {
 
 /// Follows Windows' theme, the title bar too. A contrast theme keeps its own title bar.
 fn look_like_plop(window: &mut Window, cx: &mut gpui::App) {
-    if theme::refresh(cx) {
+    if theme::refresh(cx) | dates::refresh() {
         window.refresh();
     }
     let has_contrast = plop_os::window::contrast_theme().is_some();

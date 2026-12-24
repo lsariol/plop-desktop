@@ -12,6 +12,7 @@ use jiff::civil::Date;
 
 use super::head::panel_card;
 use super::{Items, today};
+use crate::dates;
 use crate::library::filter::{Dates, Part};
 use crate::text::count;
 use crate::theme::{Colors as _, color, em};
@@ -53,10 +54,10 @@ fn step(day: Date, key: &str) -> Option<Date> {
     there.ok()
 }
 
-/// The days of a month in weeks from Monday on, with the ends of the months around it.
+/// The days of a month in weeks, with the ends of the months around it.
 fn weeks(day: Date) -> Vec<[Date; 7]> {
     let first = day.first_of_month();
-    let before = i64::from(first.weekday().to_monday_zero_offset());
+    let before = i64::from(first.weekday().since(dates::first_day_of_week()));
     let days_in_month = i64::from(day.days_in_month());
     let weeks = (before + days_in_month + 6) / 7;
     let at = |week: i64, column: i64| first.saturating_add((week * 7 + column - before).days());
@@ -122,7 +123,7 @@ impl Items {
                 this.turn_to(month.unwrap_or(day), cx);
             })
         };
-        let name = day.strftime("%B %Y").to_string();
+        let name = dates::month(day);
         let title = h_flex()
             .gap(px(4.))
             .child(big(name.clone(), 18.).flex_1())
@@ -203,7 +204,7 @@ impl Items {
         let is_chosen = self.calendar.day == Some(date);
         let spoken = format!(
             "{}, {}",
-            date.strftime("%A, %-d %B %Y"),
+            dates::weekday_and_date(date),
             match things {
                 0 => "nothing".to_owned(),
                 things => count(things, "thing", "things"),
@@ -265,7 +266,7 @@ impl Items {
                     true => p.on_selected,
                     false => p.text,
                 };
-                let name = month.strftime("%B %Y").to_string();
+                let name = dates::month(month);
                 h_flex()
                     .id((
                         "month",
@@ -306,24 +307,34 @@ impl Items {
 
 #[cfg(test)]
 mod tests {
+    use jiff::civil::Weekday;
+
     use super::*;
 
     #[test]
-    fn weeks_begin_on_monday_and_hold_the_whole_month() {
-        for day in ["2026-02-10", "2026-03-31", "2027-02-01", "2024-02-29"] {
-            let day: Date = day.parse().unwrap();
-            let weeks = weeks(day);
-            let days: Vec<Date> = weeks.concat();
-            assert_eq!(days[0].weekday(), jiff::civil::Weekday::Monday, "{day}");
-            assert!(
-                days.windows(2)
-                    .all(|two| two[0].tomorrow().unwrap() == two[1])
-            );
-            let first = days.iter().position(|d| *d == day.first_of_month());
-            assert!(first.is_some_and(|at| at < 7), "{day}");
-            let last = days.iter().rposition(|d| *d == day.last_of_month());
-            assert!(last.is_some_and(|at| at + 7 >= days.len()), "{day}");
+    fn weeks_begin_on_the_first_day_and_hold_the_whole_month() {
+        let days = ["2026-02-10", "2026-03-31", "2027-02-01", "2024-02-29"];
+        for day in days {
+            holds_the_month(day.parse().unwrap(), Weekday::Monday);
         }
+        dates::tests::like_america();
+        for day in days {
+            holds_the_month(day.parse().unwrap(), Weekday::Sunday);
+        }
+    }
+
+    fn holds_the_month(day: Date, first_day: Weekday) {
+        let weeks = weeks(day);
+        let days: Vec<Date> = weeks.concat();
+        assert_eq!(days[0].weekday(), first_day, "{day}");
+        assert!(
+            days.windows(2)
+                .all(|two| two[0].tomorrow().unwrap() == two[1])
+        );
+        let first = days.iter().position(|d| *d == day.first_of_month());
+        assert!(first.is_some_and(|at| at < 7), "{day}");
+        let last = days.iter().rposition(|d| *d == day.last_of_month());
+        assert!(last.is_some_and(|at| at + 7 >= days.len()), "{day}");
     }
 
     #[test]

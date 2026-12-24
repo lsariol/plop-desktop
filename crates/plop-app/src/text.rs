@@ -3,6 +3,8 @@
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use crate::dates;
+
 /// Whether a character changes the direction of the text around it. Such characters can make an
 /// `.exe` look like a picture, and one address like another.
 fn turns_text(c: char) -> bool {
@@ -225,13 +227,17 @@ pub fn when(at: i64, now: i64, zone: &TimeZone) -> String {
     } else if (60..3600).contains(&ago) {
         format!("{} min ago", ago / 60)
     } else if then.date() == today.date() {
-        then.strftime("Today, %H:%M").to_string()
+        format!("Today, {}", dates::time(then.time()))
     } else if today.yesterday().is_ok_and(|day| day.date() == then.date()) {
-        then.strftime("Yesterday, %H:%M").to_string()
+        format!("Yesterday, {}", dates::time(then.time()))
     } else if then.year() == today.year() {
-        then.strftime("%-d %b, %H:%M").to_string()
+        format!(
+            "{}, {}",
+            dates::short_day(then.date()),
+            dates::time(then.time())
+        )
     } else {
-        then.strftime("%-d %b %Y").to_string()
+        dates::short_date(then.date())
     }
 }
 
@@ -246,14 +252,14 @@ pub fn until(at: i64, now: i64, zone: &TimeZone) -> Option<String> {
     if at <= now {
         return None;
     }
-    let words = if then.date() == today.date() {
-        then.strftime("until today, %H:%M")
+    let day = if then.date() == today.date() {
+        "today".to_owned()
     } else if today.tomorrow().is_ok_and(|day| day.date() == then.date()) {
-        then.strftime("until tomorrow, %H:%M")
+        "tomorrow".to_owned()
     } else {
-        then.strftime("until %-d %b, %H:%M")
+        dates::short_day(then.date())
     };
-    Some(words.to_string())
+    Some(format!("until {day}, {}", dates::time(then.time())))
 }
 
 /// The same moment inside a sentence: `last seen today, 09:30`.
@@ -371,6 +377,20 @@ mod tests {
         assert_eq!(list(&names(3)), "A, B and C");
         assert_eq!(count(1, "file", "files"), "1 file");
         assert_eq!(count(3, "file", "files"), "3 files");
+    }
+
+    #[test]
+    fn tells_when_as_the_person_writes_it() {
+        let zone = TimeZone::fixed(jiff::tz::offset(-6));
+        let at = |text: &str| text.parse::<Timestamp>().unwrap().as_second();
+        let now = at("2026-12-22T18:30:00Z");
+        crate::dates::tests::like_america();
+        let then = |text| when(at(text), now, &zone);
+        assert_eq!(then("2026-12-22T15:05:00Z"), "Today, 9:05 AM");
+        assert_eq!(then("2026-12-05T18:00:00Z"), "Dec 5, 12:00 PM");
+        assert_eq!(then("2025-12-05T18:00:00Z"), "Dec 5, 2025");
+        let until = until(at("2026-12-29T18:00:00Z"), now, &zone);
+        assert_eq!(until.as_deref(), Some("until Dec 29, 12:00 PM"));
     }
 
     #[test]

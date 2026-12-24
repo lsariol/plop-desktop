@@ -6,6 +6,7 @@ use jiff::{ToSpan as _, ZonedDateTime};
 use plop_core::{Direction, Id, Kind, Query, Tag};
 
 use super::catalog::{end_of, start_of};
+use crate::dates;
 use crate::text::plain;
 
 /// The kinds a filter offers.
@@ -40,7 +41,7 @@ impl Dates {
             Self::Today => "Today".to_owned(),
             Self::Days(days) => format!("Last {days} days"),
             Self::Month(year, month) => match Date::new(year, month, 1) {
-                Ok(first) => first.strftime("%B %Y").to_string(),
+                Ok(first) => dates::month(first),
                 Err(_) => String::new(),
             },
         }

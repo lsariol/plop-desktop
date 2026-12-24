@@ -12,6 +12,7 @@ use qrcodegen::{QrCode, QrCodeEcc};
 
 use super::widgets::{plain_button, soft};
 use crate::app::Plop;
+use crate::dates;
 use crate::theme::{color, em};
 
 const SIDE: f32 = 232.;
@@ -69,7 +70,7 @@ pub fn code(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
 fn until(invite: &Invite) -> String {
     let at = Timestamp::from_second(invite.expires_at)
         .map(|at| at.to_zoned_datetime(TimeZone::system()))
-        .map(|at| at.strftime("%H:%M").to_string());
+        .map(|at| dates::time(at.time()));
     match at {
         Ok(at) => format!("Works once, until {at}."),
         Err(_) => "Works once.".to_owned(),
