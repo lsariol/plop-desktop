@@ -10,7 +10,9 @@ publish.workspace = true
 plop-os.workspace = true
 plop-protocol.workspace = true
 base64 = "0.23"
+bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+http-body = "1"
 icu_normalizer = "2"
 jiff = { version = "1.1", features = ["serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
@@ -29,7 +31,7 @@ plop-os = { workspace = true, features = ["test-support"] }
 futures-executor = { version = "0.3", default-features = false, features = ["std"] }
 rusqlite = { version = "0.44", features = ["hooks"] }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["io-util", "net", "rt-multi-thread", "test-util"] }
 
 [lints]
 workspace = true

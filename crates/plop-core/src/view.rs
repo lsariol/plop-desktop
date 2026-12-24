@@ -716,7 +716,21 @@ pub struct Progress {
 }
 
 impl Transfer {
-    fn apply(&mut self, progress: &Progress) {
+    pub(crate) fn progress(&self) -> Progress {
+        Progress {
+            transfer: self.id,
+            stage: self.stage,
+            done_bytes: self.done_bytes,
+            files: self.files.iter().map(|file| file.done_bytes).collect(),
+            bytes_per_second: self.bytes_per_second,
+            seconds_left: self.seconds_left,
+            saved_bytes: self.saved_bytes,
+            retries: self.retries,
+            route: self.route,
+        }
+    }
+
+    pub(crate) fn apply(&mut self, progress: &Progress) {
         self.stage = progress.stage;
         self.done_bytes = progress.done_bytes;
         for (file, done) in self.files.iter_mut().zip(&progress.files) {

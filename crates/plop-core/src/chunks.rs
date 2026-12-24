@@ -42,6 +42,16 @@ impl ChunkSet {
         }
     }
 
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    pub fn remove(&mut self, chunk: u64) {
+        if chunk < self.total {
+            self.bits[(chunk / 64) as usize] &= !(1 << (chunk % 64));
+        }
+    }
+
     pub fn insert(&mut self, chunk: u64) {
         if chunk < self.total {
             self.bits[(chunk / 64) as usize] |= 1 << (chunk % 64);

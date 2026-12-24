@@ -21,12 +21,14 @@ use crate::chunks::ChunkSet;
 use crate::devices;
 use crate::engine::{Backoff, Core};
 use crate::error::{Error, Result};
-use crate::events::retry_after;
+use crate::kinds;
 use crate::partial::read_at;
-use crate::store::{KnownDevice, NewTransfer, Outgoing, StoredTransfer, now};
+use crate::progress::{Flow, Live, Meter};
+use crate::queue::{Class, Lane, Need};
+use crate::store::{KnownDevice, NewTransfer, Outgoing, Replacing, StoredTransfer, now};
 use crate::tags;
-use crate::transfers::{Hint, Moving, Progress, Stop, Transfers};
-use crate::view::{Direction, Event, Notice, TransferState, Trouble, sealed_size};
+use crate::transfers::{Hint, Moving, Redirected, Stop, Transfers};
+use crate::view::{Direction, Event, Notice, Stage, TransferState, Trouble, sealed_size};
 
 /// How often one transfer is started before it's given up. Whatever keeps it from finishing would
 /// otherwise make it upload the same bytes forever.
@@ -55,13 +57,7 @@ pub(crate) fn prepare(
     for file in files {
         let path = std::path::absolute(&file).map_err(Error::disk(&file))?;
         let entry = describe(&path)?;
-        let limit = destination.capabilities.max_file_bytes;
-        if limit.is_some_and(|limit| entry.size > limit) {
-            return Err(Error::refused(format!(
-                "{} is too large for {} to receive.",
-                entry.name, destination.name
-            )));
-        }
+        check_size(&destination, &entry)?;
         paths.push(path);
         entries.push(entry);
     }
@@ -195,6 +191,64 @@ fn modified_at(file: &Metadata) -> Option<i64> {
     i64::try_from(since.as_secs()).ok()
 }
 
+/// Checks what can be known before a transfer is taken back from its first device.
+pub(crate) fn check_redirect(
+    core: &Core,
+    session: &Session,
+    known: &StoredTransfer,
+    to: &Id,
+) -> Result<()> {
+    if known.view.state == TransferState::Delivered {
+        return Err(Error::Delivered);
+    }
+    let destination = destination(session, to)?;
+    let going_to = known.redirect_to.unwrap_or(known.view.peer);
+    if destination.id == going_to {
+        return Err(Error::refused(format!(
+            "It's on its way to {} already.",
+            destination.name
+        )));
+    }
+    if core.sending().needs_online {
+        check_reachable(core, session, &destination)?;
+    }
+    let Some(sealed) = core.store.outgoing(&known.view.id)? else {
+        // It's over, which the caller finds out.
+        return Ok(());
+    };
+    let sealer = Sealer::new(known.view.id, &sealed.key);
+    let manifest = Manifest::open(&sealer, &sealed.sealed_manifest)?;
+    for (path, before) in paths(known).iter().zip(&manifest.files) {
+        let now = describe(path)?;
+        check_size(&destination, &now)?;
+        if (now.size, now.modified_at) != (before.size, before.modified_at) {
+            return Err(Error::refused(format!(
+                "{} has changed since you sent it. Send it to {} as something new.",
+                before.name, destination.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_size(destination: &KnownDevice, file: &FileEntry) -> Result<()> {
+    let limit = destination.capabilities.max_file_bytes;
+    match limit.is_some_and(|limit| file.size > limit) {
+        true => Err(Error::refused(format!(
+            "{} is too large for {} to receive.",
+            file.name, destination.name
+        ))),
+        false => Ok(()),
+    }
+}
+
+fn paths(known: &StoredTransfer) -> Vec<PathBuf> {
+    let files = known.view.files.iter().map(|file| file.path.clone());
+    files
+        .map(|path| path.expect("a transfer to send has a path for each file"))
+        .collect()
+}
+
 /// Seals a manifest under a new content key for the destination, and signs it.
 fn seal(
     session: &Session,
@@ -238,7 +292,15 @@ pub(crate) async fn work(
         destination: known.view.peer,
         known: &known,
     };
-    match known.view.state {
+    let state = known.view.state;
+    match (state, known.redirect_to) {
+        (TransferState::Sending | TransferState::Sent, Some(to)) => {
+            return sending.redirect(to, hint).await;
+        }
+        (TransferState::Sending, None) if known.paused => return sending.rest(hint).await,
+        _ => {}
+    }
+    match state {
         TransferState::Sending => sending.send(hint).await,
         TransferState::Sent => sending.wait_for_receipt(hint).await,
         _ => sending.withdraw().await,
@@ -276,6 +338,9 @@ impl Sending<'_> {
         let sealed = sealed.ok_or(Stop::Failed("signed_out"))?;
         let sealer = Sealer::new(self.id, &sealed.key);
         let manifest = Manifest::open(&sealer, &sealed.sealed_manifest).map_err(Error::from)?;
+        if self.known.view.trouble.is_none() {
+            self.core.show_stage(&self.known.view, Stage::Connecting);
+        }
         let mut record = match self.create(&sealed, &manifest).await {
             Err(Stop::Error(error)) if error.is(Code::StaleKey) => {
                 return self.reseal(&manifest).await;
@@ -283,13 +348,15 @@ impl Sending<'_> {
             record => record?,
         };
         let destination = self.session.device(&self.destination);
-        let files = self.known.view.files.iter().map(|f| f.path.clone());
+        let best = destination.map_or(Codec::Gzip, |d| d.capabilities.codec());
+        let codecs = manifest.files.iter().map(|file| match () {
+            () if kinds::is_compressed(&file.name) => Codec::Stored,
+            () => best,
+        });
         let source = Arc::new(Source {
-            paths: files
-                .map(|path| path.expect("a transfer to send has a path for each file"))
-                .collect(),
+            paths: paths(self.known),
             first_chunks: manifest.first_chunks(),
-            codec: destination.map_or(Codec::Gzip, |d| d.capabilities.codec()),
+            codecs: codecs.collect(),
             sealer,
             manifest,
         });
@@ -303,16 +370,13 @@ impl Sending<'_> {
 
         if record.state == ServerState::Open {
             self.upload(&source, hint).await?;
+            self.check_wishes()?;
             record = self.complete(&source).await?;
             if record.state.is_final() {
                 return self.conclude(&record);
             }
         }
-        self.keeps_until(&record)?;
-        let (sending, sent) = (TransferState::Sending, TransferState::Sent);
-        self.core.store.advance(&self.id, sending, sent)?;
-        self.core.show(&self.id)?;
-        Err(Stop::Changed)
+        self.is_sent(&record)
     }
 
     fn check_destination(&self) -> Result<(), Stop> {
@@ -377,26 +441,7 @@ impl Sending<'_> {
         check.await.expect("reading a file doesn't panic")?;
 
         let destination = destination(self.session, &self.destination)?;
-        let id = Id::random();
-        let sealed = seal(self.session, &id, &destination, &source.manifest)?;
-        let new = NewTransfer {
-            id,
-            account: self.session.account,
-            peer: destination.id,
-            peer_name: &destination.name,
-            key_no: destination.keys.key_no,
-            manifest: &source.manifest,
-            manifest_hash: sha256(&sealed.sealed_manifest),
-            outgoing: Some((&sealed, &source.paths)),
-        };
-        if !self.core.store.replace_transfer(&self.id, &new)? {
-            return Err(Stop::Changed);
-        }
-        if let Some(new) = self.core.store.transfer(&id)? {
-            let new = Box::new(new.view);
-            self.core.emit(Event::Replaced { old: self.id, new });
-        }
-        Transfers::start(self.core, self.session, id, Direction::Outgoing);
+        self.replace(&destination, &source.manifest, Replacing::Expired)?;
         Ok(())
     }
 
@@ -417,34 +462,48 @@ impl Sending<'_> {
         let read = self.core.store.pieces(&self.id)?;
         there.keep_only(&ChunkSet::of(total, read.iter().map(|(chunk, _)| *chunk)));
 
-        let done = (0..total).filter(|chunk| there.contains(*chunk));
-        let done = done.map(|chunk| source.piece(chunk).size).sum();
-        let mut progress = Progress::new(self.core, self.id, done);
-        let uploaded = self.upload_all(source, &there, &mut progress, hint).await;
-        self.core.store.set_done(&self.id, progress.done)?;
-        progress.show();
-        uploaded
+        let mut files = vec![0; source.paths.len()];
+        for piece in (0..total)
+            .filter(|c| there.contains(*c))
+            .map(|c| source.piece(c))
+        {
+            files[piece.place.file as usize] += piece.size;
+        }
+        let mut live = Live::new(self.core, self.known, files);
+        let uploaded = self.upload_all(source, &there, &mut live, hint).await;
+        live.record()?;
+        uploaded?;
+        live.show(Stage::Finishing);
+        Ok(())
     }
 
     async fn upload_all(
         &self,
         source: &Arc<Source>,
         there: &ChunkSet,
-        progress: &mut Progress<'_>,
+        live: &mut Live<'_>,
         hint: &mut watch::Receiver<Hint>,
     ) -> Result<(), Stop> {
+        let uploading = Arc::new(Uploading {
+            core: self.core.clone(),
+            session: self.session.clone(),
+            source: source.clone(),
+            id: self.id,
+            class: Class::of(self.known.view.total_bytes),
+            meter: live.meter.clone(),
+        });
         let mut missing = there.missing();
         let mut moving = Moving::new();
+        let mut ticks = Live::ticks();
         loop {
             while moving.has_room()
                 && let Some(chunk) = missing.next()
             {
-                let (core, session) = (self.core.clone(), self.session.clone());
-                moving.start(upload_one(core, session, source.clone(), self.id, chunk));
+                moving.start(uploading.clone().one(chunk));
             }
             tokio::select! {
-                next = moving.next() => match next {
-                    Some(size) => progress.add(size?),
+                next = moving.next(&live.meter) => match next {
+                    Some(uploaded) => uploaded?,
                     None => return Ok(()),
                 },
                 news = hint.changed() => {
@@ -452,10 +511,171 @@ impl Sending<'_> {
                     if news.is_err() || state.is_some_and(ServerState::is_final) {
                         return Err(Stop::Changed);
                     }
+                    self.check_wishes()?;
                     self.check_destination()?;
+                }
+                _ = ticks.tick() => {
+                    live.tick();
+                    live.record_sometimes()?;
                 }
             }
         }
+    }
+
+    /// Stops when the person paused it, or wants it to go to another device.
+    fn check_wishes(&self) -> Result<(), Stop> {
+        match self.core.store.is_asked(&self.id)? {
+            true => Err(Stop::Asked),
+            false => Ok(()),
+        }
+    }
+
+    /// Does nothing until the person resumes it. Once, and after each new connection, it asks
+    /// whether it's over: another device or the server may have ended it, or an answer got lost.
+    async fn rest(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
+        let mut looks = None;
+        loop {
+            self.check_paused()?;
+            let news = *hint.borrow_and_update();
+            if looks != Some(news.looks) || news.state.is_some_and(ServerState::is_final) {
+                looks = Some(news.looks);
+                match self.session.api.transfer(&self.id).await {
+                    // It starts over once it's resumed.
+                    Ok(record) if record.expired_unfinished() => {}
+                    Ok(record) if record.state.is_final() => return self.conclude(&record),
+                    Ok(record) if record.state == ServerState::Ready => {
+                        return self.is_sent(&record);
+                    }
+                    // Nothing hurries: the next connection asks again.
+                    _ => {}
+                }
+            }
+            if hint.changed().await.is_err() {
+                return Err(Stop::Changed);
+            }
+        }
+    }
+
+    fn check_paused(&self) -> Result<(), Stop> {
+        let now = self.core.store.transfer(&self.id)?;
+        match now.is_some_and(|now| now.paused && now.redirect_to.is_none()) {
+            true => Ok(()),
+            false => Err(Stop::Asked),
+        }
+    }
+
+    /// Records that everything is on the server, also when it was paused only just before.
+    fn is_sent(&self, record: &TransferRecord) -> Result<(), Stop> {
+        self.keeps_until(record)?;
+        let (sending, sent) = (TransferState::Sending, TransferState::Sent);
+        self.core.store.advance(&self.id, sending, sent)?;
+        self.core.show(&self.id)?;
+        Err(Stop::Changed)
+    }
+
+    /// Takes the transfer back from the server, then sends it to the device the person chose.
+    async fn redirect(&self, to: Id, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
+        if !self.core.is_online() {
+            // It's tried all the same, but nobody should have to wait for that.
+            self.tell(Redirected::Later);
+        }
+        let sealed = self.core.store.outgoing(&self.id)?;
+        let sealed = sealed.ok_or(Stop::Failed("signed_out"))?;
+        let sealer = Sealer::new(self.id, &sealed.key);
+        let manifest = Manifest::open(&sealer, &sealed.sealed_manifest).map_err(Error::from)?;
+        let taken_back = async {
+            // It may be putting everything in its place just now, and then signs for it.
+            let may_be_done = self.known.view.state == TransferState::Sent
+                && self.has_all(manifest.chunks()).await?;
+            let record = self.take_back().await?;
+            if !may_be_done || record.state != ServerState::Canceled {
+                return Ok(record);
+            }
+            let is_delivered = |hint: &Hint| hint.state == Some(ServerState::Delivered);
+            let patience = self.core.options.timing.first_retry * 2;
+            let _ = tokio::time::timeout(patience, hint.wait_for(is_delivered)).await;
+            self.session.api.transfer(&self.id).await
+        };
+        match taken_back.await {
+            Ok(record) if record.state == ServerState::Delivered => {
+                self.core.store.forget_redirect(&self.id)?;
+                self.tell(Redirected::Delivered);
+                return self.conclude(&record);
+            }
+            Ok(record) if record.state.is_final() => {}
+            // The server didn't cancel it after all: ask again.
+            Ok(_) => return Err(Stop::Wait(Trouble::ServerBusy, None)),
+            Err(error) if error.is(Code::NotFound) => {
+                // It never got there, or was forgotten long after it ended, however that was.
+                if self.known.view.state == TransferState::Sent {
+                    return self.end(TransferState::Expired, None);
+                }
+            }
+            Err(error) => {
+                self.tell(Redirected::Later);
+                return Err(error.into());
+            }
+        }
+        let Ok(destination) = destination(self.session, &to) else {
+            // It must not go to the first one instead.
+            return self.end(TransferState::Failed, Some("destination_revoked"));
+        };
+        let new = self.replace(&destination, &manifest, Replacing::Redirected)?;
+        self.tell(Redirected::To(new));
+        Ok(())
+    }
+
+    fn tell(&self, how: Redirected) {
+        self.session.transfers.redirected(&self.id, how);
+    }
+
+    /// Whether the destination is there and said that it has every chunk.
+    async fn has_all(&self, total: u64) -> Result<bool> {
+        if !self.session.known().online.contains(&self.destination) {
+            return Ok(false);
+        }
+        let status = self.session.api.chunks(&self.id).await?;
+        Ok(ChunkSet::from_ranges(total, &status.received).is_full())
+    }
+
+    /// Cancels it on the server. If that's too late, the record says how it ended.
+    async fn take_back(&self) -> Result<TransferRecord> {
+        match self.session.api.cancel(&self.id).await {
+            Err(error) if matches!(error.code(), Some(Code::WrongState | Code::Conflict)) => {
+                self.session.api.transfer(&self.id).await
+            }
+            answer => answer,
+        }
+    }
+
+    /// Lets a new transfer with the same content take this one's place. Returns its ID.
+    fn replace(
+        &self,
+        destination: &KnownDevice,
+        manifest: &Manifest,
+        why: Replacing,
+    ) -> Result<Id, Stop> {
+        let id = Id::random();
+        let sealed = seal(self.session, &id, destination, manifest)?;
+        let new = NewTransfer {
+            id,
+            account: self.session.account,
+            peer: destination.id,
+            peer_name: &destination.name,
+            key_no: destination.keys.key_no,
+            manifest,
+            manifest_hash: sha256(&sealed.sealed_manifest),
+            outgoing: Some((&sealed, &paths(self.known))),
+        };
+        if !self.core.store.replace_transfer(&self.id, &new, why)? {
+            return Err(Stop::Changed);
+        }
+        if let Some(new) = self.core.store.transfer(&id)? {
+            let new = Box::new(new.view);
+            self.core.emit(Event::Replaced { old: self.id, new });
+        }
+        Transfers::start(self.core, self.session, id, Direction::Outgoing);
+        Ok(id)
     }
 
     async fn complete(&self, source: &Source) -> Result<TransferRecord, Stop> {
@@ -489,6 +709,7 @@ impl Sending<'_> {
     async fn wait_for_receipt(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
         let mut wait = self.core.options.timing.ask_again;
         loop {
+            self.check_wishes()?;
             self.check_destination()?;
             match self.session.api.transfer(&self.id).await {
                 Ok(record) if record.state.is_final() => return self.conclude(&record),
@@ -526,13 +747,7 @@ impl Sending<'_> {
     /// The transfer is over here; makes sure the server knows, and hears if it was delivered
     /// before that.
     async fn withdraw(&self) -> Result<(), Stop> {
-        let answer = match self.session.api.cancel(&self.id).await {
-            Err(error) if matches!(error.code(), Some(Code::WrongState | Code::Conflict)) => {
-                self.session.api.transfer(&self.id).await
-            }
-            answer => answer,
-        };
-        match answer {
+        match self.take_back().await {
             Ok(record) => self.conclude(&record),
             Err(error) if error.is(Code::NotFound) => Ok(self.core.store.settle(&self.id)?),
             Err(error) => Err(error.into()),
@@ -607,7 +822,7 @@ impl Sending<'_> {
 struct Source {
     paths: Vec<PathBuf>,
     first_chunks: Vec<u64>,
-    codec: Codec,
+    codecs: Vec<Codec>,
     sealer: Sealer,
     manifest: Manifest,
 }
@@ -659,43 +874,63 @@ impl Source {
             Some(_) => {}
             None => core.store.add_pieces(id, &[(chunk, hash)])?,
         }
-        let coded = encode_piece(self.codec, &data);
+        let coded = encode_piece(self.codecs[piece.place.file as usize], &data);
         drop(data);
         Ok(self.sealer.seal_chunk(&piece.place, &coded))
     }
 }
 
-/// Uploads one chunk, slowing down when the server asks for it. Returns the piece's size.
-async fn upload_one(
+/// What uploading each chunk of a transfer needs.
+struct Uploading {
     core: Arc<Core>,
     session: Arc<Session>,
     source: Arc<Source>,
     id: Id,
-    chunk: u64,
-) -> Result<u64, Stop> {
-    let size = source.piece(chunk).size;
-    let mut backoff = Backoff::new(&core.options.timing);
-    loop {
-        let slot = session.upload_slots.clone().acquire_owned().await;
-        let slot = slot.expect("the slots are never closed");
-        let budget = session.chunk_budget.clone();
-        let permit = budget.acquire_many_owned(size.div_ceil(1 << 10) as u32);
-        let permit = permit.await.expect("the budget is never closed");
-        let (core, source) = (core.clone(), source.clone());
-        let seal = move || {
-            let sealed = source.seal(&core, &id, chunk)?;
-            let hash = sha256(&sealed);
-            Ok::<(Vec<u8>, Hash), Stop>((sealed, hash))
-        };
-        let (sealed, hash) = spawn_blocking(seal).await.expect("sealing doesn't panic")?;
-        match session.api.put_chunk(&id, chunk, sealed, &hash).await {
-            Err(error) if matches!(error.code(), Some(Code::BufferFull | Code::RateLimited)) => {
-                drop((slot, permit));
-                let wait = retry_after(&error).unwrap_or_default();
-                let wait = wait.max(backoff.next());
-                tokio::time::sleep(wait).await;
+    class: Class,
+    meter: Arc<Meter>,
+}
+
+impl Uploading {
+    /// Uploads one chunk, slowing down when the server asks for it.
+    async fn one(self: Arc<Self>, chunk: u64) -> Result<(), Stop> {
+        let piece = self.source.piece(chunk);
+        let traffic = &self.core.traffic;
+        let mut backoff = Backoff::new(&self.core.options.timing);
+        loop {
+            let turn = traffic.queue.turn(Need {
+                transfer: self.id,
+                class: self.class,
+                lane: Lane::Upload,
+                bytes: piece.size,
+            });
+            let turn = turn.await;
+            let carried = Arc::new(self.meter.begin(chunk, &piece));
+            let this = self.clone();
+            let (sealed, hash) = spawn_blocking(move || {
+                let sealed = this.source.seal(&this.core, &this.id, chunk)?;
+                let hash = sha256(&sealed);
+                Ok::<(Vec<u8>, Hash), Stop>((sealed, hash))
+            })
+            .await
+            .expect("sealing doesn't panic")?;
+            let flow = Flow::new(&traffic.up, self.class, &carried);
+            let api = &self.session.api;
+            match api.put_chunk(&self.id, chunk, sealed, &hash, flow).await {
+                Ok(()) => {
+                    carried.finish();
+                    traffic.queue.learn(Lane::Upload, true);
+                    return Ok(());
+                }
+                Err(error) => {
+                    self.meter.retry();
+                    let wait = traffic.retry_in(Lane::Upload, &error, &mut backoff);
+                    let Some(wait) = wait else {
+                        return Err(error.into());
+                    };
+                    drop((carried, turn));
+                    tokio::time::sleep(wait).await;
+                }
             }
-            result => return Ok(result.map(|()| size)?),
         }
     }
 }

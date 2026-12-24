@@ -1,4 +1,4 @@
-//! Bringing a database of v0.2.0 up to this version: whole, or not at all.
+//! Bringing a database of an earlier version up to this one: whole, or not at all.
 
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,8 @@ const STOP_AT: &str = "PLOP_TEST_STOP_AT";
 const DATABASE: &str = "PLOP_TEST_DATABASE";
 /// How much SQLite does between two of the points where it can be stopped.
 const STEPS: i32 = 20;
+
+const LATEST: i64 = MIGRATIONS.len() as i64;
 
 struct Folder(PathBuf);
 
@@ -59,6 +61,11 @@ type Rows = Vec<Vec<Value>>;
 fn old_values(db: &Connection) -> Vec<(String, Rows)> {
     let old = Connection::open_in_memory().unwrap();
     old.execute_batch(V0_2_0).unwrap();
+    values_like(&old, db)
+}
+
+/// Every value in the tables and columns that another database has.
+fn values_like(old: &Connection, db: &Connection) -> Vec<(String, Rows)> {
     let tables = "SELECT name FROM sqlite_schema WHERE type = 'table'";
     let mut tables = old.prepare(tables).unwrap();
     let tables = tables.query_map([], |row| row.get::<_, String>(0)).unwrap();
@@ -100,7 +107,7 @@ fn found(store: &Store, text: &str) -> Vec<Item> {
 
 fn check_upgraded(file: &Path, before: &[(String, Rows)]) {
     let store = Store::open(file, has_room).unwrap();
-    assert_eq!(version(&store.db()), 3);
+    assert_eq!(version(&store.db()), LATEST);
     // Not one value changed, those of a half received and an unsettled transfer included.
     assert_eq!(old_values(&store.db()), before);
     assert_eq!(tag_names(&store), TAGS);
@@ -149,6 +156,51 @@ fn a_database_of_v0_2_0_comes_through_whole() {
         3,
         "however it was spelled"
     );
+}
+
+/// v0.3.1 made its database with migrations that never change, so this has what one of its has.
+fn database_of_v0_3_1(folder: &Folder) -> PathBuf {
+    let file = folder.database();
+    let mut db = Connection::open(&file).unwrap();
+    let change = db.transaction().unwrap();
+    let (sql, rest) = MIGRATIONS[2];
+    change.execute_batch(sql).unwrap();
+    rest(&change).unwrap();
+    change
+        .execute_batch(
+            "UPDATE transfers SET favorite = 1 WHERE state = 'delivered';
+             UPDATE transfers SET unread = 1 WHERE state = 'delivered' AND direction = 'incoming';
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+    change.commit().unwrap();
+    file
+}
+
+#[test]
+fn a_database_of_v0_3_1_comes_through_whole() {
+    let folder = Folder::new();
+    let file = database_of_v0_3_1(&folder);
+    let old = Connection::open_in_memory().unwrap();
+    for (sql, _) in &MIGRATIONS[..3] {
+        old.execute_batch(sql).unwrap();
+    }
+    let before = values_like(&old, &Connection::open(&file).unwrap());
+    let store = Store::open(&file, has_room).unwrap();
+    assert_eq!(version(&store.db()), LATEST);
+    assert_eq!(values_like(&old, &store.db()), before);
+    assert!(files(&folder).contains(&"plop.v3.db".to_owned()));
+    assert_eq!(found(&store, "").len(), 5);
+
+    // What was on its way can be paused, and says how far each file is.
+    let moving = store.recent_transfers().unwrap();
+    let moving = moving.iter().find(|t| t.state == TransferState::Receiving);
+    let half = moving.unwrap();
+    assert_eq!(half.files[0].done_bytes, half.done_bytes);
+    assert_eq!((half.saved_bytes, half.retries, half.route), (0, 0, None));
+    assert!(store.pause(&half.id).unwrap());
+    let paused = store.transfer(&half.id).unwrap().unwrap();
+    assert!(paused.paused && paused.view.stage == Some(Stage::Paused));
 }
 
 #[test]
@@ -276,7 +328,7 @@ fn what_cant_be_read_doesnt_stop_an_upgrade() {
         let before = raw_values(&db);
         drop(db);
         let store = Store::open(&file, has_room).unwrap_or_else(|e| panic!("{sql}: {e}"));
-        assert_eq!(version(&store.db()), 3, "{sql}");
+        assert_eq!(version(&store.db()), LATEST, "{sql}");
         assert_eq!(raw_values(&store.db()), before, "{sql}");
 
         // Everything else is there, and nothing trips over it.
@@ -389,14 +441,14 @@ fn a_database_is_upgraded_without_a_copy_if_there_is_no_room() {
     ] {
         let file = folder.database();
         let store = Store::open(&file, no_room).unwrap();
-        assert_eq!(version(&store.db()), 3);
+        assert_eq!(version(&store.db()), LATEST);
         drop(store);
         assert_eq!(files(&folder), ["plop.db"]);
     }
     // Nor does something in the copy's place stop it.
     let file = folder.database();
     std::fs::create_dir(folder.0.join("plop.v2.db")).unwrap();
-    assert_eq!(version(&Store::open(&file, has_room).unwrap().db()), 3);
+    assert_eq!(version(&Store::open(&file, has_room).unwrap().db()), LATEST);
     assert_eq!(files(&folder), ["plop.db", "plop.v2.db"]);
 }
 
@@ -431,8 +483,21 @@ fn an_upgrade_that_keeps_failing_makes_only_one_copy() {
     assert!(copy.exists());
 
     change("DROP TABLE item_tags");
-    assert_eq!(version(&Store::open(&file, has_room).unwrap().db()), 3);
+    assert_eq!(version(&Store::open(&file, has_room).unwrap().db()), LATEST);
     assert_eq!(files(&folder), ["plop.db", "plop.v2.db"]);
+}
+
+#[test]
+fn the_library_answers_while_something_is_being_recorded() {
+    let folder = Folder::new();
+    let store = Arc::new(Store::open(&folder.database(), has_room).unwrap());
+    let recording = store.db();
+    let (answers, answer) = std::sync::mpsc::channel();
+    let asking = store.clone();
+    std::thread::spawn(move || answers.send(found(&asking, "").len()));
+    let answer = answer.recv_timeout(Duration::from_secs(60));
+    drop(recording);
+    assert_eq!(answer, Ok(5));
 }
 
 #[test]

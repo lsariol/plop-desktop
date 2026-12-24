@@ -4960,8 +4960,10 @@ name = "plop-core"
 version = "0.3.1"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "futures-executor",
  "futures-util",
+ "http-body",
  "icu_normalizer",
  "jiff",
  "plop-fake",
