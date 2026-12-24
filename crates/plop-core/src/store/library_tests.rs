@@ -430,7 +430,8 @@ fn child_that_writes_until_it_is_killed() {
     let store = Store::open(Path::new(&file)).unwrap();
     println!("it writes");
     let mut there = vec![];
-    for n in 0.. {
+    // Far more than it gets to, but it ends if nobody kills it.
+    for n in 0..20_000 {
         let text = format!("message {n} of many").repeat(20);
         let id = receive(&store, Some(&text), &["Tag"], &["first.txt", "second.txt"]);
         there.push(id);

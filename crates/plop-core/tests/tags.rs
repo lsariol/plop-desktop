@@ -282,6 +282,24 @@ async fn a_rename_to_a_name_that_was_taken_meanwhile_is_undone_and_told() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn what_was_done_to_a_new_tag_is_done_to_the_one_that_had_its_name() {
+    let (server, one) = start().await;
+    let account = one.account().0;
+    be_away(&server);
+    let mine = create(&one, "Work").await;
+    let change = TagChange::Color(Some(TagColor::Green));
+    one.run(Command::ChangeTag { tag: mine, change }).await;
+    let theirs = Id::random();
+    let create = json!({"op": "create", "id": theirs, "name": "work"});
+    server.change_tags(&account, &[create]);
+    server.stop_judging();
+    until(|| server.tags(&account)[0].color.as_deref() == Some("green")).await;
+    one.until_tags(&[("work", 0)]).await;
+    let tags = one.engine().tags().await.unwrap();
+    assert_eq!((tags[0].id, tags[0].color), (theirs, Some(TagColor::Green)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_change_whose_answer_was_lost_is_made_once() {
     let (server, one) = start().await;
     let account = one.account().0;

@@ -324,11 +324,17 @@ async fn the_real_recycle_bin_takes_them_too() {
 async fn the_files_of_a_send_are_never_deleted() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
-    let mine = desk.file("mine.txt", b"mine");
+    let folder = desk.folder.0.join("2025-05-01_0a1b2c3d");
+    fs::create_dir(&folder).unwrap();
+    let mine = folder.join("mine.txt");
+    fs::write(&mine, "mine").unwrap();
     let sent = desk.send(phone.id, None, vec![mine.clone()]).await;
     desk.until_state(&sent, TransferState::Sent).await;
     phone.sign_for(&sent, Outcome::Delivered);
     desk.until_state(&sent, TransferState::Delivered).await;
+    // Even if the record had a folder, as only something received has.
+    let sql = "UPDATE transfers SET folder = ?1 WHERE id = ?2";
+    record(&mut desk, sql, &[&folder.to_str(), &sent.0.as_slice()]);
     assert_eq!(delete(&desk, sent).await, []);
     assert!(mine.exists() && recycled(&desk).is_empty());
     assert!(all(&desk).await.is_empty());
@@ -505,6 +511,7 @@ async fn a_moved_file_can_be_shown_where_it_is_now() {
     let moved = desk.folder.0.join("song.mp3");
     fs::rename(folder.join("b.txt"), &moved).unwrap();
     assert_eq!(missing(&desk).await, [1]);
+    fs::write(folder.join("a.txt:hidden"), "hidden").unwrap();
     let locate = |position, path: &Path| Command::Locate {
         item: id,
         position,
@@ -600,8 +607,12 @@ async fn the_library_can_be_exported() {
     assert_eq!(item["files"][0]["path"], json!(folder.join("ä.txt")));
     assert!(item["at"].as_str().unwrap().ends_with('Z'));
 
+    let folder = desk.folder.0.join("a folder");
+    fs::create_dir(&folder).unwrap();
     for bad in [
+        folder,
         PathBuf::from("library.json"),
+        desk.options.data_folder.join("library.json"),
         desk.options.data_folder.join("plop.db"),
         desk.folder.0.join("nowhere").join("library.json"),
     ] {
