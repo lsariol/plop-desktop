@@ -307,7 +307,7 @@ fn site(link: &str) -> &str {
 }
 
 /// What several files are called together, never only how many there are.
-fn files_title(item: &Item) -> String {
+pub fn files_title(item: &Item) -> String {
     let only = |wanted: Kind| {
         let is_other = |kind: &Kind| ![wanted, Kind::Text, Kind::Link].contains(kind);
         !item.kinds.iter().any(is_other)

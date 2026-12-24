@@ -14,6 +14,10 @@ use super::id;
 use crate::library::details_of;
 use crate::thumbnails::helper::ending;
 
+/// The numbers of two of the tags.
+pub const RECIPES: u8 = 201;
+pub const HOLIDAY: u8 = 202;
+
 /// What a command changed.
 #[derive(Default)]
 pub struct Changed {
@@ -69,10 +73,13 @@ fn refused(kind: ProblemKind, message: &str) -> Problem {
 impl Library {
     /// Everything in the snapshot that's over, with some tags and favorites on it.
     pub fn of(snapshot: &Snapshot) -> Self {
+        if snapshot.transfers.is_empty() {
+            return Self::default();
+        }
         let mut library = Self {
             tags: vec![
-                tag(201, "recipes", Some(TagColor::Orange), true),
-                tag(202, "holiday", Some(TagColor::Teal), true),
+                tag(RECIPES, "recipes", Some(TagColor::Orange), true),
+                tag(HOLIDAY, "holiday", Some(TagColor::Teal), true),
                 tag(203, "work", Some(TagColor::Blue), false),
                 tag(204, "to print", None, false),
                 tag(205, "receipts", Some(TagColor::Green), false),
@@ -94,9 +101,9 @@ impl Library {
                 text.contains(words) || item.files.iter().any(|f| f.name.contains(words))
             };
             let tags = [
-                ("ancake", 201),
-                ("beach", 202),
-                ("IMG_", 202),
+                ("ancake", RECIPES),
+                ("beach", HOLIDAY),
+                ("IMG_", HOLIDAY),
                 ("budget", 203),
                 ("Slides", 203),
                 ("Lease", 204),

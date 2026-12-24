@@ -87,9 +87,13 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     let mut shortcut = Shortcut::Works(SHORTCUTS[0].into());
     let mut s = ready();
     let mut draft = Draft::default();
+    let mut wanted = None;
     let (scene, view) = match scene.strip_suffix("-list") {
         Some(scene) => (scene, View::List),
-        None => (scene, View::Tiles),
+        None => match scene.strip_suffix("-gallery") {
+            Some(scene) => (scene, View::Gallery),
+            None => (scene, View::Tiles),
+        },
     };
     match scene {
         "welcome" => {
@@ -289,6 +293,64 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             }
         }
         "sent-empty" => page = Open::Sent,
+        "details-moving" => {
+            s.transfers.insert(0, receiving(0.64));
+            wanted = Some((Direction::Incoming, id(20)));
+        }
+        "details-sent" | "details-stuck" => {
+            page = Open::Sent;
+            s.transfers = sent();
+            let number = if scene == "details-sent" { 34 } else { 33 };
+            wanted = Some((Direction::Outgoing, id(number)));
+        }
+        _ if scene.starts_with("details-") => {
+            let number = match &scene["details-".len()..] {
+                "photos" => 40,
+                "photo" => 43,
+                "video" => 41,
+                "both" => 10,
+                "message" => 13,
+                "link" => 11,
+                "papers" => 50,
+                "missing" => 47,
+                "program" => 49,
+                "failed" => 14,
+                _ => return false,
+            };
+            wanted = Some((Direction::Incoming, id(number)));
+        }
+        "tags" => page = Open::Tags,
+        "tags-none" => {
+            page = Open::Tags;
+            s.transfers.clear();
+        }
+        "tag-new" => {
+            page = Open::Tags;
+            asking = Some(Asking::NewTag);
+        }
+        "tag-rename" => {
+            page = Open::Tags;
+            asking = Some(Asking::RenameTag(id(library::HOLIDAY)));
+        }
+        "tag-merge" => {
+            page = Open::Tags;
+            asking = Some(Asking::MergeTag {
+                tag: id(library::RECIPES),
+                into: id(library::HOLIDAY),
+            });
+        }
+        "tag-delete" => {
+            page = Open::Tags;
+            asking = Some(Asking::DeleteTag(id(library::HOLIDAY)));
+        }
+        "forget" => asking = Some(Asking::Forget(vec![id(12)])),
+        "forget-many" => asking = Some(Asking::Forget(vec![id(12), id(13), id(40)])),
+        "delete-files" => asking = Some(Asking::DeleteFiles(vec![id(40)])),
+        "delete-files-many" => asking = Some(Asking::DeleteFiles(vec![id(40), id(41)])),
+        "keeps" => {
+            page = Open::Settings;
+            asking = Some(Asking::Keeps(90));
+        }
         "sign-out" => {
             page = Open::Settings;
             draft = written();
@@ -329,6 +391,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     });
     plop.message = None;
     plop.go_to(page, cx);
+    plop.wanted = wanted;
     plop.show_scene(s, cx);
     plop.ask(asking, cx);
     true
@@ -956,7 +1019,7 @@ fn received() -> Vec<Transfer> {
                 Some("The pancakes from Sunday, and how they turned out"),
                 &[("pancakes.jpg", 3_250_000), ("recipe.pdf", 246_000)],
             ),
-            &["pancakes.jpg"],
+            &["pancakes.jpg", "recipe.pdf"],
         ),
         transfer(
             11,
@@ -969,19 +1032,25 @@ fn received() -> Vec<Transfer> {
             transfer(41, 2400, None, &[("beach-day.mov", 184_000_000)]),
             &["film.avi"],
         ),
-        from_laptop(transfer(42, 2500, None, &[("budget 2027.xlsx", 88_000)])),
+        showing(
+            from_laptop(transfer(42, 2500, None, &[("budget 2027.xlsx", 88_000)])),
+            &["Numbers.xlsx"],
+        ),
         from_laptop(transfer(13, DAY, Some(shopping), &[])),
         showing(
             transfer(43, DAY + 200, None, &[("IMG_1987.HEIC", 2_900_000)]),
             &["sunset.jpg"],
         ),
         photos(44, DAY + 900, 2, &["night.jpg", "flowers.jpg"]),
-        from_laptop(transfer(
-            45,
-            DAY + 1000,
-            None,
-            &[("Lease signed.pdf", 2_100_000)],
-        )),
+        showing(
+            from_laptop(transfer(
+                45,
+                DAY + 1000,
+                None,
+                &[("Lease signed.pdf", 2_100_000)],
+            )),
+            &["recipe.pdf"],
+        ),
         photos(
             46,
             2 * DAY,
@@ -993,14 +1062,20 @@ fn received() -> Vec<Transfer> {
             transfer(47, 3 * DAY, None, &[("IMG_1850.HEIC", 3_100_000)]),
             &["deleted since.jpg"],
         ),
-        transfer(48, 3 * DAY + 300, None, &[("Voice memo.m4a", 6_300_000)]),
+        showing(
+            transfer(48, 3 * DAY + 300, None, &[("Voice memo.m4a", 6_300_000)]),
+            &["Voice memo.m4a"],
+        ),
         from_laptop(transfer(
             49,
             3 * DAY + 600,
             None,
             &[("holiday-photo.jpg.exe", 740_000)],
         )),
-        from_laptop(transfer(50, 3 * DAY + 900, None, &papers)),
+        showing(
+            from_laptop(transfer(50, 3 * DAY + 900, None, &papers)),
+            &["Slides final.pptx", "Notes.docx", "Numbers.xlsx"],
+        ),
         showing(
             transfer(51, 400 * DAY, None, &[("IMG_0007.HEIC", 1_900_000)]),
             &["panorama.jpg"],

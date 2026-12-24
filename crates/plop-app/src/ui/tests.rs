@@ -45,7 +45,7 @@ const TALL: [&str; 6] = [
     "sent-long",
 ];
 
-const PAGES: [&str; 48] = [
+const PAGES: [&str; 64] = [
     "welcome",
     "expired",
     "removed",
@@ -94,6 +94,22 @@ const PAGES: [&str; 48] = [
     "sent-long",
     "sent-long-list",
     "sent-empty",
+    "received-gallery",
+    "details-photos",
+    "details-photo",
+    "details-video",
+    "details-both",
+    "details-message",
+    "details-link",
+    "details-papers",
+    "details-missing",
+    "details-program",
+    "details-failed",
+    "details-moving",
+    "details-sent",
+    "details-stuck",
+    "tags",
+    "tags-none",
 ];
 
 /// In Quick Send's window.
@@ -109,7 +125,7 @@ const QUICK: [&str; 9] = [
     "quick-long",
 ];
 
-const QUESTIONS: [&str; 11] = [
+const QUESTIONS: [&str; 20] = [
     "remove",
     "remove-phone",
     "remove-both",
@@ -121,6 +137,15 @@ const QUESTIONS: [&str; 11] = [
     "quit",
     "install",
     "sign-out",
+    "forget",
+    "forget-many",
+    "delete-files",
+    "delete-files-many",
+    "keeps",
+    "tag-new",
+    "tag-rename",
+    "tag-merge",
+    "tag-delete",
 ];
 
 pub(super) fn start(cx: &mut App) -> Entity<Plop> {
@@ -188,7 +213,9 @@ fn every_scene_can_be_drawn(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn a_question_never_hides_its_buttons(cx: &mut TestAppContext) {
-    for scene in QUESTIONS {
+    let sizes = QUESTIONS.map(|scene| [(scene, 1.), (scene, 1.5), (scene, 2.25)]);
+    for (scene, text) in sizes.concat() {
+        cx.update(|cx| cx.set_global(theme::Forced(LIGHT, text)));
         draw(scene, SMALLEST, cx, |_, cx| {
             let buttons = cx.debug_bounds("buttons").expect("a question has buttons");
             let dialog = cx.debug_bounds("dialog-0").expect("a question is a dialog");
@@ -455,11 +482,14 @@ fn pictures() {
                         let shot = Shot::of(scene, name).after(act);
                         shot.take(palette, cx).await.unwrap();
                     }
-                    for (scene, size, act, file) in LIBRARY {
+                    let usual =
+                        LIBRARY.map(|(scene, size, keys, file)| (scene, size, keys, 1., file));
+                    for (scene, size, keys, text, file) in usual.into_iter().chain(ENLARGED) {
                         let shot = Shot {
                             scene,
-                            act,
+                            act: (!keys.is_empty()).then_some(Act::Keys(keys)),
                             size: gpui::size(px(size.0), px(size.1)),
+                            text,
                             file: format!("library/{file}-{name}"),
                         };
                         shot.take(palette, cx).await.unwrap();
@@ -480,53 +510,149 @@ enum Act {
     Open(u16, u16),
     /// Changes Quick Send's shortcut.
     Record,
-    /// Presses keys one after the other.
+    /// Presses keys one after the other: `tab*3` three times, and `wait` lets things settle.
     Keys(&'static str),
 }
 
-/// A scene, the window's size, what's done in it and the picture's name.
-type InLibrary = (&'static str, (f32, f32), Option<Act>, &'static str);
+/// A scene, the window's size, the keys pressed in it and the picture's name.
+type InLibrary = (&'static str, (f32, f32), &'static str, &'static str);
 
-const LIBRARY: [InLibrary; 14] = [
-    ("received", (900., 1000.), None, "received-tiles"),
+const LIBRARY: [InLibrary; 51] = [
+    ("received", (900., 1000.), "", "received-tiles"),
+    ("received", (900., 1000.), "end", "received-tiles-end"),
+    ("received", (640., 900.), "", "received-tiles-narrow"),
+    ("received", (1500., 950.), "", "received-tiles-wide"),
+    ("received-list", (900., 1000.), "", "received-list"),
+    ("received-list", (640., 700.), "", "received-list-narrow"),
+    ("received-gallery", (900., 800.), "", "received-gallery"),
     (
-        "received",
-        (900., 1000.),
-        Some(Act::Keys("end")),
-        "received-tiles-end",
+        "received-gallery",
+        (640., 600.),
+        "",
+        "received-gallery-narrow",
     ),
-    ("received", (640., 900.), None, "received-tiles-narrow"),
-    ("received", (1500., 950.), None, "received-tiles-wide"),
-    ("received-list", (900., 1000.), None, "received-list"),
-    ("received-list", (640., 700.), None, "received-list-narrow"),
-    ("receiving", (900., 660.), None, "received-under-way"),
-    ("sent", (900., 1000.), None, "sent-tiles"),
-    ("sent-list", (900., 800.), None, "sent-list"),
-    ("sent-over", (900., 660.), None, "sent-went-wrong"),
+    ("empty", (900., 660.), "", "received-empty"),
+    ("empty-gallery", (900., 660.), "", "received-gallery-empty"),
+    ("receiving", (900., 660.), "", "received-under-way"),
+    ("sent", (900., 1000.), "", "sent-tiles"),
+    ("sent-list", (900., 800.), "", "sent-list"),
+    ("sent-over", (900., 660.), "", "sent-went-wrong"),
     (
         "received",
         (900., 660.),
-        Some(Act::Keys("right shift-right shift-down")),
+        "right shift-right shift-down",
         "received-selected",
     ),
     (
         "received-list",
         (900., 660.),
-        Some(Act::Keys("down shift-down shift-down")),
+        "down shift-down shift-down",
         "received-list-selected",
     ),
+    ("received", (900., 760.), "right menu", "received-menu"),
     (
         "received",
         (900., 660.),
-        Some(Act::Keys("right menu")),
-        "received-menu",
+        "ctrl-a menu",
+        "received-menu-of-several",
     ),
     (
         "received",
         (900., 660.),
-        Some(Act::Keys("right enter")),
-        "received-details",
+        "ctrl-f p a n c a k e",
+        "search-found",
     ),
+    (
+        "received",
+        (900., 660.),
+        "ctrl-f z e b r a",
+        "search-nothing",
+    ),
+    ("received", (900., 900.), "ctrl-f tab enter wait", "filters"),
+    (
+        "received",
+        (640., 560.),
+        "ctrl-f tab enter wait",
+        "filters-narrow",
+    ),
+    (
+        "received",
+        (900., 900.),
+        "ctrl-f tab enter wait tab*2 enter tab enter wait escape wait",
+        "filters-active",
+    ),
+    ("many", (900., 800.), "ctrl-f tab*2 enter wait", "calendar"),
+    (
+        "many",
+        (640., 660.),
+        "ctrl-f tab*2 enter wait",
+        "calendar-narrow",
+    ),
+    (
+        "many",
+        (900., 800.),
+        "ctrl-f tab*2 enter wait tab*3 left*2 up",
+        "calendar-keyboard",
+    ),
+    (
+        "received",
+        (900., 760.),
+        "right shift-right shift-tab*8 enter wait",
+        "tags-of-several",
+    ),
+    ("details-photos", (900., 1100.), "", "details-photos"),
+    ("details-photos", (1300., 900.), "", "details-photos-wide"),
+    ("details-photo", (1300., 900.), "", "details-photo-wide"),
+    ("details-photo", (640., 700.), "", "details-photo-narrow"),
+    ("details-video", (900., 800.), "", "details-video"),
+    ("details-both", (1300., 900.), "", "details-both"),
+    ("details-message", (900., 800.), "", "details-message"),
+    ("details-link", (900., 800.), "", "details-link"),
+    ("details-papers", (900., 900.), "", "details-papers"),
+    ("details-missing", (900., 800.), "", "details-missing"),
+    ("details-program", (900., 800.), "", "details-program"),
+    ("details-failed", (900., 800.), "", "details-failed"),
+    ("details-moving", (900., 800.), "", "details-moving"),
+    ("details-sent", (1300., 900.), "", "details-sent"),
+    ("details-stuck", (900., 800.), "", "details-stuck"),
+    ("tags", (900., 660.), "", "tags"),
+    ("tags", (900., 760.), "tab*8 enter", "tags-open"),
+    ("tags-none", (900., 660.), "", "tags-none"),
+    ("forget", (900., 660.), "", "ask-forget"),
+    ("forget-many", (900., 660.), "", "ask-forget-many"),
+    ("delete-files", (900., 660.), "", "ask-delete-files"),
+    ("keeps", (900., 660.), "", "ask-keeps"),
+    ("tag-merge", (900., 660.), "", "ask-tag-merge"),
+    ("settings", (900., 1500.), "", "settings"),
+];
+
+/// The same with the text enlarged in Windows: the scene, the window's size, the keys, how much
+/// and the picture's name.
+type Enlarged = (&'static str, (f32, f32), &'static str, f32, &'static str);
+
+const ENLARGED: [Enlarged; 10] = [
+    ("received", (900., 900.), "", 1.5, "large-text-tiles"),
+    ("received", (900., 900.), "", 2.25, "largest-text-tiles"),
+    ("received", (640., 480.), "", 2.25, "largest-text-smallest"),
+    ("received-list", (900., 900.), "", 2.25, "largest-text-list"),
+    (
+        "received",
+        (900., 900.),
+        "ctrl-f tab enter wait",
+        2.,
+        "large-text-filters",
+    ),
+    (
+        "many",
+        (900., 900.),
+        "ctrl-f tab*2 enter wait",
+        2.,
+        "large-text-calendar",
+    ),
+    ("details-both", (900., 900.), "", 2., "large-text-details"),
+    ("tags", (900., 900.), "tab*8 enter", 2., "large-text-tags"),
+    ("delete-files", (640., 480.), "", 2.25, "largest-text-ask"),
+    ("settings", (900., 900.), "", 2., "large-text-settings"),
 ];
 
 const ACTS: [(&str, Act); 6] = [
@@ -557,14 +683,34 @@ fn perform(act: Act, plop: &Entity<Plop>, window: &mut Window, cx: &mut App) {
             window.dispatch_event(PlatformInput::MouseDown(press), cx);
         }
         Act::Record => plop.update(cx, |plop, cx| plop.record_shortcut(window, cx)),
-        Act::Keys(keys) => {
-            // From the search, Escape leads to the library.
-            for key in ["ctrl-f", "escape"].into_iter().chain(keys.split(' ')) {
-                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+        // They need time in between; see `press_in`.
+        Act::Keys(_) => {}
+    }
+}
+
+async fn press_in(
+    keys: &str,
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+) -> Result<(), Box<dyn std::error::Error>> {
+    // From the search, Escape leads to the library.
+    for key in ["ctrl-f", "escape"].into_iter().chain(keys.split(' ')) {
+        if key == "wait" {
+            settle(window, cx).await?;
+            continue;
+        }
+        let (key, times) = key.split_once('*').unwrap_or((key, "1"));
+        for _ in 0..times.parse()? {
+            let keystroke = gpui::Keystroke::parse(key)?;
+            window.update(cx, |_, window, cx| {
+                window.dispatch_keystroke(keystroke.clone(), cx);
+                let up = PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke });
+                window.dispatch_event(up, cx);
                 window.draw(cx).clear(cx);
-            }
+            })?;
         }
     }
+    Ok(())
 }
 
 /// Pictures load and movements end between the frames.
@@ -583,6 +729,8 @@ struct Shot {
     scene: &'static str,
     act: Option<Act>,
     size: Size<Pixels>,
+    /// How much larger than usual the text is.
+    text: f32,
     /// In `.dev/shots`, without its ending.
     file: String,
 }
@@ -600,6 +748,7 @@ impl Shot {
             scene,
             act: None,
             size,
+            text: 1.,
             file: format!("{palette}-{scene}"),
         }
     }
@@ -625,7 +774,7 @@ impl Shot {
             return Ok(());
         }
         let (window, plop) = cx.update(|cx| {
-            cx.set_global(theme::Forced(palette));
+            cx.set_global(theme::Forced(palette, self.text));
             theme::refresh(cx);
             let plop = start(cx);
             let options = WindowOptions {
@@ -648,6 +797,9 @@ impl Shot {
         settle(window, cx).await?;
         if let Some(act) = self.act {
             window.update(cx, |_, window, cx| perform(act, &plop, window, cx))?;
+            if let Act::Keys(keys) = act {
+                press_in(keys, window, cx).await?;
+            }
             settle(window, cx).await?;
         }
         let picture = window.update(cx, |_, window, _| window.render_to_image())??;

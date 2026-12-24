@@ -76,7 +76,7 @@ pub struct Thumbnails {
     known: HashMap<File, Known>,
     bytes: usize,
     round: u64,
-    /// What this round needs and isn't known yet.
+    /// What this round shows and how large, each file once.
     wanted: Vec<(File, u32)>,
     queue: Arc<Queue>,
     start: Option<Start>,
@@ -127,11 +127,11 @@ impl Thumbnails {
     /// side of its place on the screen, in pixels.
     pub fn look(&mut self, file: &File, edge: u32) -> Option<Look> {
         let edge = edge.clamp(1, 1024).next_multiple_of(STEP);
-        let known = self.known.get_mut(file);
-        if known.as_ref().is_none_or(|known| known.edge != edge) {
-            self.wanted.push((file.clone(), edge));
+        match self.wanted.iter_mut().find(|(known, _)| known == file) {
+            Some((_, largest)) => *largest = edge.max(*largest),
+            None => self.wanted.push((file.clone(), edge)),
         }
-        known.map(|known| {
+        self.known.get_mut(file).map(|known| {
             known.seen = self.round;
             known.look.clone()
         })
@@ -143,8 +143,10 @@ impl Thumbnails {
         let mut queue = self.queue.lock();
         let busy = std::mem::take(&mut queue.busy);
         let mut wanted = std::mem::take(&mut self.wanted);
-        wanted.retain(|wanted| !busy.contains(wanted));
-        wanted.dedup();
+        wanted.retain(|wanted| {
+            let known = self.known.get(&wanted.0);
+            known.is_none_or(|known| known.edge != wanted.1) && !busy.contains(wanted)
+        });
         queue.busy = busy;
         // Taken from the end.
         wanted.reverse();
@@ -343,9 +345,14 @@ mod tests {
             this.keep(file("c"), 128, picture(128), cx);
             this.begin();
             assert!(this.look(&file("c"), 90).is_some(), "close enough");
-            assert!(this.wanted.is_empty());
+            this.finish();
+            assert_eq!(waiting(this), []);
+            this.begin();
             assert!(this.look(&file("c"), 300).is_some(), "until there's more");
-            assert_eq!(this.wanted, [(file("c"), 320)]);
+            // The same file, large and in a list below.
+            this.look(&file("c"), 40);
+            this.finish();
+            assert_eq!(this.queue.lock().waiting, [(file("c"), 320)]);
 
             for number in 0..40 {
                 this.begin();

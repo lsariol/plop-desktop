@@ -24,7 +24,7 @@ use super::widgets::{
     text_button,
 };
 use crate::app::{Asking, News, Plop};
-use crate::library::{self, details_of, transfer_of};
+use crate::library::{self, Face, details_of, transfer_of};
 use crate::present::{self, Card, Offer, Part, Tone};
 use crate::text::{self, plain};
 use crate::theme::{Colors as _, color, em};
@@ -123,7 +123,7 @@ impl Details {
                         this.read(cx);
                     }
                 }
-                News::Everything => cx.emit(Went::Back),
+                News::Everything => this.read(cx),
                 News::Tags => {}
             }),
             cx.observe(&thumbnails, |_, _, cx| cx.notify()),
@@ -189,6 +189,7 @@ impl Details {
                                 is_over: false,
                             });
                         }
+                        None if this.whole.is_some() => cx.emit(Went::Back),
                         None => {
                             this.problem = Some("This isn't in the list any more.".to_owned());
                         }
@@ -671,6 +672,7 @@ impl Details {
             .children(
                 item.folder
                     .as_ref()
+                    .filter(|_| item.file_count > 0)
                     .map(|folder| fact("Saved in", words(folder.display().to_string()))),
             )
             .children(steps)
@@ -715,6 +717,12 @@ impl Details {
         let item = &whole.details.item;
         let tags = &self.plop.read(cx).tags;
         let thing = library::thing(item, card.clone(), tags, item.at, &TimeZone::system());
+        let title = match &thing.face {
+            Face::Words { .. } => thing.title.clone(),
+            Face::Link { site, .. } => site.clone(),
+            // The message has its own place below.
+            Face::Files { .. } => library::files_title(item),
+        };
         let has_columns = width >= TWO_COLUMNS * cx.text_scale();
         let room = f32::from(window.viewport_size().height);
         let height = (room * 0.55).clamp(200., 640.);
@@ -753,7 +761,10 @@ impl Details {
             .min_w_0()
             .gap(px(16.))
             .children(preview)
-            .children(self.message(&card, cx))
+            // A lone link is right below.
+            .when(!matches!(thing.face, Face::Link { .. }), |s| {
+                s.children(self.message(&card, cx))
+            })
             .children(self.links(&card, cx))
             .when(!rows.is_empty(), |s| {
                 s.child(v_flex().gap(px(4.)).children(rows).children(more))
@@ -772,7 +783,7 @@ impl Details {
             .when(whole.is_over, |s| s.child(self.removing(whole, cx)));
         let title = v_flex()
             .gap(px(14.))
-            .child(big(thing.title_alone, 22.).line_clamp(2))
+            .child(big(title, 22.).line_clamp(2).text_ellipsis())
             .children(self.actions(whole, &card, cx));
         let content = v_flex().gap(px(20.)).child(title);
         match has_columns {

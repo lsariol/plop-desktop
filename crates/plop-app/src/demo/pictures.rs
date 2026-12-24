@@ -27,6 +27,15 @@ const PHOTOS: [(&str, Scene, u32, u32); 13] = [
     ("panorama.jpg", mountains, 1600, 500),
 ];
 
+/// Files with nothing to show but the icon Windows has for them.
+const PAPERS: [&str; 5] = [
+    "recipe.pdf",
+    "Slides final.pptx",
+    "Notes.docx",
+    "Numbers.xlsx",
+    "Voice memo.m4a",
+];
+
 pub fn folder() -> PathBuf {
     std::env::temp_dir().join("plop-demo-pictures-1")
 }
@@ -35,6 +44,9 @@ pub fn folder() -> PathBuf {
 pub fn make() -> io::Result<()> {
     let folder = folder();
     fs::create_dir_all(&folder)?;
+    for name in PAPERS {
+        keep(&folder.join(name), || b"Nothing is in it.".to_vec())?;
+    }
     thread::scope(|scope| {
         for (seed, (name, scene, width, height)) in PHOTOS.into_iter().enumerate() {
             let path = folder.join(name);
