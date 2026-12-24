@@ -6,6 +6,7 @@ mod error;
 mod state;
 mod tags;
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use state::{Device, State, Tell};
+use state::{Device, State, Stored, Tell};
 pub use state::{DeviceState, NewTransfer, Policy};
 pub use tags::Tag;
 
@@ -108,6 +109,11 @@ impl FakeServer {
 
     pub fn set_policy(&self, policy: Policy) {
         self.fake.state().policy = policy;
+    }
+
+    /// Keeps chunks in a folder from now on, since large transfers don't fit in memory.
+    pub fn keep_chunks_in(&self, folder: PathBuf) {
+        self.fake.state().folder = Some(folder);
     }
 
     /// Answers as a server did before there were default destinations, waking and kept Inboxes.
@@ -329,7 +335,9 @@ impl FakeServer {
         let mut state = self.fake.state();
         let found = state.transfers.iter_mut().find(|t| t.new.id == *id);
         let found = found.expect("it was created");
-        found.stored.insert(chunk, Body::from(sealed));
+        found
+            .stored
+            .insert(chunk, Arc::new(Stored::Here(sealed.into())));
         state.renew(id);
         state.changed(id);
     }
@@ -359,7 +367,9 @@ impl FakeServer {
         let state = self.fake.state();
         let found = state.transfers.iter().find(|t| t.new.id == *id);
         let stored = found.into_iter().flat_map(|t| &t.stored);
-        stored.map(|(n, chunk)| (*n, chunk.to_vec())).collect()
+        stored
+            .map(|(n, chunk)| (*n, chunk.read().to_vec()))
+            .collect()
     }
 
     pub fn receipt(

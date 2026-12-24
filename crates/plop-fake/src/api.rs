@@ -24,7 +24,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::error::{Refusal, refuse};
-use crate::state::{Account, Device, DeviceState, NewTransfer, Pairing, Session, State, Tell};
+use crate::state::{
+    Account, Device, DeviceState, NewTransfer, Pairing, Session, State, Stored, Tell,
+};
 use crate::{Fake, INVITE, Verdict};
 
 type Answer = Result<Json<Value>, Refusal>;
@@ -862,6 +864,13 @@ async fn put_chunk(
         return refuse(422, "digest_mismatch");
     }
     let id = read_id(&id)?;
+    let folder = fake.state().folder.clone();
+    let keep = move || Stored::keep(body, folder.as_deref());
+    let kept = tokio::task::spawn_blocking(keep).await;
+    let kept = kept.expect("keeping a chunk doesn't panic");
+    let Ok(kept) = kept else {
+        return refuse(503, "unavailable");
+    };
     let mut state = fake.state();
     let found = state.transfer(&who.device, &id)?;
     if found.state != "open" {
@@ -871,7 +880,7 @@ async fn put_chunk(
         return refuse(400, "invalid_request");
     }
     if !found.received.contains(&chunk) {
-        found.stored.entry(chunk).or_insert(body);
+        found.stored.entry(chunk).or_insert(Arc::new(kept));
     }
     state.renew(&id);
     state.changed(&id);
@@ -895,10 +904,12 @@ async fn get_chunk(
         // Without a time to come back, it was reported received and is gone.
         return Err(if gone { missing } else { missing.after(1) });
     };
-    let sealed = fake.alter_chunk(chunk, stored);
-    let hashed = sealed.clone();
-    let digest = tokio::task::spawn_blocking(move || digest_header(&hashed)).await;
-    let digest = digest.expect("hashing doesn't panic");
+    let read = move || {
+        let sealed = fake.alter_chunk(chunk, stored.read());
+        (digest_header(&sealed), sealed)
+    };
+    let read = tokio::task::spawn_blocking(read).await;
+    let (digest, sealed) = read.expect("reading a chunk doesn't panic");
     Ok(([("content-digest", digest)], sealed).into_response())
 }
 
