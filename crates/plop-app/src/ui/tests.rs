@@ -22,6 +22,7 @@ use crate::drafts::{Draft, Place};
 use crate::engine::{Answer, Engine};
 use crate::palette::{DARK, LIGHT, Palette};
 use crate::profile::Profile;
+use crate::thumbnails::{Starting, helper};
 use crate::{demo, quick, theme};
 
 const SMALLEST: Size<Pixels> = Size {
@@ -44,7 +45,7 @@ const TALL: [&str; 6] = [
     "sent-long",
 ];
 
-const PAGES: [&str; 43] = [
+const PAGES: [&str; 48] = [
     "welcome",
     "expired",
     "removed",
@@ -56,6 +57,9 @@ const PAGES: [&str; 43] = [
     "done",
     "empty",
     "received",
+    "received-list",
+    "many",
+    "many-list",
     "receiving",
     "trouble",
     "database",
@@ -85,8 +89,10 @@ const PAGES: [&str; 43] = [
     "send-alone",
     "send-long",
     "sent",
+    "sent-list",
     "sent-over",
     "sent-long",
+    "sent-long-list",
     "sent-empty",
 ];
 
@@ -117,7 +123,7 @@ const QUESTIONS: [&str; 11] = [
     "sign-out",
 ];
 
-fn start(cx: &mut App) -> Entity<Plop> {
+pub(super) fn start(cx: &mut App) -> Entity<Plop> {
     let mut profile = Profile::find().unwrap();
     profile.settings = std::env::temp_dir().join("plop-test-no-settings");
     profile.data = std::env::temp_dir().join("plop-test-no-data");
@@ -231,7 +237,7 @@ fn a_list_of_devices_shows_that_it_goes_on(cx: &mut TestAppContext) {
 }
 
 /// Presses and lets go of each key, as buttons wait for the second.
-fn press(keys: &str, cx: &mut VisualTestContext) {
+pub(super) fn press(keys: &str, cx: &mut VisualTestContext) {
     for key in keys.split(' ') {
         cx.simulate_keystrokes(key);
         let keystroke = gpui::Keystroke::parse(key).unwrap();
@@ -415,6 +421,7 @@ fn the_send_button_is_always_in_sight(cx: &mut TestAppContext) {
 
 /// Writes every scene in every theme to `.dev/shots`. Its windows are never shown:
 /// cargo test -p plop-app pictures -- --ignored
+/// With PLOP_PICTURES=library, only those with that in their name.
 #[test]
 #[ignore = "makes pictures to look at"]
 fn pictures() {
@@ -425,6 +432,8 @@ fn pictures() {
             gpui_component::init(cx);
             super::bind_keys(cx);
             theme::load_font(cx);
+            demo::pictures::make().unwrap();
+            cx.set_global(Starting(helper::beside));
             cx.spawn(async |cx| {
                 let night = theme::in_contrast(ContrastTheme {
                     window: 0x000000,
@@ -435,10 +444,21 @@ fn pictures() {
                 });
                 for (name, palette) in [("light", LIGHT), ("dark", DARK), ("contrast", night)] {
                     for scene in PAGES.into_iter().chain(QUESTIONS).chain(QUICK) {
-                        take(scene, None, name, palette, cx).await.unwrap();
+                        let shot = Shot::of(scene, name);
+                        shot.take(palette, cx).await.unwrap();
                     }
                     for (scene, act) in ACTS {
-                        take(scene, Some(act), name, palette, cx).await.unwrap();
+                        let shot = Shot::of(scene, name).after(act);
+                        shot.take(palette, cx).await.unwrap();
+                    }
+                    for (scene, size, act, file) in LIBRARY {
+                        let shot = Shot {
+                            scene,
+                            act,
+                            size: gpui::size(px(size.0), px(size.1)),
+                            file: format!("library/{file}-{name}"),
+                        };
+                        shot.take(palette, cx).await.unwrap();
                     }
                 }
                 cx.update(|cx| cx.quit());
@@ -456,7 +476,48 @@ enum Act {
     Open(u16, u16),
     /// Changes Quick Send's shortcut.
     Record,
+    /// Presses keys one after the other.
+    Keys(&'static str),
 }
+
+/// A scene, the window's size, what's done in it and the picture's name.
+type InLibrary = (&'static str, (f32, f32), Option<Act>, &'static str);
+
+const LIBRARY: [InLibrary; 13] = [
+    ("received", (900., 1000.), None, "received-tiles"),
+    (
+        "received",
+        (900., 1000.),
+        Some(Act::Keys("end")),
+        "received-tiles-end",
+    ),
+    ("received", (640., 900.), None, "received-tiles-narrow"),
+    ("received", (1500., 950.), None, "received-tiles-wide"),
+    ("received-list", (900., 1000.), None, "received-list"),
+    ("received-list", (640., 700.), None, "received-list-narrow"),
+    ("receiving", (900., 660.), None, "received-under-way"),
+    ("sent", (900., 1000.), None, "sent-tiles"),
+    ("sent-list", (900., 800.), None, "sent-list"),
+    ("sent-over", (900., 660.), None, "sent-went-wrong"),
+    (
+        "received",
+        (900., 660.),
+        Some(Act::Keys("right shift-right shift-down")),
+        "received-selected",
+    ),
+    (
+        "received-list",
+        (900., 660.),
+        Some(Act::Keys("down shift-down shift-down")),
+        "received-list-selected",
+    ),
+    (
+        "received",
+        (900., 660.),
+        Some(Act::Keys("right menu")),
+        "received-menu",
+    ),
+];
 
 const ACTS: [(&str, Act); 6] = [
     ("send-full", Act::Drag),
@@ -486,6 +547,13 @@ fn perform(act: Act, plop: &Entity<Plop>, window: &mut Window, cx: &mut App) {
             window.dispatch_event(PlatformInput::MouseDown(press), cx);
         }
         Act::Record => plop.update(cx, |plop, cx| plop.record_shortcut(window, cx)),
+        Act::Keys(keys) => {
+            // The library comes after the five pages at the side and the three buttons above it.
+            for key in ["tab"; 9].into_iter().chain(keys.split(' ')) {
+                window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
+                window.draw(cx).clear(cx);
+            }
+        }
     }
 }
 
@@ -500,60 +568,88 @@ async fn settle(window: AnyWindowHandle, cx: &mut AsyncApp) -> gpui::Result<()> 
     Ok(())
 }
 
-async fn take(
-    scene: &str,
+/// A picture of a scene to take.
+struct Shot {
+    scene: &'static str,
     act: Option<Act>,
-    name: &str,
-    palette: Palette,
-    cx: &mut AsyncApp,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let (window, plop) = cx.update(|cx| {
-        cx.set_global(theme::Forced(palette));
-        theme::refresh(cx);
-        let plop = start(cx);
-        let options = WindowOptions {
-            focus: false,
-            show: false,
-            ..Default::default()
+    size: Size<Pixels>,
+    /// In `.dev/shots`, without its ending.
+    file: String,
+}
+
+impl Shot {
+    fn of(scene: &'static str, palette: &str) -> Self {
+        let size = if demo::is_quick(scene) {
+            quick::SIZE
+        } else if TALL.contains(&scene) {
+            gpui::size(USUAL.width, px(1200.))
+        } else {
+            USUAL
         };
-        let window = cx.open_window(options, |window, cx| {
-            cx.new(|cx| root(scene, &plop, window, cx))
-        })?;
-        plop.update(cx, |plop, cx| demo::show(scene, plop, cx));
-        gpui::Result::<_>::Ok((AnyWindowHandle::from(window), plop))
-    })?;
-    let (number, scale) = window.update(cx, |_, window, _| {
-        (crate::app::handle(window), window.scale_factor())
-    })?;
-    let pixels = |length: Pixels| (f32::from(length) * scale) as i32;
-    // GPUI only notices the new size outside its own updates.
-    let size = if demo::is_quick(scene) {
-        quick::SIZE
-    } else if TALL.contains(&scene) {
-        gpui::size(USUAL.width, px(1200.))
-    } else {
-        USUAL
-    };
-    plop_os::window::resize_quietly(number, pixels(size.width), pixels(size.height));
-    settle(window, cx).await?;
-    if let Some(act) = act {
-        window.update(cx, |_, window, cx| perform(act, &plop, window, cx))?;
-        settle(window, cx).await?;
+        Self {
+            scene,
+            act: None,
+            size,
+            file: format!("{palette}-{scene}"),
+        }
     }
-    let picture = window.update(cx, |_, window, _| window.render_to_image())??;
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dev/shots");
-    std::fs::create_dir_all(&folder)?;
-    let act = match act {
-        None => "",
-        Some(Act::Drag) => "-drag",
-        Some(Act::Open(..)) => "-open",
-        Some(Act::Record) => "-record",
-    };
-    picture.save(folder.join(format!("{name}-{scene}{act}.png")))?;
-    window.update(cx, |_, window, cx| {
-        // Files held over one window would be held over the next one too.
-        window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
-        window.remove_window();
-    })?;
-    Ok(())
+
+    fn after(mut self, act: Act) -> Self {
+        self.file += match act {
+            Act::Drag => "-drag",
+            Act::Open(..) => "-open",
+            Act::Record => "-record",
+            Act::Keys(_) => "-keys",
+        };
+        self.act = Some(act);
+        self
+    }
+
+    async fn take(
+        self,
+        palette: Palette,
+        cx: &mut AsyncApp,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let wanted = std::env::var("PLOP_PICTURES").unwrap_or_default();
+        if !self.file.contains(&wanted) {
+            return Ok(());
+        }
+        let (window, plop) = cx.update(|cx| {
+            cx.set_global(theme::Forced(palette));
+            theme::refresh(cx);
+            let plop = start(cx);
+            let options = WindowOptions {
+                focus: false,
+                show: false,
+                ..Default::default()
+            };
+            let window = cx.open_window(options, |window, cx| {
+                cx.new(|cx| root(self.scene, &plop, window, cx))
+            })?;
+            plop.update(cx, |plop, cx| demo::show(self.scene, plop, cx));
+            gpui::Result::<_>::Ok((AnyWindowHandle::from(window), plop))
+        })?;
+        let (number, scale) = window.update(cx, |_, window, _| {
+            (crate::app::handle(window), window.scale_factor())
+        })?;
+        let pixels = |length: Pixels| (f32::from(length) * scale) as i32;
+        // GPUI only notices the new size outside its own updates.
+        plop_os::window::resize_quietly(number, pixels(self.size.width), pixels(self.size.height));
+        settle(window, cx).await?;
+        if let Some(act) = self.act {
+            window.update(cx, |_, window, cx| perform(act, &plop, window, cx))?;
+            settle(window, cx).await?;
+        }
+        let picture = window.update(cx, |_, window, _| window.render_to_image())??;
+        let shots = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.dev/shots");
+        let file = shots.join(format!("{}.png", self.file));
+        std::fs::create_dir_all(file.parent().unwrap_or(&shots))?;
+        picture.save(file)?;
+        window.update(cx, |_, window, cx| {
+            // Files held over one window would be held over the next one too.
+            window.dispatch_event(PlatformInput::FileDrop(FileDropEvent::Exited), cx);
+            window.remove_window();
+        })?;
+        Ok(())
+    }
 }

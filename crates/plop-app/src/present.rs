@@ -105,15 +105,9 @@ pub struct Card {
     pub offers: Vec<Offer>,
 }
 
-/// What arrived, newest first.
-pub fn received(snapshot: &Snapshot, unfolded: &HashSet<Id>) -> Vec<Card> {
-    let incoming = |t: &&Transfer| t.direction == Direction::Incoming;
-    snapshot
-        .transfers
-        .iter()
-        .filter(incoming)
-        .map(|t| card(t, unfolded.contains(&t.id)))
-        .collect()
+/// Something that arrived or is arriving.
+pub fn received_card(transfer: &Transfer, unfolded: bool) -> Card {
+    card(transfer, unfolded)
 }
 
 /// The pictures the person pasted, which Plop keeps only until they're delivered.
@@ -123,35 +117,28 @@ pub struct Pasted<'a> {
     pub kept: &'a HashSet<PathBuf>,
 }
 
-/// What this PC sent: first what's still on its way, then the rest, each newest first.
-pub fn sent(
+/// Something this PC sent or is sending.
+pub fn sent_card(
+    transfer: &Transfer,
     snapshot: &Snapshot,
-    unfolded: &HashSet<Id>,
+    unfolded: bool,
     pasted: Pasted<'_>,
     now: i64,
     zone: &TimeZone,
-) -> Vec<Card> {
-    let outgoing = snapshot
-        .transfers
-        .iter()
-        .filter(|t| t.direction == Direction::Outgoing);
-    let (under_way, over): (Vec<_>, Vec<_>) = outgoing.partition(|t| !t.state.is_finished());
-    under_way
-        .into_iter()
-        .chain(over)
-        .map(|t| {
-            let mut card = card(t, unfolded.contains(&t.id));
-            let can_repeat = can_send_again(t, snapshot, pasted);
-            card.offers = sent_offers(t, can_repeat, pasted.folder);
-            if matches!(t.state, TransferState::Expired | TransferState::Failed) {
-                card.why = Some(unsent_words(t, can_repeat));
-            }
-            if t.state == TransferState::Sent && t.trouble.is_none() {
-                card.why = Some(waiting_words(t, now, zone));
-            }
-            card
-        })
-        .collect()
+) -> Card {
+    let mut card = card(transfer, unfolded);
+    let can_repeat = can_send_again(transfer, snapshot, pasted);
+    card.offers = sent_offers(transfer, can_repeat, pasted.folder);
+    if matches!(
+        transfer.state,
+        TransferState::Expired | TransferState::Failed
+    ) {
+        card.why = Some(unsent_words(transfer, can_repeat));
+    }
+    if transfer.state == TransferState::Sent && transfer.trouble.is_none() {
+        card.why = Some(waiting_words(transfer, now, zone));
+    }
+    card
 }
 
 /// Whether the other device and everything that was sent are still there, as far as Plop knows.
@@ -863,14 +850,11 @@ pub mod tests {
             let mut transfer = outgoing(1, TransferState::Sending);
             transfer.done_bytes = 0;
             change(&mut transfer);
-            let mut snapshot = ready();
-            snapshot.transfers = vec![transfer];
             let pasted = Pasted {
                 folder: Path::new(r"C:\Plop\pasted"),
                 kept: &HashSet::from([r"C:\Plop\pasted\kept.png".into()]),
             };
-            let mut cards = sent(&snapshot, &HashSet::new(), pasted, 0, &TimeZone::UTC);
-            cards.pop().unwrap()
+            sent_card(&transfer, &ready(), false, pasted, 0, &TimeZone::UTC)
         };
         let preparing = shown(&|_| {});
         assert_eq!(preparing.peer, "To iPhone");
@@ -938,26 +922,6 @@ pub mod tests {
         });
         let words = "This PC couldn't finish sending it in time. Send it again.";
         assert_eq!(unfinished.why.as_deref(), Some(words));
-    }
-
-    #[test]
-    fn what_is_under_way_comes_first() {
-        let mut snapshot = ready();
-        snapshot.transfers = vec![
-            outgoing(1, TransferState::Delivered),
-            arrived(2, None, &["b.jpg"]),
-            outgoing(3, TransferState::Sent),
-            outgoing(4, TransferState::Failed),
-            outgoing(5, TransferState::Sending),
-        ];
-        let pasted = Pasted {
-            folder: Path::new("nowhere"),
-            kept: &HashSet::new(),
-        };
-        let cards = sent(&snapshot, &HashSet::new(), pasted, 0, &TimeZone::UTC);
-        let ids: Vec<Id> = cards.iter().map(|card| card.id).collect();
-        assert_eq!(ids, [3, 5, 1, 4].map(id));
-        assert_eq!(received(&snapshot, &HashSet::new()).len(), 1);
     }
 
     #[test]

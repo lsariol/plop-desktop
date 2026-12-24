@@ -9,8 +9,10 @@ mod items;
 mod quick;
 mod scroll;
 mod settings;
+mod shelf;
 #[cfg(all(test, debug_assertions))]
 mod tests;
+mod tile;
 mod welcome;
 mod widgets;
 
@@ -30,6 +32,7 @@ use crate::drafts::Place;
 use crate::present::{self, Stage, Tone};
 
 use crate::theme::{self, Colors as _, color};
+use crate::thumbnails::Thumbnails;
 use ask::Ask;
 use composer::{Composer, drop_area};
 use items::Items;
@@ -73,6 +76,7 @@ pub struct Shell {
     received: Entity<Items>,
     sent: Entity<Items>,
     composer: Entity<Composer>,
+    thumbnails: Entity<Thumbnails>,
     asks: bool,
     was_signed_in: bool,
     /// Without a focus somewhere in the window, the Tab key does nothing.
@@ -111,14 +115,21 @@ impl Shell {
                         plop.look_at_startup(cx);
                         plop.look_at_files(Place::Page, cx);
                     });
+                    this.thumbnails.update(cx, Thumbnails::look_again);
                 }
             }),
         ];
+        let thumbnails = Thumbnails::new(cx);
+        let page = |direction, cx: &mut Context<Self>| {
+            let (plop, thumbnails) = (plop.clone(), thumbnails.clone());
+            cx.new(|cx| Items::new(plop, thumbnails, direction, cx))
+        };
         let mut shell = Self {
             welcome: cx.new(|cx| Welcome::new(plop.clone(), window, cx)),
-            received: cx.new(|_| Items::new(plop.clone(), Direction::Incoming)),
-            sent: cx.new(|_| Items::new(plop.clone(), Direction::Outgoing)),
+            received: page(Direction::Incoming, cx),
+            sent: page(Direction::Outgoing, cx),
             composer: cx.new(|cx| Composer::new(plop.clone(), Place::Page, window, cx)),
+            thumbnails,
             plop,
             asks: false,
             was_signed_in: false,

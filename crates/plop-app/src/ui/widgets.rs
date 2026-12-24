@@ -378,7 +378,7 @@ pub fn text_button(id: impl Into<ElementId>, words: impl Into<SharedString>) -> 
     Push::new(id, words).look(|button| button.link().underline().px(px(0.)).h(px(28.)))
 }
 
-fn tone_look(tone: Tone, cx: &App) -> (&'static str, u32) {
+pub fn tone_look(tone: Tone, cx: &App) -> (&'static str, u32) {
     let p = cx.colors();
     match tone {
         Tone::Calm => ("clock", p.muted),

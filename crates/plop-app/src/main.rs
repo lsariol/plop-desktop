@@ -8,6 +8,7 @@ mod demo;
 mod drafts;
 mod engine;
 mod health;
+mod library;
 mod notices;
 mod outbox;
 mod palette;

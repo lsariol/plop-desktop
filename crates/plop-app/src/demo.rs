@@ -1,6 +1,8 @@
 //! Every state of Plop without a server, for looking at the screens: `plop --demo received`.
 //! Other scenes are shown by sending `scene <name>` to the running demo.
 
+pub mod pictures;
+
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -23,7 +25,7 @@ use crate::app::{Asking, Page, Plop};
 use crate::drafts::{Attached, Draft, Drafts, Found};
 use crate::engine::{Answer, Engine};
 use crate::outbox::Outbox;
-use crate::preferences::SHORTCUTS;
+use crate::preferences::{SHORTCUTS, View};
 use crate::quick::Shortcut;
 use crate::removal::{Choice, Removal};
 use crate::updates::{Ready, Update};
@@ -44,6 +46,9 @@ pub fn start(scene: Option<&str>, plop: &mut Plop, cx: &mut Context<Plop>) {
         sender,
     };
     plop.is_demo = true;
+    if let Err(e) = pictures::make() {
+        tracing::warn!(err = %e, "the demo has no pictures");
+    }
     plop.use_engine(Rc::new(demo), events, cx);
     if !show_window(scene.unwrap_or("welcome"), plop, cx) {
         show_window("welcome", plop, cx);
@@ -84,6 +89,10 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     let mut shortcut = Shortcut::Works(SHORTCUTS[0].into());
     let mut s = ready();
     let mut draft = Draft::default();
+    let (scene, view) = match scene.strip_suffix("-list") {
+        Some(scene) => (scene, View::List),
+        None => (scene, View::Tiles),
+    };
     match scene {
         "welcome" => {
             set_up = false;
@@ -106,6 +115,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
         "done" => set_up = false,
         "empty" => s.transfers.clear(),
         "received" => {}
+        "many" => s.transfers = many(5000),
         "receiving" => s.transfers.insert(0, receiving(0.64)),
         "trouble" => {
             let mut stuck = receiving(0.3);
@@ -309,6 +319,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
         _ => return false,
     }
     plop.preferences.set_up = set_up;
+    plop.preferences.view = view;
     plop.update = update;
     plop.startup = startup;
     plop.broken = broken;
@@ -689,6 +700,48 @@ fn transfer(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
     }
 }
 
+/// Gives a transfer's files the demo's pictures, one after the other.
+fn showing(mut transfer: Transfer, pictures: &[&str]) -> Transfer {
+    let folder = pictures::folder();
+    for (file, picture) in transfer.files.iter_mut().zip(pictures) {
+        file.path = Some(folder.join(picture));
+    }
+    transfer
+}
+
+/// So many photos, as a phone names them.
+fn photos(number: u8, ago: i64, count: usize, pictures: &[&str]) -> Transfer {
+    let names: Vec<String> = (0..count)
+        .map(|n| format!("IMG_{}.HEIC", 2041 + n))
+        .collect();
+    let files: Vec<(&str, u64)> = names.iter().map(|name| (&name[..], 2_300_000)).collect();
+    let pictures: Vec<&str> = pictures.iter().cycle().take(count).copied().collect();
+    showing(transfer(number, ago, None, &files), &pictures)
+}
+
+/// A library of several years.
+fn many(count: u32) -> Vec<Transfer> {
+    let kinds = received().into_iter();
+    let kinds: Vec<_> = kinds
+        .filter(|t| t.state == TransferState::Delivered)
+        .collect();
+    let mut ago = 60;
+    (0..count)
+        .zip(kinds.iter().cycle())
+        .map(|(number, kind)| {
+            ago += i64::from(number * 7919 % 21_600);
+            let mut bytes = [0; 16];
+            bytes[..4].copy_from_slice(&number.to_be_bytes());
+            Transfer {
+                id: Id::from_slice(&bytes).expect("an ID has 16 bytes"),
+                added_at: now() - ago,
+                finished_at: Some(now() - ago),
+                ..kind.clone()
+            }
+        })
+        .collect()
+}
+
 fn receiving(part: f64) -> Transfer {
     let mut arriving = transfer(20, 5, None, &[("beach-day.mov", 2_400_000_000)]);
     arriving.state = TransferState::Receiving;
@@ -728,7 +781,8 @@ fn outgoing(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
 }
 
 fn sending(part: f64) -> Transfer {
-    let mut moving = outgoing(30, 40, None, &[("beach-day.mov", 2_400_000_000)]);
+    let moving = outgoing(30, 40, None, &[("beach-day.mov", 2_400_000_000)]);
+    let mut moving = showing(moving, &["film.avi"]);
     moving.state = TransferState::Sending;
     moving.finished_at = None;
     moving.done_bytes = (moving.total_bytes as f64 * part) as u64;
@@ -736,7 +790,7 @@ fn sending(part: f64) -> Transfer {
 }
 
 fn sent() -> Vec<Transfer> {
-    let mut preparing = outgoing(
+    let preparing = outgoing(
         31,
         4,
         Some("All of Saturday"),
@@ -746,6 +800,7 @@ fn sent() -> Vec<Transfer> {
             ("IMG_2043.HEIC", 1_900_000),
         ],
     );
+    let mut preparing = showing(preparing, &["harbor.jpg", "city.jpg", "meadow.jpg"]);
     preparing.state = TransferState::Sending;
     preparing.finished_at = None;
     preparing.done_bytes = 0;
@@ -769,12 +824,15 @@ fn sent() -> Vec<Transfer> {
         &[("pancakes.jpg", 3_250_000), ("recipe.pdf", 246_000)],
     );
     delivered.tags = vec!["recipes".into(), "sunday".into()];
+    let delivered = showing(delivered, &["pancakes.jpg"]);
+    let photo = outgoing(36, 95_000, None, &[("ridge.jpg", 2_700_000)]);
     // Listed by age, so the page has to bring what's under way to the top.
     vec![
         preparing,
         sending(0.64),
         delivered,
         outgoing(35, 90_000, Some("https://example.com/blueberries"), &[]),
+        showing(photo, &["ridge.jpg"]),
         waiting,
         stuck,
     ]
@@ -800,19 +858,89 @@ fn not_delivered() -> Vec<Transfer> {
     ]
 }
 
-fn ready() -> Snapshot {
-    let mut failed = transfer(14, 30 * 3600, None, &[("tax-2025.zip", 48_000_000)]);
+fn received() -> Vec<Transfer> {
+    const DAY: i64 = 24 * 3600;
+    let from_laptop = |mut transfer: Transfer| {
+        transfer.peer = id(LAPTOP);
+        transfer.peer_name = "Kitchen laptop".into();
+        transfer
+    };
+    let mut failed = transfer(14, 2 * DAY + 1200, None, &[("tax-2025.zip", 48_000_000)]);
     failed.state = TransferState::Failed;
     failed.reason = Some("digest_mismatch".into());
-    let mut from_laptop = transfer(
-        13,
-        27 * 3600,
-        Some(
-            "Shopping for the weekend:\n- flour\n- eggs\n- milk\n- blueberries\n- maple syrup\n- butter\n- lemons\n- coffee",
+    let shopping = "Shopping for the weekend:\n- flour\n- eggs\n- milk\n- blueberries\n- maple syrup\n- butter\n- lemons\n- coffee";
+    let papers = [
+        ("Slides final.pptx", 34_000_000),
+        ("Notes.docx", 61_000),
+        ("Numbers.xlsx", 90_000),
+    ];
+    vec![
+        photos(
+            40,
+            90,
+            16,
+            &["ridge.jpg", "beach.jpg", "sunset.jpg", "meadow.jpg"],
         ),
-        &[],
-    );
-    from_laptop.peer_name = "Kitchen laptop".into();
+        showing(
+            transfer(
+                10,
+                1300,
+                Some("The pancakes from Sunday, and how they turned out"),
+                &[("pancakes.jpg", 3_250_000), ("recipe.pdf", 246_000)],
+            ),
+            &["pancakes.jpg"],
+        ),
+        transfer(
+            11,
+            1500,
+            Some("https://example.com/blueberry-pancakes"),
+            &[],
+        ),
+        transfer(12, 1900, Some("Wi-Fi for guests: blue-harbor-42"), &[]),
+        showing(
+            transfer(41, 2400, None, &[("beach-day.mov", 184_000_000)]),
+            &["film.avi"],
+        ),
+        from_laptop(transfer(42, 2500, None, &[("budget 2027.xlsx", 88_000)])),
+        from_laptop(transfer(13, DAY, Some(shopping), &[])),
+        showing(
+            transfer(43, DAY + 200, None, &[("IMG_1987.HEIC", 2_900_000)]),
+            &["sunset.jpg"],
+        ),
+        photos(44, DAY + 900, 2, &["night.jpg", "flowers.jpg"]),
+        from_laptop(transfer(
+            45,
+            DAY + 1000,
+            None,
+            &[("Lease signed.pdf", 2_100_000)],
+        )),
+        photos(
+            46,
+            2 * DAY,
+            3,
+            &["morning.jpg", "umbrella.jpg", "valley.jpg"],
+        ),
+        failed,
+        showing(
+            transfer(47, 3 * DAY, None, &[("IMG_1850.HEIC", 3_100_000)]),
+            &["deleted since.jpg"],
+        ),
+        transfer(48, 3 * DAY + 300, None, &[("Voice memo.m4a", 6_300_000)]),
+        from_laptop(transfer(
+            49,
+            3 * DAY + 600,
+            None,
+            &[("holiday-photo.jpg.exe", 740_000)],
+        )),
+        from_laptop(transfer(50, 3 * DAY + 900, None, &papers)),
+        showing(
+            transfer(51, 400 * DAY, None, &[("IMG_0007.HEIC", 1_900_000)]),
+            &["panorama.jpg"],
+        ),
+    ]
+}
+
+fn ready() -> Snapshot {
     Snapshot {
         account: Account::Ready(signed_in()),
         connection: Connection::Online,
@@ -822,23 +950,7 @@ fn ready() -> Snapshot {
             device(LAPTOP, "Kitchen laptop", "desktop", "windows"),
             device(TABLET, "Tablet", "web", "android"),
         ],
-        transfers: vec![
-            transfer(
-                10,
-                90,
-                Some("The pancakes from Sunday, and how they turned out"),
-                &[("pancakes.jpg", 3_250_000), ("recipe.pdf", 246_000)],
-            ),
-            transfer(
-                11,
-                1500,
-                Some("https://example.com/blueberry-pancakes"),
-                &[],
-            ),
-            transfer(12, 5400, Some("Wi-Fi for guests: blue-harbor-42"), &[]),
-            from_laptop,
-            failed,
-        ],
+        transfers: received(),
         sending: Sending {
             has_defaults: true,
             can_keep_received: true,
