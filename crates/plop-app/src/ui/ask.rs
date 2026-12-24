@@ -1,5 +1,5 @@
-//! Questions in front of everything else: renaming or removing a device, signing out, a new
-//! password, and ending Plop while something is arriving.
+//! Questions in front of everything else: about devices, the library, tags and the account, and
+//! ending Plop while something is arriving.
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -10,7 +10,7 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::radio::RadioGroup;
 use gpui_component::{FocusableExt as _, WindowExt as _, h_flex, v_flex};
-use plop_core::{Command, Private, Problem, ProblemKind};
+use plop_core::{Command, Private, Problem, ProblemKind, TagChange};
 
 use super::scroll::{reach, scroll};
 use super::widgets::{
@@ -19,7 +19,7 @@ use super::widgets::{
 use crate::app::{Asking, Plop};
 use crate::present::{self, Tone};
 use crate::removal::{Choice, Inboxes, Removal};
-use crate::text::plain;
+use crate::text::{count, keeps_words, plain, shorten};
 use crate::theme::{Colors as _, color};
 
 /// Enter presses the button that has the focus, instead of closing the question.
@@ -31,7 +31,7 @@ pub struct Ask {
     plop: Entity<Plop>,
     password: Entity<InputState>,
     again: Entity<InputState>,
-    /// A device's name.
+    /// A device's or a tag's name.
     name: Entity<InputState>,
     busy: bool,
     error: Option<String>,
@@ -43,7 +43,9 @@ impl Ask {
         let ask = cx.new(|cx| Self::new(plop.clone(), window, cx));
         let first = match plop.read(cx).asking {
             Some(Asking::ChangePassword) => Some(&ask.read(cx).password),
-            Some(Asking::Rename(_)) => Some(&ask.read(cx).name),
+            Some(Asking::Rename(_) | Asking::NewTag | Asking::RenameTag(_)) => {
+                Some(&ask.read(cx).name)
+            }
             _ => None,
         };
         if let Some(field) = first {
@@ -72,6 +74,10 @@ impl Ask {
                 let device = s.devices.iter().find(|d| d.id == *id);
                 device.map(|d| plain(&d.name)).unwrap_or_default()
             }
+            (Some(Asking::RenameTag(id)), _) => {
+                let tag = plop.read(cx).tag(id);
+                tag.map(|tag| plain(&tag.name)).unwrap_or_default()
+            }
             _ => String::new(),
         };
         let name = cx.new(|cx| InputState::new(window, cx).default_value(name));
@@ -84,7 +90,11 @@ impl Ask {
                     return;
                 }
                 if field == this.name {
-                    this.rename(cx);
+                    match this.plop.read(cx).asking {
+                        Some(Asking::NewTag) => this.make_tag(cx),
+                        Some(Asking::RenameTag(_)) => this.rename_tag(cx),
+                        _ => this.rename(cx),
+                    }
                 } else {
                     this.change_password(cx);
                 }
@@ -124,9 +134,11 @@ impl Ask {
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match answer {
-                    Ok(_) => {
-                        this.plop
-                            .update(cx, |plop, cx| plop.tell(Tone::Good, done, cx));
+                    Ok(reply) => {
+                        this.plop.update(cx, |plop, cx| {
+                            plop.tell(Tone::Good, done, cx);
+                            plop.tell_left_alone(&reply, cx);
+                        });
                         this.close(cx);
                     }
                     Err(problem) => {
@@ -177,6 +189,146 @@ impl Ask {
             |_, _, _| {},
             cx,
         );
+    }
+
+    fn typed_name(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let name = self.name.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.error = Some("Type a name.".into());
+            cx.notify();
+            return None;
+        }
+        Some(name)
+    }
+
+    fn make_tag(&mut self, cx: &mut Context<Self>) {
+        let Some(name) = self.typed_name(cx) else {
+            return;
+        };
+        let known = self.plop.read(cx).tags.iter();
+        let is_known = known
+            .map(|tag| tag.name.to_lowercase())
+            .any(|known| known == name.to_lowercase());
+        if is_known {
+            self.error = Some("There's a tag with that name already.".into());
+            cx.notify();
+            return;
+        }
+        let command = Command::CreateTag { name, color: None };
+        self.run(command, "The tag was made.", |_, _, _| {}, cx);
+    }
+
+    fn rename_tag(&mut self, cx: &mut Context<Self>) {
+        let Some(Asking::RenameTag(tag)) = self.plop.read(cx).asking else {
+            return;
+        };
+        let Some(name) = self.typed_name(cx) else {
+            return;
+        };
+        let command = Command::ChangeTag {
+            tag,
+            change: TagChange::Name(name),
+        };
+        let failed = move |this: &mut Self, problem: Problem, cx: &mut Context<Self>| {
+            if let ProblemKind::TagExists(into) = problem.kind {
+                this.error = None;
+                let merging = Asking::MergeTag { tag, into };
+                this.plop.update(cx, |plop, cx| plop.ask(Some(merging), cx));
+            }
+        };
+        self.run(command, "The tag has a new name.", failed, cx);
+    }
+
+    /// Runs what was asked about, when that's all there is to it.
+    fn go_ahead(&mut self, cx: &mut Context<Self>) {
+        let (command, done) = match &self.plop.read(cx).asking {
+            Some(Asking::Forget(items)) => {
+                let items = items.clone();
+                (Command::Forget { items }, "It's off the list.")
+            }
+            Some(Asking::DeleteFiles(items)) => {
+                let items = items.clone();
+                let done = "The files are in the Recycle Bin.";
+                (Command::DeleteFiles { items }, done)
+            }
+            Some(Asking::Keeps(days)) => {
+                let days = Some(*days);
+                let done = "Plop keeps the list for that long from now on.";
+                (Command::SetLibraryKeeps { days }, done)
+            }
+            Some(Asking::MergeTag { tag, into }) => {
+                let (tag, into) = (*tag, *into);
+                (Command::MergeTags { tag, into }, "The tags are one now.")
+            }
+            Some(Asking::DeleteTag(tag)) => {
+                (Command::DeleteTag { tag: *tag }, "The tag was deleted.")
+            }
+            _ => return,
+        };
+        self.run(command, done, |_, _, _| {}, cx);
+    }
+
+    /// The question about the library or a tag: its title, what happens, and the word to agree.
+    fn about_things(&self, cx: &App) -> Option<(String, String, &'static str)> {
+        let plop = self.plop.read(cx);
+        let tag = |id| {
+            let tag = plop.tag(id);
+            let name = tag.map_or("a tag".to_owned(), |tag| {
+                format!("“{}”", shorten(&plain(&tag.name), present::SHORT_NAME))
+            });
+            (name, tag.map_or(0, |tag| tag.count as usize))
+        };
+        Some(match plop.asking.as_ref()? {
+            Asking::Forget(items) => (
+                match items.len() {
+                    1 => "Remove this from the list?".to_owned(),
+                    many => format!("Remove {many} things from the list?"),
+                },
+                match items.len() {
+                    1 => "Its files stay where they are, but a message is gone for good. Nothing changes on your other devices.",
+                    _ => "Files stay where they are, but messages are gone for good. Nothing changes on your other devices.",
+                }
+                .to_owned(),
+                "Remove",
+            ),
+            Asking::DeleteFiles(items) => (
+                match items.len() {
+                    1 => "Delete the files of this?".to_owned(),
+                    many => format!("Delete the files of {many} things?"),
+                },
+                "Every file that arrived with it goes to the Recycle Bin, where you can still get it back. It also leaves the list, and a message is gone for good.".to_owned(),
+                "Delete files",
+            ),
+            Asking::Keeps(days) => (
+                format!("Keep the list for {}?", keeps_words(*days)),
+                "Plop forgets everything older, now and from then on, in Received and in Sent. Forgotten messages are gone for good. Files stay where they are, and favorites stay in the list.".to_owned(),
+                "Forget older things",
+            ),
+            Asking::MergeTag { tag: old, into } => {
+                let ((old, _), (into, _)) = (tag(old), tag(into));
+                (
+                    format!("Merge {old} into {into}?"),
+                    format!("Everything tagged {old} gets the tag {into} instead, on all your devices. This can't be undone."),
+                    "Merge",
+                )
+            }
+            Asking::DeleteTag(id) => {
+                let (name, things) = tag(id);
+                let things = match things {
+                    0 => "It isn't on anything on this PC.".to_owned(),
+                    things => format!(
+                        "It comes off {}. Nothing else about that changes.",
+                        count(things, "thing", "things")
+                    ),
+                };
+                (
+                    format!("Delete the tag {name}?"),
+                    format!("{things} It's deleted on all your devices. This can't be undone."),
+                    "Delete tag",
+                )
+            }
+            _ => return None,
+        })
     }
 
     fn remove(&mut self, cx: &mut Context<Self>) {
@@ -409,6 +561,14 @@ impl Render for Ask {
         if let Some(removal) = removal {
             return self.removal(&removal, window, cx);
         }
+        if let Some((title, words, go)) = self.about_things(cx) {
+            return v_flex()
+                .gap(px(16.))
+                .child(big(title, 21.))
+                .child(div().line_height(px(22.)).child(words))
+                .child(self.buttons("Cancel", go, Self::go_ahead, cx))
+                .into_any_element();
+        }
         match &self.plop.read(cx).asking {
             Some(Asking::Quit) => question(
                 "Something is still on its way",
@@ -467,7 +627,21 @@ impl Render for Ask {
             .child(field("Name", &self.name, false, cx))
             .child(self.buttons("Cancel", "Rename", Self::rename, cx))
             .into_any_element(),
-            Some(Asking::Remove(_)) | None => div().into_any_element(),
+            Some(Asking::NewTag) => question(
+                "New tag",
+                "Tags are the same on all your devices.",
+            )
+            .child(field("Name", &self.name, false, cx))
+            .child(self.buttons("Cancel", "Make tag", Self::make_tag, cx))
+            .into_any_element(),
+            Some(Asking::RenameTag(_)) => question(
+                "Rename this tag",
+                "All your devices show the new name.",
+            )
+            .child(field("Name", &self.name, false, cx))
+            .child(self.buttons("Cancel", "Rename", Self::rename_tag, cx))
+            .into_any_element(),
+            _ => div().into_any_element(),
         }
         .into_any_element()
     }

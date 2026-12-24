@@ -1,9 +1,15 @@
-//! What the library shows of a transfer: the picture on its tile and the words below it.
+//! What the library shows of something: the picture on its tile and the words below it.
+
+pub mod catalog;
+pub mod filter;
 
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use plop_core::{Direction, Id, Transfer, TransferFile, TransferState};
+use plop_core::{
+    Direction, ITEM_TEXT, Id, Item, ItemDetails, ItemFile, Kind, Tag, TagColor, Transfer,
+    TransferFile, TransferState,
+};
 
 use crate::present::{Card, Tone};
 use crate::text::{self, plain, shorten, show};
@@ -19,33 +25,110 @@ const FEW_WORDS: usize = 48;
 /// Characters of a message as a title, more than a line has room for.
 const TITLE: usize = 120;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Kind {
-    Image,
-    Video,
-    Audio,
-    Document,
-    Archive,
-    Program,
-    Other,
-}
-
-pub fn kind(name: &str) -> Kind {
+/// What a file is that isn't in the library yet. The engine knows the others better.
+fn kind(name: &str) -> Kind {
     match ending(name).as_str() {
         "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "gif" | "avif" | "dng" | "bmp"
-        | "tif" | "tiff" | "jxl" | "svg" => Kind::Image,
+        | "tif" | "tiff" => Kind::Image,
         "mp4" | "mov" | "m4v" | "mkv" | "webm" | "avi" | "wmv" | "3gp" | "mts" => Kind::Video,
-        "mp3" | "m4a" | "aac" | "wav" | "flac" | "ogg" | "opus" | "wma" => Kind::Audio,
-        "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp"
-        | "rtf" | "txt" | "md" | "csv" => Kind::Document,
-        "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" => Kind::Archive,
-        "exe" | "msi" | "msix" | "bat" | "cmd" | "com" | "scr" | "ps1" | "vbs" | "js" | "jar"
-        | "lnk" | "reg" | "hta" | "appx" | "url" => Kind::Program,
         _ => Kind::Other,
     }
 }
 
-/// One of a transfer's files, as a tile needs it.
+/// The better a kind is to look at, the lower.
+fn rank(kind: Kind) -> usize {
+    let best = [Kind::Image, Kind::Video, Kind::Audio, Kind::Document];
+    best.iter().position(|k| *k == kind).unwrap_or(best.len())
+}
+
+/// Something still on its way, as if it were in the library.
+pub fn item_of(transfer: &Transfer) -> Item {
+    let files = details_files(transfer);
+    let mut kinds: Vec<Kind> = Vec::new();
+    for file in &files {
+        if !kinds.contains(&file.kind) {
+            kinds.push(file.kind);
+        }
+    }
+    let text = transfer.text.as_deref().unwrap_or_default();
+    Item {
+        id: transfer.id,
+        direction: transfer.direction,
+        peer: transfer.peer,
+        peer_name: transfer.peer_name.clone(),
+        state: transfer.state,
+        reason: transfer.reason.clone(),
+        at: transfer.added_at,
+        text: Some(text.chars().take(ITEM_TEXT).collect()).filter(|t: &String| !t.is_empty()),
+        text_is_cut: text.chars().nth(ITEM_TEXT).is_some(),
+        links: plop_core::links(text, 1),
+        file_count: files.len() as u32,
+        files,
+        total_bytes: transfer.total_bytes,
+        kinds,
+        tags: vec![],
+        favorite: false,
+        read: true,
+        folder: transfer.folder.clone(),
+    }
+}
+
+fn details_files(transfer: &Transfer) -> Vec<ItemFile> {
+    let files = transfer.files.iter().enumerate();
+    files
+        .map(|(at, file)| ItemFile {
+            position: at as u32,
+            name: file.name.clone(),
+            size: file.size,
+            kind: kind(&file.name),
+            // What was sent is the person's own, but what's arriving isn't checked yet.
+            may_open: transfer.direction == Direction::Outgoing
+                && file.path.as_deref().is_some_and(plop_core::may_open),
+            path: file.path.clone(),
+        })
+        .collect()
+}
+
+pub fn details_of(transfer: &Transfer) -> ItemDetails {
+    let item = item_of(transfer);
+    ItemDetails {
+        text: transfer.text.clone(),
+        files: item.files.clone(),
+        history: vec![],
+        item,
+    }
+}
+
+/// Something in the library as the transfer it was.
+pub fn transfer_of(item: &Item, text: Option<&String>, files: &[ItemFile]) -> Transfer {
+    Transfer {
+        id: item.id,
+        direction: item.direction,
+        peer: item.peer,
+        peer_name: item.peer_name.clone(),
+        state: item.state,
+        reason: item.reason.clone(),
+        trouble: None,
+        text: text.cloned(),
+        tags: vec![],
+        files: files
+            .iter()
+            .map(|file| TransferFile {
+                name: file.name.clone(),
+                size: file.size,
+                path: file.path.clone(),
+            })
+            .collect(),
+        total_bytes: item.total_bytes,
+        done_bytes: item.total_bytes,
+        folder: item.folder.clone(),
+        added_at: item.at,
+        finished_at: Some(item.at),
+        expires_at: None,
+    }
+}
+
+/// One of an item's files, as a tile needs it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Shot {
     pub file: File,
@@ -82,7 +165,14 @@ fn page(link: &str) -> &str {
     }
 }
 
-/// A transfer as the library shows it.
+/// A tag as it's shown. Its color never stands alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagLook {
+    pub name: String,
+    pub color: Option<TagColor>,
+}
+
+/// Something sent or received, as the library shows it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Thing {
     pub id: Id,
@@ -99,59 +189,93 @@ pub struct Thing {
     pub state: Option<(Tone, String)>,
     pub why: Option<String>,
     pub progress: Option<f32>,
+    pub is_favorite: bool,
+    pub is_unread: bool,
+    pub tags: Vec<TagLook>,
     /// What a screen reader says for all of it.
     pub spoken: String,
 }
 
-pub fn thing(transfer: &Transfer, card: Card, now: i64, zone: &TimeZone) -> Thing {
-    let face = face(transfer);
-    let words = transfer.text.as_deref().map(str::trim).unwrap_or_default();
+pub fn thing(item: &Item, card: Card, all_tags: &[Tag], now: i64, zone: &TimeZone) -> Thing {
+    let face = face(item);
+    let words = item.text.as_deref().map(str::trim).unwrap_or_default();
     let words = plain(&shorten(words, TITLE));
     let (title, title_alone) = match &face {
         Face::Words { .. } => ("Message".to_owned(), words),
         Face::Link { site, .. } => ("Link".to_owned(), site.clone()),
         Face::Files { .. } => {
             let title = match words.is_empty() {
-                true => files_title(&transfer.files),
+                true => files_title(item),
                 false => words,
             };
             (title.clone(), title)
         }
     };
-    let is_plain =
-        transfer.direction == Direction::Incoming && transfer.state == TransferState::Delivered;
-    let kind = match (&face, &transfer.files[..]) {
+    let is_plain = item.direction == Direction::Incoming && item.state == TransferState::Delivered;
+    let kind = match (&face, item.file_count) {
         (Face::Words { .. }, _) => "Message",
         (Face::Link { .. }, _) => "Link",
-        (Face::Files { .. }, [_]) => "File",
+        (Face::Files { .. }, 1) => "File",
         (Face::Files { .. }, _) => "Files",
     };
+    let tags: Vec<TagLook> = tag_looks(&item.tags, all_tags);
     let state = (!is_plain).then(|| card.state.clone());
     let spoken = [
         Some(format!("{kind}: {title_alone}")),
         Some(card.peer.clone()),
-        Some(text::when_in_sentence(transfer.added_at, now, zone)),
+        Some(text::when_in_sentence(item.at, now, zone)),
+        (!item.read).then(|| "new".to_owned()),
+        item.favorite.then(|| "favorite".to_owned()),
         state.as_ref().map(|(_, words)| words.clone()),
         card.why.clone(),
+        (!tags.is_empty()).then(|| {
+            let names: Vec<&str> = tags.iter().map(|tag| tag.name.as_str()).collect();
+            format!("tagged {}", names.join(", "))
+        }),
     ];
     Thing {
-        id: transfer.id,
+        id: item.id,
         title,
         title_alone,
         peer: card.peer,
-        time: time(transfer.added_at, zone),
-        size: (!transfer.files.is_empty()).then(|| text::size(transfer.total_bytes)),
+        time: time(item.at, zone),
+        size: (item.file_count > 0).then(|| text::size(item.total_bytes)),
         state,
         why: card.why,
         progress: card.progress,
+        is_favorite: item.favorite,
+        is_unread: !item.read,
         spoken: spoken.into_iter().flatten().collect::<Vec<_>>().join(", "),
+        tags,
         face,
     }
 }
 
-fn face(transfer: &Transfer) -> Face {
-    if transfer.files.is_empty() {
-        let text = transfer.text.as_deref().unwrap_or_default().trim();
+pub fn tag_looks(tags: &[Id], all: &[Tag]) -> Vec<TagLook> {
+    let found = tags
+        .iter()
+        .filter_map(|id| all.iter().find(|t| t.id == *id));
+    found
+        .map(|tag| TagLook {
+            name: plain(&tag.name),
+            color: tag.color,
+        })
+        .collect()
+}
+
+pub fn shot(file: &ItemFile) -> Shot {
+    Shot {
+        kind: file.kind,
+        file: File {
+            path: file.path.clone(),
+            ending: ending(&file.name),
+        },
+    }
+}
+
+fn face(item: &Item) -> Face {
+    if item.file_count == 0 {
+        let text = item.text.as_deref().unwrap_or_default().trim();
         let shown = show(text, WORDS.0, WORDS.1);
         return match &shown.links[..] {
             [link] if link == text => Face::Link {
@@ -165,21 +289,11 @@ fn face(transfer: &Transfer) -> Face {
             },
         };
     }
-    let mut shots: Vec<Shot> = transfer
-        .files
-        .iter()
-        .map(|file| Shot {
-            kind: kind(&file.name),
-            file: File {
-                path: file.path.clone(),
-                ending: ending(&file.name),
-            },
-        })
-        .collect();
-    let more = shots.len().saturating_sub(MOST_PICTURES);
+    let mut shots: Vec<Shot> = item.files.iter().map(shot).collect();
     // Keeps the order of those that are equally good.
-    shots.sort_by_key(|shot| shot.kind);
+    shots.sort_by_key(|shot| rank(shot.kind));
     shots.truncate(MOST_PICTURES);
+    let more = (item.file_count as usize).saturating_sub(shots.len());
     Face::Files { shots, more }
 }
 
@@ -193,15 +307,18 @@ fn site(link: &str) -> &str {
 }
 
 /// What several files are called together, never only how many there are.
-fn files_title(files: &[TransferFile]) -> String {
-    let all = |wanted: Kind| files.iter().all(|file| kind(&file.name) == wanted);
-    let many = files.len();
-    let best = files.iter().min_by_key(|file| kind(&file.name));
+fn files_title(item: &Item) -> String {
+    let only = |wanted: Kind| {
+        let is_other = |kind: &Kind| ![wanted, Kind::Text, Kind::Link].contains(kind);
+        !item.kinds.iter().any(is_other)
+    };
+    let many = item.file_count;
+    let best = item.files.iter().min_by_key(|file| rank(file.kind));
     let best = best.map(|file| plain(&file.name)).unwrap_or_default();
     match many {
         0 | 1 => best,
-        _ if all(Kind::Image) => format!("{many} photos"),
-        _ if all(Kind::Video) => format!("{many} videos"),
+        _ if only(Kind::Image) => format!("{many} photos"),
+        _ if only(Kind::Video) => format!("{many} videos"),
         _ => format!("{best} and {} more", many - 1),
     }
 }
@@ -237,46 +354,8 @@ pub struct Group {
     pub count: usize,
 }
 
-/// The transfers of a page as they're listed, as places in `transfers`: first what's under way,
-/// then each day's, newest first.
-pub fn arrange(
-    transfers: &[Transfer],
-    direction: Direction,
-    now: i64,
-    zone: &TimeZone,
-) -> (Vec<usize>, Vec<Group>) {
-    let listed = (0..transfers.len()).filter(|at| transfers[*at].direction == direction);
-    let (mut order, mut over): (Vec<usize>, Vec<usize>) =
-        listed.partition(|at| !transfers[*at].state.is_finished());
-    over.sort_by_key(|at| std::cmp::Reverse(transfers[*at].added_at));
-    let mut groups = Vec::new();
-    if !order.is_empty() {
-        groups.push(Group {
-            title: "On the way".to_owned(),
-            count: order.len(),
-        });
-    }
-    let day = |at| {
-        let time = Timestamp::from_second(at).unwrap_or_default();
-        time.to_zoned_datetime(zone.clone()).date()
-    };
-    let today = day(now);
-    let mut before = None;
-    for at in over {
-        let day = day(transfers[at].added_at);
-        if before.replace(day) != Some(day) {
-            let title = day_title(day, today);
-            groups.push(Group { title, count: 0 });
-        }
-        if let Some(group) = groups.last_mut() {
-            group.count += 1;
-        }
-        order.push(at);
-    }
-    (order, groups)
-}
-
-fn day_title(day: Date, today: Date) -> String {
+/// What a day is called.
+pub fn day_title(day: Date, today: Date) -> String {
     if day == today {
         "Today".to_owned()
     } else if today.yesterday().is_ok_and(|yesterday| yesterday == day) {
@@ -292,12 +371,12 @@ fn day_title(day: Date, today: Date) -> String {
 mod tests {
     use super::*;
     use crate::present::received_card;
-    use crate::present::tests::{arrived, id};
+    use crate::present::tests::arrived;
 
     fn shown(text: Option<&str>, files: &[&str]) -> Thing {
         let transfer = arrived(1, text, files);
         let card = received_card(&transfer, false);
-        thing(&transfer, card, 2, &TimeZone::UTC)
+        thing(&item_of(&transfer), card, &[], 2, &TimeZone::UTC)
     }
 
     #[test]
@@ -337,8 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn a_disguised_program_is_one_and_shows_its_ending() {
-        assert_eq!(kind("photo.jpg.exe"), Kind::Program);
+    fn an_ending_stays_in_sight() {
         assert_eq!(split_ending("photo.jpg.exe"), ("photo.jpg", ".exe"));
         assert_eq!(split_ending("2 photos"), ("2 photos", ""));
         assert_eq!(split_ending("a.pdf and 2 more"), ("a.pdf", " and 2 more"));
@@ -347,46 +425,38 @@ mod tests {
     }
 
     #[test]
-    fn days_follow_what_is_under_way() {
-        let at = |text: &str| text.parse::<Timestamp>().unwrap().as_second();
-        let now = at("2026-12-22T18:30:00Z");
-        let zone = TimeZone::fixed(jiff::tz::offset(-6));
-        let times = [
-            "2026-12-22T17:00:00Z",
-            // Still yesterday at UTC-6.
-            "2026-12-22T05:59:00Z",
-            "2026-12-21T18:00:00Z",
-            "2026-12-05T18:00:00Z",
-            "2025-12-05T18:00:00Z",
-        ];
-        let mut transfers: Vec<Transfer> = (1..)
-            .zip(times)
-            .map(|(number, time)| {
-                let mut transfer = arrived(number, Some("hi"), &[]);
-                transfer.added_at = at(time);
-                transfer
-            })
-            .collect();
-        transfers.push(arrived(9, None, &["a.jpg"]));
-        transfers[5].state = TransferState::Receiving;
-        let (order, groups) = arrange(&transfers, Direction::Incoming, now, &zone);
-        assert_eq!(transfers[order[0]].id, id(9));
-        assert_eq!(order, [5, 0, 1, 2, 3, 4]);
-        let titles: Vec<_> = groups.iter().map(|g| (&g.title[..], g.count)).collect();
-        assert_eq!(
-            titles,
-            [
-                ("On the way", 1),
-                ("Today", 1),
-                ("Yesterday", 2),
-                ("Saturday, 5 December", 1),
-                ("5 December 2025", 1),
-            ]
-        );
-        assert!(
-            arrange(&transfers, Direction::Outgoing, now, &zone)
-                .0
-                .is_empty()
-        );
+    fn many_files_are_counted_though_only_a_few_are_known() {
+        let files: Vec<String> = (0..60).map(|n| format!("{n}.jpg")).collect();
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let transfer = arrived(1, None, &files);
+        let mut item = item_of(&transfer);
+        item.files.truncate(4);
+        let title = |item: &Item| {
+            let thing = thing(
+                item,
+                received_card(&transfer, false),
+                &[],
+                2,
+                &TimeZone::UTC,
+            );
+            let Face::Files { shots, more } = &thing.face else {
+                panic!("{thing:?}");
+            };
+            assert_eq!((shots.len(), *more), (4, 56));
+            thing.title
+        };
+        assert_eq!(title(&item), "60 photos");
+        // A document that isn't among the first four.
+        item.kinds.push(Kind::Document);
+        assert_eq!(title(&item), "0.jpg and 59 more");
+    }
+
+    #[test]
+    fn days_have_the_names_people_use() {
+        let title = |day: &str| day_title(day.parse().unwrap(), "2026-12-22".parse().unwrap());
+        assert_eq!(title("2026-12-22"), "Today");
+        assert_eq!(title("2026-12-21"), "Yesterday");
+        assert_eq!(title("2026-12-05"), "Saturday, 5 December");
+        assert_eq!(title("2025-12-05"), "5 December 2025");
     }
 }

@@ -22,6 +22,8 @@ pub enum View {
     #[default]
     Tiles,
     List,
+    /// Photos and videos only.
+    Gallery,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

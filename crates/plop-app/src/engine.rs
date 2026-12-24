@@ -7,7 +7,10 @@ use std::time::Duration;
 use futures::FutureExt as _;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use futures::future::BoxFuture;
-use plop_core::{Command, Event, Options, Problem, ProblemKind, Reply, WindowsSecrets};
+use plop_core::{
+    Choices, Command, Cursor, Day, Event, Id, ItemDetails, MissingFile, Options, Page, Problem,
+    ProblemKind, Query, Reply, Tag, WindowsSecrets,
+};
 use tokio::runtime::Runtime;
 
 use crate::profile::Profile;
@@ -15,16 +18,55 @@ use crate::profile::Profile;
 /// The engine loses nothing when it's cut off, so quitting doesn't wait long for it.
 const LAST_WORDS: Duration = Duration::from_secs(2);
 
-pub type Answer = BoxFuture<'static, Result<Reply, Problem>>;
+pub type Answer = Found<Reply>;
+pub type Found<T> = BoxFuture<'static, Result<T, Problem>>;
 pub type Events = UnboundedReceiver<Event>;
 
 pub trait Engine {
     /// Carries out a command, even if nobody waits for the answer.
     fn run(&self, command: Command) -> Answer;
 
+    // The library. Each reads away from the window's thread.
+
+    fn page(&self, _: Query, _: Option<Cursor>, _most: usize) -> Found<Page> {
+        nothing()
+    }
+
+    fn days(&self, _: Query) -> Found<Vec<Day>> {
+        nothing()
+    }
+
+    fn choices(&self) -> Found<Choices> {
+        nothing()
+    }
+
+    fn item(&self, _: Id) -> Found<Option<ItemDetails>> {
+        nothing()
+    }
+
+    fn missing_files(&self, _: Vec<Id>) -> Found<Vec<MissingFile>> {
+        nothing()
+    }
+
+    fn tags(&self) -> Found<Vec<Tag>> {
+        nothing()
+    }
+
+    fn quick_tags(&self) -> Found<Vec<Tag>> {
+        nothing()
+    }
+
+    fn suggest_tags(&self, _typed: String) -> Found<Vec<Tag>> {
+        nothing()
+    }
+
     /// Makes the demo show something else.
     #[cfg(debug_assertions)]
     fn show(&self, _: plop_core::Snapshot) {}
+}
+
+fn nothing<T: Default + Send + 'static>() -> Found<T> {
+    async { Ok(T::default()) }.boxed()
 }
 
 struct Live {
@@ -90,13 +132,55 @@ pub fn remove_for_good(profile: &Profile) {
     }
 }
 
-impl Engine for Live {
-    fn run(&self, command: Command) -> Answer {
+impl Live {
+    fn ask<T, F>(&self, ask: impl FnOnce(Arc<plop_core::Engine>) -> F) -> Found<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, Problem>> + Send + 'static,
+    {
         let (Some(engine), Some(runtime)) = (self.engine.clone(), &self.runtime) else {
             return async { Err(closing()) }.boxed();
         };
-        let running = runtime.spawn(async move { engine.run(command).await });
+        let running = runtime.spawn(ask(engine));
         async move { running.await.unwrap_or_else(|_| Err(closing())) }.boxed()
+    }
+}
+
+impl Engine for Live {
+    fn run(&self, command: Command) -> Answer {
+        self.ask(|engine| async move { engine.run(command).await })
+    }
+
+    fn page(&self, query: Query, after: Option<Cursor>, most: usize) -> Found<Page> {
+        self.ask(move |engine| async move { engine.library(query, after, most).await })
+    }
+
+    fn days(&self, query: Query) -> Found<Vec<Day>> {
+        self.ask(|engine| async move { engine.library_days(query).await })
+    }
+
+    fn choices(&self) -> Found<Choices> {
+        self.ask(|engine| async move { engine.library_choices().await })
+    }
+
+    fn item(&self, id: Id) -> Found<Option<ItemDetails>> {
+        self.ask(move |engine| async move { engine.item(id).await })
+    }
+
+    fn missing_files(&self, items: Vec<Id>) -> Found<Vec<MissingFile>> {
+        self.ask(|engine| async move { engine.look_for_files(items).await })
+    }
+
+    fn tags(&self) -> Found<Vec<Tag>> {
+        self.ask(|engine| async move { engine.tags().await })
+    }
+
+    fn quick_tags(&self) -> Found<Vec<Tag>> {
+        self.ask(|engine| async move { engine.quick_tags().await })
+    }
+
+    fn suggest_tags(&self, typed: String) -> Found<Vec<Tag>> {
+        self.ask(|engine| async move { engine.suggest_tags(typed).await })
     }
 }
 

@@ -6,13 +6,21 @@ use std::ops::Range;
 use crate::library::Group;
 use crate::preferences::View;
 
-/// Space between tiles, and around the page.
-pub const GAP: f32 = 16.;
+/// How wide a tile is at least, in a narrow window and in a wide one. Changing this changes how
+/// large everything in the library is.
+const LEAST_TILE: (f32, f32) = (156., 196.);
+/// The same for the gallery.
+const LEAST_PICTURE: (f32, f32) = (140., 190.);
+/// Between tiles, and between the pictures of the gallery.
+const GAP: f32 = 16.;
+const SEAM: f32 = 4.;
+/// Around the page.
 pub const MARGIN: f32 = 32.;
-const TITLE: f32 = 44.;
+/// The day above its things.
+pub const TITLE: f32 = 44.;
 const AFTER_GROUP: f32 = 12.;
 /// The words below the picture.
-pub const CAPTION: f32 = 62.;
+const CAPTION: f32 = 62.;
 const LIST_ROW: f32 = 64.;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,28 +66,46 @@ pub struct Shelf {
     pub columns: usize,
     /// How wide each thing is.
     pub width: f32,
+    /// Between things beside each other.
+    pub gap: f32,
+    pub margin: f32,
+    /// How much larger than usual the text is.
+    pub scale: f32,
     count: usize,
 }
 
 impl Shelf {
-    pub fn new(groups: &[Group], view: View, full_width: f32) -> Self {
+    pub fn new(groups: &[Group], view: View, full_width: f32, scale: f32) -> Self {
         let width = (full_width - 2. * MARGIN).max(1.);
+        // As many as fit beside each other, and how wide that makes them.
+        let across = |(narrow, wide): (f32, f32), gap: f32| {
+            // Larger text needs wider tiles, but not so wide that few are left.
+            let least = if width < 800. { narrow } else { wide } * scale.min(1.5);
+            let columns = ((width + gap) / (least + gap)).floor().max(1.);
+            (columns as usize, ((width + gap) / columns - gap).floor())
+        };
         let (columns, thing_width, thing_height, gap) = match view {
             View::Tiles => {
-                let least = if width < 800. { 156. } else { 196. };
-                let columns = ((width + GAP) / (least + GAP)).floor().max(1.);
-                let tile = ((width + GAP) / columns - GAP).floor();
-                (columns as usize, tile, picture_height(tile) + CAPTION, GAP)
+                let (columns, tile) = across(LEAST_TILE, GAP);
+                let height = picture_height(tile) + CAPTION * scale;
+                (columns, tile, height, GAP)
             }
-            View::List => (1, width, LIST_ROW, 0.),
+            View::Gallery => {
+                let (columns, side) = across(LEAST_PICTURE, SEAM);
+                (columns, side, side, SEAM)
+            }
+            View::List => (1, width, LIST_ROW * scale, 0.),
         };
         let mut shelf = Self {
             columns,
             width: thing_width,
+            gap,
+            margin: MARGIN,
+            scale,
             ..Self::default()
         };
         for (at, group) in groups.iter().enumerate() {
-            shelf.push(TITLE, Row::Title(at, shelf.count), 0.);
+            shelf.push(TITLE * scale, Row::Title(at, shelf.count), 0.);
             let end = shelf.count + group.count;
             while shelf.count < end {
                 let next = (shelf.count + columns).min(end);
@@ -163,7 +189,7 @@ mod tests {
             count: *count,
         };
         let groups: Vec<_> = counts.iter().map(group).collect();
-        Shelf::new(&groups, view, width)
+        Shelf::new(&groups, view, width, 1.)
     }
 
     #[test]

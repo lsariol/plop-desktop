@@ -19,6 +19,7 @@ mod quick;
 mod removal;
 mod text;
 mod theme;
+mod things;
 mod thumbnails;
 mod tray;
 mod ui;

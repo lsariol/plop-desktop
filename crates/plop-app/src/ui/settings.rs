@@ -22,7 +22,7 @@ use crate::outbox;
 use crate::preferences::{OnClose, SHORTCUTS};
 use crate::present::{self, Tone};
 use crate::quick::{Recording, Shortcut};
-use crate::text::plain;
+use crate::text::{keeps_words, plain};
 use crate::theme::{Colors as _, color};
 use crate::updates::Update;
 
@@ -38,6 +38,7 @@ pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
                 [
                     ("quick_send", quick_send(plop, cx)),
                     ("receive_folder", receive_folder(plop, cx)),
+                    ("library", library(plop, cx)),
                     ("startup", startup(plop, cx)),
                     ("closing", closing(plop, cx)),
                     ("notifications", notifications(plop, cx)),
@@ -264,6 +265,64 @@ pub fn receive_folder(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
             move |_, _, cx| plop.update(cx, Plop::choose_receive_folder)
         });
     setting("Files are saved in", folder, button, cx)
+}
+
+/// How long the library is kept, and a copy of it.
+fn library(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
+    let snapshot = plop.read(cx).snapshot.as_ref();
+    let keeps = snapshot.and_then(|s| s.settings.library_keeps);
+    let words = |days: Option<u32>| days.map_or("Forever".to_owned(), keeps_words);
+    let mut periods = vec![None, Some(30), Some(90), Some(365), Some(1095)];
+    if !periods.contains(&keeps) {
+        periods.push(keeps);
+    }
+    let choices = periods
+        .into_iter()
+        .map(|days| Choice {
+            value: days,
+            words: words(days),
+            is_chosen: days == keeps,
+        })
+        .collect();
+    let choose = {
+        let plop = plop.clone();
+        move |days: Option<u32>, cx: &mut App| {
+            plop.update(cx, |plop, cx| match days {
+                Some(days) if Some(days) != keeps => plop.ask(Some(Asking::Keeps(days)), cx),
+                Some(_) => {}
+                None => plop.run_and_tell(Command::SetLibraryKeeps { days: None }, cx),
+            });
+        }
+    };
+    let picker = picker(
+        "keeps",
+        "Keep the list of what you received and sent",
+        words(keeps),
+        choices,
+        choose,
+        cx,
+    );
+    let meaning = match keeps {
+        None => "Plop forgets nothing unless you remove it.",
+        Some(_) => {
+            "Older things leave the list. Files stay where they are, and favorites stay in the list."
+        }
+    };
+    let export = plain_button("export", "Save as a file", cx)
+        .accessibility_label("Save the list as a file")
+        .on_click({
+            let plop = plop.clone();
+            move |_, _, cx| plop.update(cx, Plop::export_library)
+        });
+    v_flex()
+        .gap(px(16.))
+        .child(setting("Keep the list for", meaning, picker, cx))
+        .child(setting(
+            "A copy of the list",
+            "Everything you received and sent, as a JSON file. Your files aren't in it.",
+            export,
+            cx,
+        ))
 }
 
 pub fn startup(plop: &Entity<Plop>, cx: &App) -> gpui::Div {

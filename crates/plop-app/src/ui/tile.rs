@@ -8,10 +8,13 @@ use gpui::{
 use gpui_component::{h_flex, v_flex};
 
 use super::shelf::picture_height;
-use super::widgets::{icon, soft, tone_look};
-use crate::library::{Face, Kind, Shot, Thing, split_ending};
+use super::widgets::{icon, soft, tag_dot, tone_look};
+use plop_core::Kind;
+
+use crate::library::{Face, Shot, TagLook, Thing, split_ending};
+use crate::preferences::View;
 use crate::present::Tone;
-use crate::theme::{Colors as _, color, faint};
+use crate::theme::{Colors as _, color, em, faint};
 use crate::thumbnails::Look;
 
 /// How round a tile is, and the pictures inside its line.
@@ -20,6 +23,10 @@ const ROUND_INSIDE: f32 = ROUND - 1.;
 const SMALL_PICTURE: f32 = 48.;
 /// Between the pictures on one tile.
 const SEAM: f32 = 2.;
+/// Tags shown as dots before "and more" is meant by the last one.
+const MOST_DOTS: usize = 4;
+/// A line with less room leaves the names of tags out.
+const ROOM_FOR_TAGS: f32 = 700.;
 
 #[derive(Clone, Copy, Default)]
 pub struct Marks {
@@ -91,6 +98,14 @@ pub fn wanted_by_line(thing: &Thing) -> Vec<(&Shot, f32)> {
     }
 }
 
+/// The same for the gallery, whose pictures are square.
+pub fn wanted_by_picture(thing: &Thing, width: f32) -> Vec<(&Shot, f32)> {
+    match &thing.face {
+        Face::Files { shots, .. } => shots.iter().take(1).map(|s| (s, width)).collect(),
+        _ => vec![],
+    }
+}
+
 /// `looks` are what's known of the files from [`wanted_by_tile`].
 pub fn tile(thing: &Thing, width: f32, looks: &[Option<Look>], marks: Marks, cx: &App) -> Div {
     let p = cx.colors();
@@ -108,27 +123,20 @@ pub fn tile(thing: &Thing, width: f32, looks: &[Option<Look>], marks: Marks, cx:
             h_flex()
                 .justify_between()
                 .gap(px(6.))
-                .child(name(&thing.title).min_w_0().text_color(color(words)))
-                .when(marks.is_selected, |s| {
-                    let check = icon("check", p.background, 14.);
-                    s.child(
-                        div()
-                            .flex_none()
-                            .size(px(20.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(color(p.accent))
-                            .child(check),
-                    )
-                }),
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .gap(px(6.))
+                        .when(thing.is_unread, |s| s.child(new_mark(marks, cx)))
+                        .child(name(&thing.title).min_w_0().text_color(color(words))),
+                )
+                .when(marks.is_selected, |s| s.child(check_mark(cx))),
         )
         .child(
             h_flex()
                 .gap(px(6.))
-                .text_size(px(13.))
-                .line_height(px(18.))
+                .text_size(em(13.))
+                .line_height(em(18.))
                 .text_color(color(detail))
                 .child(
                     div()
@@ -137,6 +145,8 @@ pub fn tile(thing: &Thing, width: f32, looks: &[Option<Look>], marks: Marks, cx:
                         .truncate()
                         .child(thing.peer.clone()),
                 )
+                .children(dots(&thing.tags, cx))
+                .when(thing.is_favorite, |s| s.child(star(marks, cx)))
                 .when(delivered, |s| {
                     let tint = if marks.is_selected { detail } else { p.success };
                     s.child(icon("check", tint, 14.))
@@ -170,6 +180,140 @@ pub fn tile(thing: &Thing, width: f32, looks: &[Option<Look>], marks: Marks, cx:
         })
 }
 
+/// Says that something is selected, whatever the colors are.
+fn check_mark(cx: &App) -> Div {
+    let p = cx.colors();
+    div()
+        .flex_none()
+        .size(em(20.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(color(p.accent))
+        .child(icon("check", p.background, 14.))
+}
+
+/// Nobody has looked at it yet.
+fn new_mark(marks: Marks, cx: &App) -> Div {
+    let p = cx.colors();
+    let tint = if marks.is_selected {
+        p.on_selected
+    } else {
+        p.accent
+    };
+    div()
+        .flex_none()
+        .size(em(9.))
+        .rounded_full()
+        .bg(color(tint))
+}
+
+fn star(marks: Marks, cx: &App) -> impl IntoElement + use<> {
+    let p = cx.colors();
+    let tint = if marks.is_selected {
+        p.on_selected
+    } else {
+        p.accent
+    };
+    icon("star-fill", tint, 14.)
+}
+
+/// Tags where there's no room for their names.
+fn dots(tags: &[TagLook], cx: &App) -> Option<Div> {
+    let shown = tags.iter().take(MOST_DOTS);
+    let dots = shown.map(|tag| tag_dot(tag.color, 9., cx));
+    (!tags.is_empty()).then(|| h_flex().flex_none().gap(px(3.)).children(dots))
+}
+
+/// What's drawn until something was read.
+pub fn empty(width: f32, view: View, cx: &App) -> Div {
+    let p = cx.colors();
+    let place = div().flex_none().w(px(width)).h_full();
+    match view {
+        View::Tiles => place
+            .rounded(px(ROUND))
+            .border_1()
+            .border_color(color(p.border))
+            .bg(color(p.surface)),
+        View::Gallery => place.bg(color(p.surface)),
+        View::List => place.px(px(8.)).flex().items_center().child(
+            div()
+                .size(px(SMALL_PICTURE))
+                .rounded(px(10.))
+                .bg(color(p.surface)),
+        ),
+    }
+}
+
+/// A photo or video in the gallery, without words.
+pub fn only_picture(thing: &Thing, width: f32, look: Option<&Look>, marks: Marks, cx: &App) -> Div {
+    let p = cx.colors();
+    let (shot, count) = match &thing.face {
+        Face::Files { shots, more } => (shots.first(), shots.len() + more),
+        _ => (None, 0),
+    };
+    let cell = Cell {
+        left: 0.,
+        top: 0.,
+        width,
+        height: width,
+    };
+    let corner = || {
+        h_flex()
+            .absolute()
+            .top(px(8.))
+            .px(px(8.))
+            .py(px(3.))
+            .gap(px(5.))
+            .rounded_full()
+            .bg(color(p.surface))
+            .border_1()
+            .border_color(color(p.border))
+            .text_size(em(13.))
+            .line_height(em(18.))
+            .font_weight(FontWeight::SEMIBOLD)
+    };
+    let has_marks = thing.is_unread || thing.is_favorite || marks.is_copied;
+    let plain = Marks {
+        is_selected: false,
+        ..marks
+    };
+    div()
+        .relative()
+        .size_full()
+        .children(shot.map(|shot| picture(shot, look, cell, (false, false), 0, true, cx)))
+        .when(count > 1, |s| {
+            s.child(
+                corner()
+                    .right(px(8.))
+                    .child(icon("images", p.text, 14.))
+                    .child(count.to_string()),
+            )
+        })
+        .when(has_marks, |s| {
+            s.child(
+                corner()
+                    .left(px(8.))
+                    .min_h(em(26.))
+                    .when(thing.is_unread, |s| s.child(new_mark(plain, cx)))
+                    .when(thing.is_favorite, |s| s.child(star(plain, cx)))
+                    .when(marks.is_copied, |s| {
+                        s.child(icon("check", p.success, 14.)).child("Copied")
+                    }),
+            )
+        })
+        .when(marks.is_selected, |s| {
+            s.child(outline(0., 4., 0., p.accent))
+                .child(check_mark(cx).absolute().right(px(10.)).bottom(px(10.)))
+        })
+        .when(marks.has_focus, |s| {
+            // Over any picture, one of the two lines can be seen.
+            s.child(outline(0., 3., 0., p.accent))
+                .child(outline(3., 2., 0., p.surface))
+        })
+}
+
 /// A line around the element it's in, `inset` away from its edge.
 fn outline(inset: f32, width: f32, radius: f32, tint: u32) -> Div {
     div()
@@ -181,11 +325,11 @@ fn outline(inset: f32, width: f32, radius: f32, tint: u32) -> Div {
 }
 
 /// A name on one line, whose ending stays in sight.
-fn name(name: &str) -> Div {
+pub fn name(name: &str) -> Div {
     let (start, ending) = split_ending(name);
     h_flex()
-        .text_size(px(15.))
-        .line_height(px(21.))
+        .text_size(em(15.))
+        .line_height(em(21.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(div().min_w_0().truncate().child(start.to_owned()))
         .child(div().flex_none().child(ending.to_owned()))
@@ -215,8 +359,8 @@ fn marking(thing: &Thing, marks: Marks, cx: &App) -> Vec<AnyElement> {
             .bg(color(p.surface))
             .border_1()
             .border_color(color(p.border))
-            .text_size(px(13.))
-            .line_height(px(18.))
+            .text_size(em(13.))
+            .line_height(em(18.))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(color(tint))
             .child(icon(symbol, tint, 14.))
@@ -272,20 +416,21 @@ fn face(
         Face::Words { text, is_short } => {
             let longest = text.split_whitespace().map(|word| word.chars().count());
             // Only about: a long word may still go over two lines.
-            let fits = longest.max().unwrap_or(0) as f32 * 10.5 <= width - 28.;
+            let scale = cx.text_scale();
+            let fits = longest.max().unwrap_or(0) as f32 * 10.5 * scale <= width - 28.;
             let (size, line, weight) = match (is_short, fits) {
                 (true, true) => (20., 26., FontWeight::SEMIBOLD),
                 (true, false) => (16., 22., FontWeight::SEMIBOLD),
                 (false, _) => (15., 21., FontWeight::NORMAL),
             };
-            let lines = ((height - 18.) / line).floor().max(1.);
+            let lines = ((height - 18.) / (line * scale)).floor().max(1.);
             paper()
                 .child(
                     div()
-                        .text_size(px(size))
-                        .line_height(px(line))
+                        .text_size(em(size))
+                        .line_height(em(line))
                         .font_weight(weight)
-                        .max_h(px(lines * line))
+                        .max_h(em(lines * line))
                         .overflow_hidden()
                         .child(text.clone()),
                 )
@@ -296,8 +441,8 @@ fn face(
             .child(icon("globe", sign, 26.))
             .child(
                 div()
-                    .text_size(px(19.))
-                    .line_height(px(25.))
+                    .text_size(em(19.))
+                    .line_height(em(25.))
                     .font_weight(FontWeight::BOLD)
                     .truncate()
                     .child(site.clone()),
@@ -305,8 +450,8 @@ fn face(
             .child(
                 soft(page.clone(), cx)
                     .text_color(color(detail))
-                    .line_height(px(19.))
-                    .line_clamp(((height - 85.) / 19.).floor().max(1.) as usize),
+                    .line_height(em(19.))
+                    .line_clamp(((height / cx.text_scale() - 85.) / 19.).floor().max(1.) as usize),
             )
             .into_any_element(),
         Face::Files { shots, more } => {
@@ -396,7 +541,7 @@ fn picture(
                 .gap(px(6.))
                 .child(sign)
                 .when(*is_missing && has_room && shorter > 100., |s| {
-                    s.child(soft("Moved or deleted", cx).text_size(px(13.)))
+                    s.child(soft("Moved or deleted", cx).text_size(em(13.)))
                 })
         }
     };
@@ -409,14 +554,14 @@ fn picture(
                 .items_center()
                 .justify_center()
                 .bg(faint(p.surface, 0.82))
-                .text_size(px(20.))
+                .text_size(em(20.))
                 .font_weight(FontWeight::BOLD)
                 .child(format!("+{more}")),
         )
     })
 }
 
-fn play_mark(shorter: f32, cx: &App) -> Div {
+pub fn play_mark(shorter: f32, cx: &App) -> Div {
     let p = cx.colors();
     let size = (shorter * 0.32).clamp(20., 48.);
     div()
@@ -439,8 +584,40 @@ fn play_mark(shorter: f32, cx: &App) -> Div {
         )
 }
 
+/// The names of tags, as many as a line has room for.
+fn tag_names(tags: &[TagLook], width: f32, cx: &App) -> Option<Div> {
+    let p = cx.colors();
+    if tags.is_empty() || width < ROOM_FOR_TAGS * cx.text_scale() {
+        return dots(tags, cx);
+    }
+    let names = tags.iter().take(3).map(|tag| {
+        h_flex()
+            .max_w(em(150.))
+            .px(px(9.))
+            .py(px(2.))
+            .gap(px(6.))
+            .rounded_full()
+            .border_1()
+            .border_color(color(p.border))
+            .bg(color(p.surface))
+            .text_color(color(p.text))
+            .text_size(em(13.))
+            .line_height(em(18.))
+            .child(tag_dot(tag.color, 9., cx))
+            .child(div().min_w_0().truncate().child(tag.name.clone()))
+    });
+    let more = tags.len().saturating_sub(3);
+    Some(
+        h_flex()
+            .flex_none()
+            .gap(px(6.))
+            .children(names)
+            .when(more > 0, |s| s.child(soft(format!("+{more}"), cx))),
+    )
+}
+
 /// `look` is what's known of the file from [`wanted_by_line`].
-pub fn line(thing: &Thing, look: Option<&Look>, marks: Marks, cx: &App) -> Div {
+pub fn line(thing: &Thing, width: f32, look: Option<&Look>, marks: Marks, cx: &App) -> Div {
     let p = cx.colors();
     let (words, detail) = match marks.is_selected {
         true => (p.on_selected, p.on_selected),
@@ -521,10 +698,15 @@ pub fn line(thing: &Thing, look: Option<&Look>, marks: Marks, cx: &App) -> Div {
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .child(name(&thing.title_alone).text_color(color(words)))
+                .child(
+                    h_flex()
+                        .gap(px(7.))
+                        .when(thing.is_unread, |s| s.child(new_mark(marks, cx)))
+                        .child(name(&thing.title_alone).min_w_0().text_color(color(words))),
+                )
                 .child(
                     soft(about, cx)
-                        .line_height(px(19.))
+                        .line_height(em(19.))
                         .truncate()
                         .text_color(color(detail)),
                 )
@@ -534,12 +716,14 @@ pub fn line(thing: &Thing, look: Option<&Look>, marks: Marks, cx: &App) -> Div {
                         .map(|done| div().pt(px(3.)).child(bar(done, cx))),
                 ),
         )
+        .children(tag_names(&thing.tags, width, cx))
+        .when(thing.is_favorite, |s| s.child(star(marks, cx)))
         .child(
             v_flex()
                 .flex_none()
                 .items_end()
-                .text_size(px(13.))
-                .line_height(px(19.))
+                .text_size(em(13.))
+                .line_height(em(19.))
                 .text_color(color(detail))
                 .child(thing.time.clone())
                 .children(state.map(|(tint, state)| {

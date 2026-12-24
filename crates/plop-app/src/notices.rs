@@ -48,6 +48,8 @@ pub enum Click {
     OpenFolder(Id),
     /// Opens the folder that holds everything received.
     OpenReceiveFolder,
+    /// Shows one thing that arrived, or that was sent.
+    Show(Direction, Id),
 }
 
 impl Click {
@@ -64,6 +66,8 @@ impl Click {
             Self::OpenLink(id) => format!("link {id}"),
             Self::OpenFolder(id) => format!("folder {id}"),
             Self::OpenReceiveFolder => "received-files".into(),
+            Self::Show(Direction::Incoming, id) => format!("show {id}"),
+            Self::Show(Direction::Outgoing, id) => format!("show-sent {id}"),
         }
     }
 
@@ -81,6 +85,8 @@ impl Click {
             ("link", Some(id)) => Self::OpenLink(id),
             ("folder", Some(id)) => Self::OpenFolder(id),
             ("received-files", _) => Self::OpenReceiveFolder,
+            ("show", Some(id)) => Self::Show(Direction::Incoming, id),
+            ("show-sent", Some(id)) => Self::Show(Direction::Outgoing, id),
             _ => Self::Received,
         }
     }
@@ -232,6 +238,11 @@ pub fn lost(direction: Direction, transfers: &[Transfer]) -> Option<Toast> {
     let of_direction = transfers.iter().filter(|t| t.direction == direction);
     let transfers: Vec<&Transfer> = of_direction.collect();
     let first = transfers.first()?;
+    let click = match (&transfers[..], direction) {
+        ([one], _) => Click::Show(direction, one.id),
+        (_, Direction::Incoming) => Click::Received,
+        (_, Direction::Outgoing) => Click::Sent,
+    };
     if direction == Direction::Outgoing {
         let (title, body) = match transfers.len() {
             1 => (
@@ -248,8 +259,8 @@ pub fn lost(direction: Direction, transfers: &[Transfer]) -> Option<Toast> {
             tag(&first.id),
             title,
             body,
-            Click::Sent,
-            &[("Show", Click::Sent)],
+            click,
+            &[("Show", click)],
         ));
     }
     let from = plain(&first.peer_name);
@@ -268,8 +279,8 @@ pub fn lost(direction: Direction, transfers: &[Transfer]) -> Option<Toast> {
         tag(&first.id),
         title,
         body,
-        Click::Received,
-        &[("Show", Click::Received)],
+        click,
+        &[("Show", click)],
     ))
 }
 
@@ -337,7 +348,7 @@ fn single(transfer: &Transfer) -> Toast {
             tag(&id),
             title,
             preview(text),
-            Click::Received,
+            Click::Show(Direction::Incoming, id),
             &buttons,
         );
     }
@@ -353,13 +364,13 @@ fn single(transfer: &Transfer) -> Toast {
         buttons.push(("Copy text", Click::Copy(id, Part::Text)));
         body = format!("{}\n{body}", preview(text));
     }
-    buttons.push(("Open folder", Click::OpenFolder(id)));
+    buttons.push(("Show in folder", Click::OpenFolder(id)));
     toast(
         NEWS,
         tag(&id),
         format!("{} from {from}", files_words(&refs)),
         body,
-        Click::Received,
+        Click::Show(Direction::Incoming, id),
         &buttons,
     )
 }
@@ -439,6 +450,8 @@ mod tests {
             Click::Copy(id(1), Part::Photos),
             Click::OpenLink(id(2)),
             Click::OpenFolder(id(3)),
+            Click::Show(Direction::Incoming, id(4)),
+            Click::Show(Direction::Outgoing, id(5)),
             Click::OpenReceiveFolder,
         ] {
             assert_eq!(Click::decode(&click.encode()), click);
@@ -469,16 +482,19 @@ mod tests {
         let files = single(&arrived(1, None, &["a.jpg", "b.pdf"]));
         assert_eq!(files.title, "2 files from iPhone");
         assert_eq!(files.body, "a.jpg, b.pdf");
-        assert_eq!(labels(&files), ["Open folder"]);
+        assert_eq!(labels(&files), ["Show in folder"]);
 
         let both = single(&arrived(1, Some("Us"), &["a.jpg"]));
         assert_eq!(both.title, "1 photo from iPhone");
-        assert_eq!(labels(&both), ["Copy photo", "Copy text", "Open folder"]);
+        assert_eq!(labels(&both), ["Copy photo", "Copy text", "Show in folder"]);
 
         let photo = single(&arrived(1, None, &["a.HEIC"]));
-        assert_eq!(labels(&photo), ["Copy", "Open folder"]);
+        assert_eq!(labels(&photo), ["Copy", "Show in folder"]);
         let photos = single(&arrived(1, Some("Us"), &["a.jpg", "b.png"]));
-        assert_eq!(labels(&photos), ["Copy photos", "Copy text", "Open folder"]);
+        assert_eq!(
+            labels(&photos),
+            ["Copy photos", "Copy text", "Show in folder"]
+        );
     }
 
     #[test]
@@ -565,7 +581,8 @@ mod tests {
             shown.body,
             "iPhone didn't pick it up in time. Send it again."
         );
-        assert_eq!(Click::decode(&shown.click), Click::Sent);
+        let its_own = Click::Show(Direction::Outgoing, unsent.id);
+        assert_eq!(Click::decode(&shown.click), its_own);
         let arrived = lost(Direction::Incoming, &both).unwrap();
         assert_ne!((arrived.tag, arrived.click), (shown.tag, shown.click));
         let two = lost(Direction::Outgoing, &[unsent.clone(), unsent]).unwrap();

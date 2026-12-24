@@ -129,7 +129,11 @@ pub(super) fn start(cx: &mut App) -> Entity<Plop> {
     profile.data = std::env::temp_dir().join("plop-test-no-data");
     let (_, asks) = unbounded();
     let plop = Plop::start(Rc::new(profile), asks, cx);
-    plop.update(cx, |plop, _| plop.is_demo = true);
+    plop.update(cx, |plop, cx| {
+        plop.is_demo = true;
+        let (demo, events) = demo::Demo::new(cx.background_executor());
+        plop.use_engine(Rc::new(demo), events, cx);
+    });
     plop
 }
 
@@ -554,8 +558,8 @@ fn perform(act: Act, plop: &Entity<Plop>, window: &mut Window, cx: &mut App) {
         }
         Act::Record => plop.update(cx, |plop, cx| plop.record_shortcut(window, cx)),
         Act::Keys(keys) => {
-            // The library comes after the five pages at the side and the three buttons above it.
-            for key in ["tab"; 9].into_iter().chain(keys.split(' ')) {
+            // From the search, Escape leads to the library.
+            for key in ["ctrl-f", "escape"].into_iter().chain(keys.split(' ')) {
                 window.dispatch_keystroke(gpui::Keystroke::parse(key).unwrap(), cx);
                 window.draw(cx).clear(cx);
             }

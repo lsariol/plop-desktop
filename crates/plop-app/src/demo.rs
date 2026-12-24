@@ -1,29 +1,31 @@
 //! Every state of Plop without a server, for looking at the screens: `plop --demo received`.
 //! Other scenes are shown by sending `scene <name>` to the running demo.
 
+mod library;
 pub mod pictures;
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use futures::FutureExt as _;
 use futures::channel::mpsc::{UnboundedSender, unbounded};
-use gpui::Context;
+use gpui::{BackgroundExecutor, Context};
+use library::Library;
 use plop_core::{
-    Account, Command, Comparison, Connection, Device, Direction, Event, Id, Invite, LostDevice,
-    Notice, Private, Problem, ProblemKind, Reply, Sending, Settings, SignedIn, SignedOut, Snapshot,
-    Transfer, TransferFile, TransferState, Trouble,
+    Account, Choices, Command, Comparison, Connection, Cursor, Day, Device, Direction, Event, Id,
+    Invite, ItemDetails, LibraryChange, LostDevice, MissingFile, Notice, Page, Private, Problem,
+    ProblemKind, Query, Reply, Sending, Settings, SignedIn, SignedOut, Snapshot, Tag, Transfer,
+    TransferFile, TransferState, Trouble,
 };
 use plop_os::hotkey::Refused;
 use plop_os::startup::Startup;
 
-use crate::app::{Asking, Page, Plop};
+use crate::app::{Asking, Page as Open, Plop};
 use crate::drafts::{Attached, Draft, Drafts, Found};
-use crate::engine::{Answer, Engine};
+use crate::engine::{Answer, Engine, Events, Found as Answers};
 use crate::outbox::Outbox;
 use crate::preferences::{SHORTCUTS, View};
 use crate::quick::Shortcut;
@@ -40,11 +42,7 @@ const NEW: u8 = 5;
 static SENT: AtomicU8 = AtomicU8::new(100);
 
 pub fn start(scene: Option<&str>, plop: &mut Plop, cx: &mut Context<Plop>) {
-    let (sender, events) = unbounded();
-    let demo = Demo {
-        snapshot: Arc::new(Mutex::new(signed_out(None))),
-        sender,
-    };
+    let (demo, events) = Demo::new(cx.background_executor());
     plop.is_demo = true;
     if let Err(e) = pictures::make() {
         tracing::warn!(err = %e, "the demo has no pictures");
@@ -80,7 +78,7 @@ pub fn answer(line: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
 }
 
 pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
-    let mut page = Page::Received;
+    let mut page = Open::Received;
     let mut asking = None;
     let mut set_up = true;
     let mut update = Update::UpToDate;
@@ -137,35 +135,35 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
         }
         "too-old" => s.connection = Connection::TooOld,
         "replaced" => s.connection = Connection::Replaced,
-        "devices" => page = Page::Devices,
+        "devices" => page = Open::Devices,
         "invite" => {
-            page = Page::Devices;
+            page = Open::Devices;
             s.invite = Some(invite());
         }
         "joining" => {
-            page = Page::Devices;
+            page = Open::Devices;
             s.devices.push(joining());
         }
         "compare" => {
-            page = Page::Devices;
+            page = Open::Devices;
             s.devices.push(joining());
             s.comparison = Some(comparison(NEW, "Work laptop", false));
         }
         "remove" => {
-            page = Page::Devices;
+            page = Open::Devices;
             let mut removal = Removal::new(id(PHONE), "web", lost(&s, &id(PHONE)));
             removal.choose(&id(LAPTOP), Choice::Keep);
             asking = Some(Asking::Remove(removal));
         }
         "remove-phone" | "remove-old-server" => {
-            page = Page::Devices;
+            page = Open::Devices;
             asking = Some(Asking::Remove(Removal::new(id(TABLET), "web", vec![])));
             if scene == "remove-old-server" {
                 s.sending.can_keep_received = false;
             }
         }
         "remove-both" => {
-            page = Page::Devices;
+            page = Open::Devices;
             let mut removal = Removal::new(id(PHONE), "web", lost(&s, &id(PHONE)));
             removal.choose(&id(LAPTOP), Choice::Keep);
             removal.choose(&id(TABLET), Choice::Remove);
@@ -173,15 +171,15 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             asking = Some(Asking::Remove(removal));
         }
         "remove-pc" => {
-            page = Page::Devices;
+            page = Open::Devices;
             asking = Some(Asking::Remove(Removal::new(id(LAPTOP), "desktop", vec![])));
         }
         "rename" => {
-            page = Page::Devices;
+            page = Open::Devices;
             asking = Some(Asking::Rename(id(PHONE)));
         }
         "long-names" => {
-            page = Page::Devices;
+            page = Open::Devices;
             let long = "A name that somebody typed without thinking of small windows ".repeat(3);
             for device in &mut s.devices {
                 device.name = long.clone();
@@ -196,53 +194,53 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             let huge = "Somebody pasted a whole log file here.\n".repeat(87_000);
             s.transfers.insert(0, transfer(21, 30, Some(&huge), &[]));
         }
-        "settings" => page = Page::Settings,
+        "settings" => page = Open::Settings,
         "settings-old-server" => {
-            page = Page::Settings;
+            page = Open::Settings;
             s.sending = Sending::default();
         }
         "defaults" => {
-            page = Page::Settings;
+            page = Open::Settings;
             s.devices[0].default_destination = Some(id(LAPTOP));
             s.sending.needs_online = true;
         }
         "shortcut" => {
-            page = Page::Settings;
+            page = Open::Settings;
             shortcut = Shortcut::Refused(Refused::Taken);
         }
-        "send" | "quick" => page = Page::Send,
+        "send" | "quick" => page = Open::Send,
         "send-full" | "quick-full" => {
-            page = Page::Send;
+            page = Open::Send;
             draft = written();
         }
         "send-many" | "quick-many" => {
-            page = Page::Send;
+            page = Open::Send;
             let photo = |n: u64| attached(&format!("IMG_{n:04}.HEIC"), 2_100_000 + n * 977);
             draft.files = (1..=1000).map(photo).collect();
             draft.tags = (1..=20).map(|n| format!("Trip day {n}")).collect();
         }
         "send-choose" | "quick-choose" => {
-            page = Page::Send;
+            page = Open::Send;
             s.sending.default_destination = None;
             draft.text = "Which one gets this?".into();
         }
         "send-asleep" | "quick-asleep" => {
-            page = Page::Send;
+            page = Open::Send;
             draft.to = Some(id(TABLET));
         }
         "send-offline" => {
-            page = Page::Send;
+            page = Open::Send;
             s.connection = Connection::Offline;
             draft = written();
         }
         "send-not-kept" | "quick-not-kept" => {
-            page = Page::Send;
+            page = Open::Send;
             s.sending.needs_online = true;
             draft = written();
             draft.to = Some(id(LAPTOP));
         }
         "send-large" => {
-            page = Page::Send;
+            page = Open::Send;
             s.devices[1].max_file_bytes = Some(2 << 30);
             draft = written();
             draft
@@ -250,16 +248,16 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
                 .push(attached("holiday, all of it.mov", 9_700_000_000));
         }
         "send-gone" | "quick-gone" => {
-            page = Page::Send;
+            page = Open::Send;
             draft = written();
             draft.files[1].found = Found::Gone;
         }
         "send-alone" | "quick-alone" => {
-            page = Page::Send;
+            page = Open::Send;
             s.devices.truncate(1);
         }
         "send-long" | "quick-long" => {
-            page = Page::Send;
+            page = Open::Send;
             let long = "A name that somebody typed without thinking of small windows ".repeat(3);
             for device in &mut s.devices {
                 device.name = long.clone();
@@ -272,15 +270,15 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             draft.to = Some(id(LAPTOP));
         }
         "sent" => {
-            page = Page::Sent;
+            page = Open::Sent;
             s.transfers = sent();
         }
         "sent-over" => {
-            page = Page::Sent;
+            page = Open::Sent;
             s.transfers = not_delivered();
         }
         "sent-long" => {
-            page = Page::Sent;
+            page = Open::Sent;
             let long = "A name that somebody typed without thinking of small windows ".repeat(3);
             s.transfers = sent();
             for transfer in &mut s.transfers {
@@ -290,19 +288,19 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
                 }
             }
         }
-        "sent-empty" => page = Page::Sent,
+        "sent-empty" => page = Open::Sent,
         "sign-out" => {
-            page = Page::Settings;
+            page = Open::Settings;
             draft = written();
             asking = Some(Asking::SignOut);
         }
         "update" => {
-            page = Page::Settings;
+            page = Open::Settings;
             startup = Startup::TurnedOffInWindows;
             update = Update::Ready(Ready::pretend("0.3.0"));
         }
         "password" => {
-            page = Page::Settings;
+            page = Open::Settings;
             asking = Some(Asking::ChangePassword);
         }
         "quit" | "install" => {
@@ -338,11 +336,30 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
 
 /// The fake engine: it answers commands the way the real one would, only faster.
 pub struct Demo {
-    snapshot: Arc<Mutex<Snapshot>>,
+    state: Arc<Mutex<(Snapshot, Library)>>,
     sender: UnboundedSender<Event>,
+    executor: BackgroundExecutor,
 }
 
 impl Demo {
+    pub fn new(executor: &BackgroundExecutor) -> (Self, Events) {
+        let (sender, events) = unbounded();
+        let state = Arc::new(Mutex::new((signed_out(None), Library::default())));
+        let executor = executor.clone();
+        let demo = Self {
+            state,
+            sender,
+            executor,
+        };
+        (demo, events)
+    }
+
+    /// Answers a reader at once.
+    fn read<T: Send + 'static>(&self, read: impl FnOnce(&Library) -> T) -> Answers<T> {
+        let found = read(&self.state.lock().unwrap().1);
+        async { Ok(found) }.boxed()
+    }
+
     fn change(&self, after: u64, change: impl FnOnce(&mut Snapshot) + Send + 'static) {
         self.tell(after, None, change);
     }
@@ -353,17 +370,21 @@ impl Demo {
         notice: Option<Notice>,
         change: impl FnOnce(&mut Snapshot) + Send + 'static,
     ) {
-        let snapshot = self.snapshot.clone();
+        let state = self.state.clone();
         let sender = self.sender.clone();
-        thread::spawn(move || {
-            thread::sleep(Duration::from_millis(after));
-            let mut snapshot = snapshot.lock().unwrap();
-            change(&mut snapshot);
+        let wait = self.executor.timer(Duration::from_millis(after));
+        let change = async move {
+            wait.await;
+            let mut state = state.lock().unwrap();
+            let (snapshot, library) = &mut *state;
+            change(snapshot);
+            library.follow(snapshot);
             let _ = sender.unbounded_send(Event::Everything(Box::new(snapshot.clone())));
             if let Some(notice) = notice {
                 let _ = sender.unbounded_send(Event::Notice(notice));
             }
-        });
+        };
+        self.executor.spawn(change).detach();
     }
 
     /// Plays a transfer from its start to its delivery.
@@ -428,6 +449,16 @@ impl Demo {
     }
 
     fn carry_out(&self, command: Command) -> Result<Reply, Problem> {
+        let done = self.state.lock().unwrap().1.carry_out(&command);
+        if let Some((reply, changed)) = done {
+            if changed.library != LibraryChange::default() {
+                let _ = self.sender.unbounded_send(Event::Library(changed.library));
+            }
+            if changed.tags {
+                let _ = self.sender.unbounded_send(Event::Tags);
+            }
+            return reply;
+        }
         match command {
             Command::SignIn { password, .. } => return self.sign_in(&password.0, waiting()),
             Command::Register { password, .. } | Command::ResetPassword { password, .. } => {
@@ -485,8 +516,8 @@ impl Demo {
                 s.devices.retain(|d| !d.waiting);
             }),
             Command::PlanRevoke { device } => {
-                let snapshot = self.snapshot.lock().unwrap();
-                return Ok(Reply::WouldLose(lost(&snapshot, &device)));
+                let state = self.state.lock().unwrap();
+                return Ok(Reply::WouldLose(lost(&state.0, &device)));
             }
             Command::Revoke { device, remove, .. } => self.change(300, move |s| {
                 s.devices
@@ -514,7 +545,7 @@ impl Demo {
             }
             Command::SendAgain { transfer } => {
                 let number = SENT.fetch_add(1, Ordering::Relaxed);
-                let known = self.snapshot.lock().unwrap().transfers.clone();
+                let known = self.state.lock().unwrap().0.transfers.clone();
                 if let Some(again) = known.into_iter().find(|t| t.id == transfer) {
                     let files = again.files.iter().filter_map(|f| f.path.clone()).collect();
                     let new = outgoing(number, 0, again.text.as_deref(), &[]);
@@ -543,6 +574,9 @@ impl Demo {
             Command::SetReceiveFolder { folder } => {
                 self.change(0, |s| s.settings.receive_folder = folder);
             }
+            Command::SetLibraryKeeps { days } => {
+                self.change(0, move |s| s.settings.library_keeps = days);
+            }
             _ => {}
         }
         Ok(Reply::Done)
@@ -555,8 +589,41 @@ impl Engine for Demo {
         async move { answer }.boxed()
     }
 
+    fn page(&self, query: Query, after: Option<Cursor>, most: usize) -> Answers<Page> {
+        self.read(|library| library.page(&query, after, most))
+    }
+
+    fn days(&self, query: Query) -> Answers<Vec<Day>> {
+        self.read(|library| library.days(&query))
+    }
+
+    fn choices(&self) -> Answers<Choices> {
+        self.read(Library::choices)
+    }
+
+    fn item(&self, id: Id) -> Answers<Option<ItemDetails>> {
+        self.read(|library| library.item(id))
+    }
+
+    fn missing_files(&self, items: Vec<Id>) -> Answers<Vec<MissingFile>> {
+        self.read(|library| library.missing_files(&items))
+    }
+
+    fn tags(&self) -> Answers<Vec<Tag>> {
+        self.read(Library::tags)
+    }
+
+    fn quick_tags(&self) -> Answers<Vec<Tag>> {
+        self.read(|library| library.suggest_tags(""))
+    }
+
+    fn suggest_tags(&self, typed: String) -> Answers<Vec<Tag>> {
+        self.read(|library| library.suggest_tags(&typed))
+    }
+
     fn show(&self, snapshot: Snapshot) {
-        self.change(0, |s| *s = snapshot);
+        let library = Library::of(&snapshot);
+        *self.state.lock().unwrap() = (snapshot, library);
     }
 }
 

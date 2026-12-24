@@ -2,8 +2,8 @@
 //! window and updates.
 
 use std::collections::HashSet;
-use std::io;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -12,14 +12,15 @@ use futures::channel::mpsc::UnboundedReceiver;
 use futures::lock::Mutex;
 use futures::{FutureExt as _, StreamExt as _};
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, ClipboardItem, Context, Entity,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Context, Entity, EventEmitter,
     GraphicalEnvironment, PathPromptOptions, Render, TitlebarOptions, Window, WindowBounds,
     WindowOptions, WindowingRequest, point, px, size,
 };
 use gpui_component::Root;
 use jiff::Timestamp;
 use plop_core::{
-    Account, Command, Connection, Direction, Event, Id, Notice, Reply, Snapshot, Transfer,
+    Account, Command, Connection, Direction, Event, Id, LibraryChange, Notice, Reply, Snapshot,
+    Tag, Transfer,
 };
 use plop_os::hotkey::Hotkey;
 use plop_os::startup::Startup;
@@ -43,7 +44,6 @@ use crate::{health, text, theme, tray};
 /// Waits for more arrivals before showing a notification.
 const GATHER: Duration = Duration::from_millis(400);
 const LOOK_AROUND: Duration = Duration::from_secs(60);
-const COPIED_SHOWN: Duration = Duration::from_secs(2);
 /// A second click this soon is part of the first.
 const DOUBLE_CLICK: Duration = Duration::from_secs(1);
 
@@ -63,26 +63,21 @@ pub enum Page {
     Received,
     Send,
     Sent,
+    Tags,
     Devices,
     Settings,
 }
 
-/// What File Explorer is asked to show.
-enum Shown {
-    File(PathBuf),
-    Folder(PathBuf),
-    /// A folder that isn't there any more.
-    Gone(PathBuf),
+/// What the pages with the library read again for.
+pub enum News {
+    /// The engine started, or another account is signed in.
+    Everything,
+    Library(LibraryChange),
+    /// `Plop::tags` are new.
+    Tags,
 }
 
-impl Shown {
-    fn folder(folder: PathBuf) -> Self {
-        match folder.is_dir() {
-            true => Self::Folder(folder),
-            false => Self::Gone(folder),
-        }
-    }
-}
+impl EventEmitter<News> for Plop {}
 
 /// A question in front of everything else.
 pub enum Asking {
@@ -95,6 +90,18 @@ pub enum Asking {
     /// Another name for a device.
     Rename(Id),
     Remove(Removal),
+    /// Takes things off the list. Their files stay.
+    Forget(Vec<Id>),
+    DeleteFiles(Vec<Id>),
+    /// Forgets what's older than so many days, from now on.
+    Keeps(u32),
+    NewTag,
+    RenameTag(Id),
+    MergeTag {
+        tag: Id,
+        into: Id,
+    },
+    DeleteTag(Id),
 }
 
 pub struct Plop {
@@ -111,8 +118,12 @@ pub struct Plop {
     pub message: Option<(Tone, String)>,
     /// What was copied a moment ago.
     pub copied: Option<(Id, Part)>,
+    /// All of the account's.
+    pub tags: Vec<Tag>,
+    /// What a click on a notification leads to, until its page shows it.
+    pub wanted: Option<(Direction, Id)>,
     pub asking: Option<Asking>,
-    engine: Option<Rc<dyn Engine>>,
+    pub(crate) engine: Option<Rc<dyn Engine>>,
     arrivals: Arrivals,
     /// Transfers that ended without arriving and weren't told yet.
     lost: Vec<Transfer>,
@@ -164,6 +175,8 @@ impl Plop {
             page: Page::default(),
             message: None,
             copied: None,
+            tags: Vec::new(),
+            wanted: None,
             asking: None,
             engine: None,
             arrivals: Arrivals::default(),
@@ -372,6 +385,9 @@ impl Plop {
             self.close_quick_send(cx);
         }
         match event {
+            Event::Everything(_) => self.spread(News::Everything, cx),
+            Event::Library(change) => self.spread(News::Library(change), cx),
+            Event::Tags => self.spread(News::Tags, cx),
             Event::Notice(notice) => self.notice(&notice, cx),
             Event::Invite(None) if ran_out => self.renew_invite(cx),
             Event::Connection(Connection::TooOld) if !matches!(self.update, Update::Ready(_)) => {
@@ -418,6 +434,7 @@ impl Plop {
             engine.show(snapshot.clone());
         }
         self.snapshot = Some(snapshot);
+        self.spread(News::Everything, cx);
         self.refresh_tray();
         cx.notify();
     }
@@ -450,6 +467,17 @@ impl Plop {
             Notice::ComparisonEnded { device, why } => {
                 let name = present::device_name(snapshot, device);
                 self.message = Some((Tone::Bad, present::comparison_end_words(*why, &name)));
+            }
+            Notice::TagNotRenamed { tag, existing, .. } => {
+                let (tag, into) = (*tag, *existing);
+                self.asking = Some(Asking::MergeTag { tag, into });
+            }
+            Notice::TagsFull { name } => {
+                let name = text::shorten(&text::plain(name), present::SHORT_NAME);
+                let words = format!(
+                    "Your account has no room for another tag, so only this PC knows “{name}” for now. Delete a tag you don't need."
+                );
+                self.message = Some((Tone::Warning, words));
             }
             _ => {}
         }
@@ -557,137 +585,37 @@ impl Plop {
             _ if self.broken.is_some() => return self.open(None, cx),
             _ => {}
         }
-        let Some(snapshot) = &self.snapshot else {
+        if self.snapshot.is_none() {
             self.clicks.push(click);
             return;
-        };
-        let find = |id: Id| snapshot.transfers.iter().find(|t| t.id == id).cloned();
+        }
         match click {
             Click::Received | Click::Sent | Click::Send | Click::Devices | Click::Settings => {}
+            Click::Show(direction, id) => self.show_thing(id, direction, cx),
             Click::QuickSend => self.open_quick_send(cx),
             Click::OpenReceiveFolder => self.open_receive_folder(cx),
-            // An older one may have left the list by now. Then the list is the best there is.
-            Click::Copy(id, part) => match find(id) {
-                Some(transfer) => self.copy(&transfer, part, cx),
-                None => self.open(Some(Page::Received), cx),
-            },
-            Click::OpenLink(id) => match find(id).and_then(|t| notices::link(&t)) {
-                Some(link) => cx.open_url(&link),
-                None => self.open(Some(Page::Received), cx),
-            },
-            Click::OpenFolder(id) => match find(id) {
-                Some(transfer) => self.open_folder_of(&transfer, cx),
-                None => self.open_receive_folder(cx),
-            },
-        }
-    }
-
-    // What the person does with things
-
-    pub fn copy(&mut self, transfer: &Transfer, part: Part, cx: &mut Context<Self>) {
-        let copied = (transfer.id, part);
-        if part == Part::Photos {
-            let paths: Option<Vec<PathBuf>> =
-                transfer.files.iter().map(|f| f.path.clone()).collect();
-            let paths = paths.unwrap_or_default();
-            let words = if paths.len() > 1 {
-                "The photos"
-            } else {
-                "The photo"
-            };
-            let copying = cx
-                .background_executor()
-                .spawn(async move { plop_os::clipboard::copy_pictures(&paths) });
-            cx.spawn(async move |this, cx| {
-                let result = copying.await;
-                let _ = this.update(cx, |this, cx| match result {
-                    Ok(()) => this.show_copied(copied, cx),
-                    Err(e) => {
-                        tracing::warn!(err = %e, "photos couldn't be copied");
-                        let why = match e.kind() {
-                            io::ErrorKind::NotFound => {
-                                "couldn't be copied: something was moved or deleted."
-                            }
-                            _ => "couldn't be copied. Try again, or open the folder.",
-                        };
-                        this.go_to(Page::Received, cx);
-                        this.message = Some((Tone::Bad, format!("{words} {why}")));
-                        this.open(None, cx);
+            // The person may have removed it since. Then the list is the best there is.
+            Click::Copy(id, part) => self.with_whole(id, cx, move |this, whole, cx| match whole {
+                Some(transfer) => this.copy(&transfer, part, cx),
+                None => this.open(Some(Page::Received), cx),
+            }),
+            Click::OpenLink(id) => self.with_whole(id, cx, move |this, whole, cx| {
+                match whole.and_then(|transfer| notices::link(&transfer)) {
+                    Some(link) => {
+                        this.mark_read(vec![id]);
+                        cx.open_url(&link);
                     }
-                });
-            })
-            .detach();
-        } else if let Some(text) = transfer.text.clone() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.show_copied(copied, cx);
+                    None => this.open(Some(Page::Received), cx),
+                }
+            }),
+            Click::OpenFolder(id) => self.with_whole(id, cx, |this, whole, cx| match whole {
+                Some(transfer) => this.open_folder_of(&transfer, cx),
+                None => this.open_receive_folder(cx),
+            }),
         }
     }
 
-    fn show_copied(&mut self, copied: (Id, Part), cx: &mut Context<Self>) {
-        self.copied = Some(copied);
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(COPIED_SHOWN).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.copied == Some(copied) {
-                    this.copied = None;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
-    /// Shows a transfer's files in File Explorer. It never opens the files themselves.
-    pub fn open_folder_of(&mut self, transfer: &Transfer, cx: &mut Context<Self>) {
-        let only = match &transfer.files[..] {
-            [file] => file.path.clone(),
-            _ => None,
-        };
-        // What was sent has no folder of its own: its files are wherever they were chosen.
-        let first = transfer.files.first().and_then(|file| file.path.as_deref());
-        let folder = transfer.folder.as_deref().or(first.and_then(Path::parent));
-        let folder = folder.map(Path::to_owned);
-        self.show_in_explorer(cx, move || match only.filter(|file| file.is_file()) {
-            Some(file) => Some(Shown::File(file)),
-            None => folder.map(Shown::folder),
-        });
-    }
-
-    pub fn open_receive_folder(&mut self, cx: &mut Context<Self>) {
-        let Some(snapshot) = &self.snapshot else {
-            return;
-        };
-        let folder = snapshot.settings.receive_folder.clone();
-        self.show_in_explorer(cx, move || {
-            // It's made when the first file arrives, but looking earlier is fine.
-            let _ = std::fs::create_dir_all(&folder);
-            Some(Shown::folder(folder))
-        });
-    }
-
-    /// Shows what `find` finds. It may take long, since a network drive can be out of reach.
-    fn show_in_explorer(
-        &mut self,
-        cx: &mut Context<Self>,
-        find: impl FnOnce() -> Option<Shown> + Send + 'static,
-    ) {
-        let finding = cx.background_executor().spawn(async move { find() });
-        cx.spawn(async move |this, cx| {
-            let found = finding.await;
-            let _ = this.update(cx, |this, cx| match found {
-                Some(Shown::File(file)) => cx.reveal_path(&file),
-                Some(Shown::Folder(folder)) => cx.open_with_system(&folder),
-                Some(Shown::Gone(folder)) => {
-                    let words = format!("{} isn't there any more.", folder.display());
-                    this.tell(Tone::Bad, words, cx);
-                    this.open(None, cx);
-                }
-                None => {}
-            });
-        })
-        .detach();
-    }
+    // What the person decides
 
     /// Asks where received files should go.
     pub fn choose_receive_folder(&mut self, cx: &mut Context<Self>) {

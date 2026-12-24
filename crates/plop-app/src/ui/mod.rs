@@ -3,6 +3,7 @@
 mod ask;
 mod compare;
 mod composer;
+mod details;
 mod devices;
 mod invite;
 mod items;
@@ -10,6 +11,8 @@ mod quick;
 mod scroll;
 mod settings;
 mod shelf;
+mod tagging;
+mod tags;
 #[cfg(all(test, debug_assertions))]
 mod tests;
 mod tile;
@@ -35,8 +38,9 @@ use crate::theme::{self, Colors as _, color};
 use crate::thumbnails::Thumbnails;
 use ask::Ask;
 use composer::{Composer, drop_area};
-use items::Items;
+use items::{Find, Items};
 pub use quick::QuickSend;
+use tags::Tags;
 use welcome::Welcome;
 use widgets::{banner, big, icon, logo, main_button, plain_button, soft, status_line};
 
@@ -67,6 +71,7 @@ impl AssetSource for Assets {
 pub fn bind_keys(cx: &mut gpui::App) {
     ask::bind_keys(cx);
     composer::bind_keys(cx);
+    items::bind_keys(cx);
     quick::bind_keys(cx);
 }
 
@@ -76,6 +81,7 @@ pub struct Shell {
     received: Entity<Items>,
     sent: Entity<Items>,
     composer: Entity<Composer>,
+    tags: Entity<Tags>,
     thumbnails: Entity<Thumbnails>,
     asks: bool,
     was_signed_in: bool,
@@ -120,15 +126,16 @@ impl Shell {
             }),
         ];
         let thumbnails = Thumbnails::new(cx);
-        let page = |direction, cx: &mut Context<Self>| {
+        let page = |direction, window: &mut Window, cx: &mut Context<Self>| {
             let (plop, thumbnails) = (plop.clone(), thumbnails.clone());
-            cx.new(|cx| Items::new(plop, thumbnails, direction, cx))
+            cx.new(|cx| Items::new(plop, thumbnails, direction, window, cx))
         };
         let mut shell = Self {
             welcome: cx.new(|cx| Welcome::new(plop.clone(), window, cx)),
-            received: page(Direction::Incoming, cx),
-            sent: page(Direction::Outgoing, cx),
+            received: page(Direction::Incoming, window, cx),
+            sent: page(Direction::Outgoing, window, cx),
             composer: cx.new(|cx| Composer::new(plop.clone(), Place::Page, window, cx)),
+            tags: cx.new(|cx| Tags::new(plop.clone(), cx)),
             thumbnails,
             plop,
             asks: false,
@@ -171,6 +178,7 @@ impl Shell {
             Page::Received => self.received.clone().into_any_element(),
             Page::Send => self.composer.clone().into_any_element(),
             Page::Sent => self.sent.clone().into_any_element(),
+            Page::Tags => self.tags.clone().into_any_element(),
             Page::Devices => devices::page(&self.plop, cx),
             Page::Settings => settings::page(&self.plop, cx),
         };
@@ -273,6 +281,7 @@ impl Shell {
             .child(item(Page::Received, "Received", "inbox", 0))
             .child(item(Page::Send, "Send", "send", 0))
             .child(item(Page::Sent, "Sent", "check-check", 0))
+            .child(item(Page::Tags, "Tags", "tag", 0))
             .child(item(
                 Page::Devices,
                 "Devices",
@@ -366,6 +375,14 @@ impl Render for Shell {
         };
         div()
             .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &Find, window, cx| {
+                let library = match this.plop.read(cx).page {
+                    Page::Received => &this.received,
+                    Page::Sent => &this.sent,
+                    _ => return cx.propagate(),
+                };
+                library.update(cx, |items, cx| items.find(window, cx));
+            }))
             .size_full()
             .bg(color(p.background))
             .text_color(color(p.text))

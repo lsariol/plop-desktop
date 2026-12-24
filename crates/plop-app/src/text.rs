@@ -189,6 +189,17 @@ pub fn count(number: usize, one: &str, many: &str) -> String {
     }
 }
 
+/// How long the library is kept, for the periods Settings offers and any other.
+pub fn keeps_words(days: u32) -> String {
+    match days {
+        30 => "1 month".to_owned(),
+        90 => "3 months".to_owned(),
+        365 => "1 year".to_owned(),
+        1095 => "3 years".to_owned(),
+        days => count(days as usize, "day", "days"),
+    }
+}
+
 /// `Phone`, `Phone and Laptop`, `Phone, Laptop and Tablet`.
 pub fn list(names: &[String]) -> String {
     match names {
