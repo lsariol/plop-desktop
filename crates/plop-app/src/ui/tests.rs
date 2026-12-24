@@ -483,7 +483,7 @@ enum Act {
 /// A scene, the window's size, what's done in it and the picture's name.
 type InLibrary = (&'static str, (f32, f32), Option<Act>, &'static str);
 
-const LIBRARY: [InLibrary; 13] = [
+const LIBRARY: [InLibrary; 14] = [
     ("received", (900., 1000.), None, "received-tiles"),
     (
         "received",
@@ -516,6 +516,12 @@ const LIBRARY: [InLibrary; 13] = [
         (900., 660.),
         Some(Act::Keys("right menu")),
         "received-menu",
+    ),
+    (
+        "received",
+        (900., 660.),
+        Some(Act::Keys("right enter")),
+        "received-details",
     ),
 ];
 
