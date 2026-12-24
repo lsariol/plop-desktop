@@ -38,6 +38,69 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# Encryption, hashing and compression are far too slow unoptimized to test with.
-[profile.dev.package."*"]
-opt-level = 2
+# Only what's far too slow to test with otherwise is optimized: compiling takes twice as long if
+# everything is.
+[profile.dev.package]
+"*" = { opt-level = 0, debug = false }
+# Encryption, compression, pictures, text and the database.
+adler2 = { opt-level = 2 }
+aes = { opt-level = 2 }
+aes-gcm = { opt-level = 2 }
+aws-lc-rs = { opt-level = 2 }
+aws-lc-sys = { opt-level = 2 }
+bytemuck = { opt-level = 2 }
+chacha20 = { opt-level = 2 }
+cosmic-text = { opt-level = 2 }
+crc32fast = { opt-level = 2 }
+curve25519-dalek = { opt-level = 2 }
+digest = { opt-level = 2 }
+ed25519-dalek = { opt-level = 2 }
+etagere = { opt-level = 2 }
+fdeflate = { opt-level = 2 }
+flate2 = { opt-level = 2 }
+fontdb = { opt-level = 2 }
+gpui-pre-sum-tree = { opt-level = 2 }
+harfrust = { opt-level = 2 }
+hkdf = { opt-level = 2 }
+hmac = { opt-level = 2 }
+hpke = { opt-level = 2 }
+image = { opt-level = 2 }
+image-webp = { opt-level = 2 }
+libsqlite3-sys = { opt-level = 2 }
+miniz_oxide = { opt-level = 2 }
+png = { opt-level = 2 }
+polyval = { opt-level = 2 }
+read-fonts = { opt-level = 2 }
+resvg = { opt-level = 2 }
+ropey = { opt-level = 2 }
+rustybuzz = { opt-level = 2 }
+sha1 = { opt-level = 2 }
+sha2 = { opt-level = 2 }
+simd-adler32 = { opt-level = 2 }
+skrifa = { opt-level = 2 }
+slotmap = { opt-level = 2 }
+swash = { opt-level = 2 }
+taffy = { opt-level = 2 }
+tiny-skia = { opt-level = 2 }
+tiny-skia-path = { opt-level = 2 }
+ttf-parser = { opt-level = 2 }
+universal-hash = { opt-level = 2 }
+usvg = { opt-level = 2 }
+x25519-dalek = { opt-level = 2 }
+zstd = { opt-level = 2 }
+zstd-safe = { opt-level = 2 }
+zstd-sys = { opt-level = 2 }
+zune-core = { opt-level = 2 }
+zune-inflate = { opt-level = 2 }
+zune-jpeg = { opt-level = 2 }
+# Drawing.
+gpui-base = { opt-level = 1 }
+gpui-component = { opt-level = 1 }
+gpui-pre = { opt-level = 1 }
+gpui-pre-scheduler = { opt-level = 1 }
+gpui-pre-windows = { opt-level = 1 }
+hashbrown = { opt-level = 1 }
+lyon_path = { opt-level = 1 }
+lyon_tessellation = { opt-level = 1 }
+rustc-hash = { opt-level = 1 }
+smallvec = { opt-level = 1 }
