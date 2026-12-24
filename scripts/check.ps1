@@ -3,7 +3,7 @@
 param([string]$Only = "")
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
-$ok = [char]0x2713; $warn = '!'; $fail = [char]0x2717
+$ok = [char]0x2713; $fail = [char]0x2717
 
 $names = 'rustfmt', 'clippy', 'tests', 'cargo-deny'
 $chosen = @($Only -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
@@ -27,9 +27,8 @@ function Step([string]$Name, [scriptblock]$Command) {
 Step 'rustfmt' { cargo fmt --all --check }
 Step 'clippy' { cargo clippy --workspace --all-targets -- -D warnings }
 Step 'tests' { cargo test --workspace }
-if ('cargo-deny' -in $chosen -or (Get-Command cargo-deny -ErrorAction SilentlyContinue)) {
-    Step 'cargo-deny' { cargo deny check }
-} elseif (-not $chosen) {
-    Write-Host "$warn cargo-deny is not installed, so licenses and advisories were not checked. Install it with: cargo install --locked cargo-deny" -ForegroundColor Yellow
+Step 'cargo-deny' {
+    $folder = & "$PSScriptRoot\get-tool.ps1" cargo-deny
+    if ($LASTEXITCODE -eq 0) { & "$folder\cargo-deny.exe" check }
 }
 Write-Host "$ok $(if ($chosen) { $chosen -join ', ' } else { 'All checks' }) passed." -ForegroundColor Green

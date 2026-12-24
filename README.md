@@ -40,7 +40,6 @@ To build it:
 
 - [Rust](https://rustup.rs) with the MSVC toolchain, which needs Visual Studio's C++ build tools.
   The right version installs itself on the first build.
-- For the full checks: cargo-deny (`cargo install --locked cargo-deny`).
 
 ## Getting started
 

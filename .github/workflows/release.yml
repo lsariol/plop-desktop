@@ -27,13 +27,6 @@ jobs:
           ref: ${{ github.event.release.tag_name }}
           persist-credentials: false
 
-      - name: Tools
-        shell: pwsh
-        run: >-
-          powershell -File scripts/get-tool.ps1
-          -Url https://github.com/EmbarkStudios/cargo-deny/releases/download/0.20.2/cargo-deny-0.20.2-x86_64-pc-windows-msvc.tar.gz
-          -Sha256 975a22143262fd27476d19ee00c7af67978426e40e1dee94eed6bbade1cf87dc
-
       - name: Lints
         shell: pwsh
         run: powershell -File scripts/check.ps1 -Only "rustfmt,cargo-deny,clippy"
@@ -54,8 +47,6 @@ jobs:
   package:
     runs-on: windows-2025
     timeout-minutes: 60
-    env:
-      INLAY_COMMIT: ad85e6220f89b51919c4d794ea82b6e9a1e20dff # v0.1.1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,17 +65,9 @@ jobs:
           }
           "VERSION=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
-      - name: Tools
+      - name: Velopack
         shell: pwsh
-        run: |
-          powershell -File scripts/get-tool.ps1 `
-            -Url https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/cargo-about-0.9.3-x86_64-pc-windows-msvc.tar.gz `
-            -Sha256 9e2942533ef1c592c4a70bdb384cae1550a3f5fc9ae40379b6662e3d2f16fe02
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          dotnet tool install -g vpk --version 1.3.39-g8d2844f
-          if ($LASTEXITCODE -ne 0) { exit 1 }
-          cargo install --locked --git https://github.com/lsariol/inlay --rev $env:INLAY_COMMIT inlay inlay-setup
-          if ($LASTEXITCODE -ne 0) { exit 1 }
+        run: dotnet tool install -g vpk --version 1.3.39-g8d2844f
 
       # With it, the new version also gets a small update file. The first release has none before it.
       - name: Latest release
