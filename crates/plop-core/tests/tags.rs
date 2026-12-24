@@ -548,6 +548,60 @@ async fn a_server_set_back_to_an_old_state_gets_the_tags_again() {
     assert_eq!(names_on(&desk, &thing).await, ["Work"]);
 }
 
+/// What was done while away has to reach a server that was set back meanwhile, whether it still
+/// has the tag or not.
+async fn after_the_server_was_set_back(has_tag: bool) {
+    let (server, mut desk) = start().await;
+    let (account, _) = desk.account();
+    let phone = Phone::new(&server, &mut desk).await.id;
+    let empty = server.back_up_tags(&account);
+    let thing = item(&desk, phone, &["Work"]).await;
+    let work = desk.tag("Work").await;
+    until(|| server.tags(&account).len() == 1).await;
+    let with_work = server.back_up_tags(&account);
+    for name in ["Home", "Trip"] {
+        create(&desk, name).await;
+    }
+    until(|| server.count("GET tags?after=3") > 0).await;
+    be_away(&server);
+    rename(&desk, work, "Job").await;
+    create(&desk, "New").await;
+    let home = desk.tag("Home").await;
+    let color = TagChange::Color(Some(TagColor::Teal));
+    desk.run(Command::ChangeTag {
+        tag: home,
+        change: color,
+    })
+    .await;
+    desk.stop();
+    match has_tag {
+        true => with_work(),
+        false => empty(),
+    }
+    server.stop_judging();
+    desk.start();
+    // One that nothing has and nobody changed is lost with the server's state.
+    desk.until_tags(&[("Home", 0), ("Job", 1), ("New", 0)])
+        .await;
+    until(|| server.tags(&account).len() == 3).await;
+    let there = server.tags(&account);
+    assert!(there.iter().any(|tag| tag.id == work && tag.name == "Job"));
+    let home = there.iter().find(|tag| tag.id == home).unwrap();
+    assert_eq!(home.color.as_deref(), Some("teal"));
+    assert_eq!(names_on(&desk, &thing).await, ["Job"]);
+    assert!(desk.notices.is_empty(), "{:?}", desk.notices);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_changed_while_a_server_lost_its_tags_reaches_it() {
+    after_the_server_was_set_back(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_changed_while_a_server_was_set_back_a_little_reaches_it() {
+    after_the_server_was_set_back(true).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_that_makes_no_sense_changes_nothing() {
     let (server, mut desk) = start().await;

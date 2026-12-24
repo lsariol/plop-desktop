@@ -106,12 +106,24 @@ impl Store {
 
     // Lining up with the server
 
-    /// Starts over with a server that lost what it knew: the tags items here have are handed in
-    /// again, under the same IDs.
+    /// Starts over with a server that lost what it knew: the tags that items here have are handed
+    /// in again, under the same IDs, and then everything it hasn't heard yet.
     pub fn start_tags_over(&self) -> Result<()> {
         let mut db = self.db();
         let change = db.transaction()?;
-        forget_list(&change)?;
+        let unheard = unheard(&change)?;
+        change.execute("DELETE FROM tag_changes", [])?;
+        for (id, tag) in server_list(&change)?.0 {
+            if unheard.iter().any(|(_, change)| change.needs(&id)) || is_used(&change, &id)? {
+                add_change(&change, &create(id, tag))?;
+            }
+        }
+        for (_, unheard) in &unheard {
+            add_change(&change, unheard)?;
+        }
+        change.execute("DELETE FROM server_tags", [])?;
+        forget_progress(&change)?;
+        lay_over(&change)?;
         change.commit()?;
         Ok(())
     }
@@ -340,9 +352,8 @@ pub(super) fn read_list(db: &Connection) -> Result<List> {
     Ok(List(tags))
 }
 
-/// Works out the list anew from the server's and from what the server hasn't heard yet.
-fn lay_over(db: &Connection) -> Result<()> {
-    let mut list = List::default();
+/// The account's live tags as the server last gave them.
+fn server_list(db: &Connection) -> Result<List> {
     let mut query = db.prepare_cached("SELECT id, name, color, pinned FROM server_tags")?;
     let read = |row: &Row<'_>| {
         let id = fixed(row, 0)?;
@@ -354,10 +365,13 @@ fn lay_over(db: &Connection) -> Result<()> {
         };
         Ok((id, tag))
     };
-    for tag in query.query_map([], read)? {
-        let (id, tag) = tag?;
-        list.0.insert(id, tag);
-    }
+    let tags = query.query_map([], read)?.collect::<Result<_, _>>()?;
+    Ok(List(tags))
+}
+
+/// Works out the list anew from the server's and from what the server hasn't heard yet.
+fn lay_over(db: &Connection) -> Result<()> {
+    let mut list = server_list(db)?;
     let mut query = db.prepare_cached("SELECT change FROM tag_changes ORDER BY number")?;
     for change in query.query_map([], |row| json::<Change>(row, 0))? {
         list.apply(&change?);
@@ -467,19 +481,32 @@ pub(super) fn forget_list(db: &Connection) -> Result<()> {
     }
     db.execute_batch("DELETE FROM server_tags; DELETE FROM tag_changes;")?;
     for (id, tag) in list.live() {
-        let used = "SELECT 1 FROM item_tags WHERE tag = ?1";
-        let used = db.query_row(used, [blob(id)], |_| Ok(())).optional()?;
-        if used.is_some() {
-            let create = Change::Create {
-                id: *id,
-                name: tag.name.clone(),
-                color: tag.color.clone(),
-                pinned: tag.pinned,
-            };
-            add_change(db, &create)?;
+        if is_used(db, id)? {
+            add_change(db, &create(*id, tag.clone()))?;
         }
     }
+    forget_progress(db)?;
+    lay_over(db)
+}
+
+fn is_used(db: &Connection, tag: &Id) -> Result<bool> {
+    let used = "SELECT 1 FROM item_tags WHERE tag = ?1 LIMIT 1";
+    let used = db.query_row(used, [blob(tag)], |_| Ok(())).optional()?;
+    Ok(used.is_some())
+}
+
+fn create(id: Id, tag: Known) -> Change {
+    Change::Create {
+        id,
+        name: tag.name,
+        color: tag.color,
+        pinned: tag.pinned,
+    }
+}
+
+/// Forgets how far this device was with the server's list.
+fn forget_progress(db: &Connection) -> Result<()> {
     let gone = "DELETE FROM meta WHERE key IN (?1, ?2)";
     db.execute(gone, [REVISION, NO_ROOM])?;
-    lay_over(db)
+    Ok(())
 }

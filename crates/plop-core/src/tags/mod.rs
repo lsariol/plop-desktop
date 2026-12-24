@@ -209,25 +209,28 @@ pub(crate) fn delete(core: &Core, tag: &Id) -> Result<()> {
 
 // The server
 
-/// Hands in what changed here, then asks for what changed elsewhere. Only one may run at a time,
+/// Hands in what changed here, then takes in what changed elsewhere. Only one may run at a time,
 /// so changes reach the server in order.
 pub(crate) async fn sync(core: &Core, session: &Session) -> Result<()> {
-    hand_in_all(core, session).await?;
-    let known = core.store.tags_revision()?;
-    let mut found = session.api.tags(known).await?;
-    if known.is_some_and(|known| found.revision < known) {
-        // The server was set back to an older state, so what's missing there wasn't deleted.
-        core.store.start_tags_over()?;
-        hand_in_all(core, session).await?;
-        found = session.api.tags(None).await?;
+    let mut is_handed_in = false;
+    loop {
+        // Asked for first, since a server that was set back would take a change of a tag it lost
+        // for a change of a tag that was deleted.
+        let known = core.store.tags_revision()?;
+        let found = session.api.tags(known).await?;
+        if known.is_some_and(|known| found.revision < known) {
+            core.store.start_tags_over()?;
+            is_handed_in = false;
+        } else if !is_handed_in && !core.store.unheard_changes(0, 1)?.is_empty() {
+            hand_in_all(core, session).await?;
+            is_handed_in = true;
+        } else {
+            let is_news = core
+                .store
+                .hear_tags(found.revision, found.complete, &found.tags)?;
+            return if is_news { core.show_tags() } else { Ok(()) };
+        }
     }
-    if core
-        .store
-        .hear_tags(found.revision, found.complete, &found.tags)?
-    {
-        core.show_tags()?;
-    }
-    Ok(())
 }
 
 async fn hand_in_all(core: &Core, session: &Session) -> Result<()> {

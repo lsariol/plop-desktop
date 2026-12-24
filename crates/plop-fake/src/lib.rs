@@ -151,6 +151,13 @@ impl FakeServer {
         self.fake.state().account(account).tags = Default::default();
     }
 
+    /// Makes a backup of the tags. Call what it returns to go back to it.
+    pub fn back_up_tags(&self, account: &Id) -> impl FnOnce() + use<> {
+        let (fake, account) = (self.fake.clone(), *account);
+        let backup = fake.state().account(&account).tags.clone();
+        move || fake.state().account(&account).tags = backup
+    }
+
     /// Lets a device be woken while it's offline.
     pub fn wake(&self, account: &Id, device: &Id) {
         let mut state = self.fake.state();
