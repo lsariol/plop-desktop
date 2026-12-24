@@ -9,6 +9,7 @@ mod upgrade_tests;
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use plop_protocol::{ContentKey, Fixed, Hash, Id, KeyStatement, Manifest, Signature, Statement};
 use rusqlite::types::Type;
@@ -36,6 +37,9 @@ const MIGRATIONS: [(&str, Rest); 3] = [
 fn nothing_more(_: &Connection) -> Result<()> {
     Ok(())
 }
+
+/// How long a change waits for another program that uses the database.
+const PATIENCE: Duration = Duration::from_secs(5);
 
 pub(crate) struct Store(Mutex<Connection>);
 
@@ -139,9 +143,9 @@ impl Store {
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
-             PRAGMA secure_delete = ON;
-             PRAGMA busy_timeout = 5000;",
+             PRAGMA secure_delete = ON;",
         )?;
+        db.busy_timeout(PATIENCE)?;
         for (at, (sql, rest)) in MIGRATIONS.iter().enumerate().skip(found as usize) {
             let change = db.transaction()?;
             change.execute_batch(sql)?;

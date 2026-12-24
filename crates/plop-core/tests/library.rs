@@ -109,6 +109,8 @@ fn record(desk: &mut Desk, sql: &str, values: &[&dyn rusqlite::ToSql]) {
     desk.stop();
     let db = rusqlite::Connection::open(desk.options.data_folder.join("plop.db")).unwrap();
     db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    // As Plop itself does.
+    db.execute_batch("PRAGMA secure_delete = ON").unwrap();
     db.execute(sql, values).unwrap();
     drop(db);
     desk.start();
@@ -572,6 +574,63 @@ async fn old_items_are_forgotten_if_the_person_wants_that() {
     assert_eq!(all(&desk).await[0].id, dear);
     desk.run(keeps(None)).await;
     assert_eq!(desk.snapshot().settings.library_keeps, None);
+}
+
+/// Which of these words are in the database's files, just as they are on the disk.
+fn on_disk<'a>(desk: &Desk, words: &[&'a str]) -> Vec<&'a str> {
+    let files = names(&desk.options.data_folder).into_iter();
+    let files = files.filter(|name| !name.ends_with("-shm"));
+    let read = |name| fs::read(desk.options.data_folder.join(name)).unwrap();
+    let files: Vec<Vec<u8>> = files.map(|name| read(name).to_ascii_lowercase()).collect();
+    let is_there = |word: &&str| {
+        let has = |file: &Vec<u8>| file.windows(word.len()).any(|w| w == word.as_bytes());
+        files.iter().any(has)
+    };
+    words.iter().copied().filter(is_there).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_file_of_the_database_keeps_forgotten_words() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let words = ["zanzibarquokka", "wombatplatypus", "axolotlnarwhal"];
+    let mut items = vec![];
+    for word in words {
+        items.push(receive(&phone, &mut desk, Some(word), &[]).await.0);
+    }
+    assert_eq!(on_disk(&desk, &words), words);
+    let items: [Id; 3] = items.try_into().unwrap();
+    let forget = vec![items[0]];
+    desk.run(Command::Forget { items: forget }).await;
+    assert_eq!(on_disk(&desk, &words), words[1..]);
+    assert_eq!(delete(&desk, items[1]).await, []);
+    assert_eq!(on_disk(&desk, &words), words[2..]);
+    let sql = "UPDATE transfers SET added_at = 1, finished_at = 1";
+    record(&mut desk, sql, &[]);
+    desk.until_online().await;
+    desk.run(Command::SetLibraryKeeps { days: Some(9) }).await;
+    assert!(all(&desk).await.is_empty());
+    assert_eq!(on_disk(&desk, &words), [""; 0]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn forgotten_words_go_once_nobody_reads_the_database() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let words = ["zanzibarquokka"];
+    let (id, _) = receive(&phone, &mut desk, Some(words[0]), &[]).await;
+    let reader = rusqlite::Connection::open(desk.options.data_folder.join("plop.db")).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let count = "SELECT count(*) FROM transfers";
+    let count = || reader.query_row(count, [], |row| row.get::<_, i64>(0));
+    assert_eq!(count().unwrap(), 1);
+    let started = std::time::Instant::now();
+    desk.run(Command::Forget { items: vec![id] }).await;
+    assert!(started.elapsed().as_secs() < 3, "nobody waits for a reader");
+    assert_eq!(count().unwrap(), 1, "it still sees the database as it was");
+    assert_eq!(on_disk(&desk, &words), words);
+    drop(reader);
+    until(|| on_disk(&desk, &words).is_empty()).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

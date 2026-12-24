@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use plop_protocol::Id;
 use tokio::runtime::Handle;
-use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Notify, broadcast};
 use tokio::task::JoinHandle;
 
 use crate::error::{Error, Result};
@@ -99,7 +99,8 @@ impl Default for Timing {
 pub struct Engine {
     core: Arc<Core>,
     runtime: Handle,
-    tidying: JoinHandle<()>,
+    /// What it does by itself, whether or not anyone is signed in.
+    tasks: [JoinHandle<()>; 2],
 }
 
 impl Engine {
@@ -114,8 +115,15 @@ impl Engine {
         let core = open().inspect_err(|error: &Error| {
             tracing::error!(err = %error.for_log(), "the engine couldn't start");
         })?;
+        core.traces.notify_one();
         Ok(Self {
-            tidying: tokio::spawn(library::keep_tidy(Arc::downgrade(&core))),
+            tasks: [
+                tokio::spawn(library::keep_tidy(Arc::downgrade(&core))),
+                tokio::spawn(library::keep_clear(
+                    Arc::downgrade(&core),
+                    core.traces.clone(),
+                )),
+            ],
             core,
             runtime: Handle::current(),
         })
@@ -219,7 +227,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.tidying.abort();
+        self.tasks.iter().for_each(JoinHandle::abort);
         self.core.end_session();
     }
 }
@@ -408,6 +416,8 @@ pub(crate) struct Core {
     session: Mutex<Option<Arc<crate::account::Session>>>,
     /// How often the database failed since it last worked. None while it works.
     database_failures: Mutex<Option<u64>>,
+    /// Something that was forgotten left traces that couldn't be cleared yet.
+    pub traces: Arc<Notify>,
     /// Held by a command that changes who is signed in.
     pub signing: tokio::sync::Mutex<()>,
 }
@@ -454,6 +464,7 @@ impl Core {
             }),
             session: Mutex::new(None),
             database_failures: Mutex::new(None),
+            traces: Arc::default(),
             signing: tokio::sync::Mutex::new(()),
         }))
     }

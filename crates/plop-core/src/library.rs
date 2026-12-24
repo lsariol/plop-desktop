@@ -1,14 +1,15 @@
 //! The library: reading it, and what the person does with its items.
 
-use std::sync::Weak;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use plop_protocol::Id;
+use tokio::sync::Notify;
 
-use crate::engine::Core;
+use crate::engine::{Backoff, Core};
 use crate::error::{Error, Result, disk_words};
 use crate::recycling::{InUse, move_to_bin};
 use crate::store::{StoredTransfer, now};
@@ -152,6 +153,41 @@ fn tell_gone(core: &Core, items: Vec<Id>) {
     }
 }
 
+// Leaving no traces
+
+/// Clears the words of what was forgotten out of the database's other files, or has it done soon.
+fn clear_traces(core: &Core) {
+    if !are_traces_cleared(core) {
+        core.traces.notify_one();
+    }
+}
+
+fn are_traces_cleared(core: &Core) -> bool {
+    core.store.empty_log().unwrap_or_else(|error| {
+        tracing::warn!(err = %error.for_log(), "couldn't clear the traces of what was forgotten");
+        false
+    })
+}
+
+/// Clears traces that couldn't be cleared at once, also those of an earlier run that was cut off.
+pub(crate) async fn keep_clear(core: Weak<Core>, traces: Arc<Notify>) {
+    let Some(mut backoff) = core.upgrade().map(|c| Backoff::new(&c.options.timing)) else {
+        return;
+    };
+    loop {
+        traces.notified().await;
+        loop {
+            tokio::time::sleep(backoff.next()).await;
+            let Some(core) = core.upgrade() else { return };
+            let clearing = tokio::task::spawn_blocking(move || are_traces_cleared(&core));
+            if clearing.await.unwrap_or(false) {
+                break;
+            }
+        }
+        backoff.reset();
+    }
+}
+
 // Changing
 
 pub(crate) fn set_tags(core: &Core, items: &[Id], add: &[Id], remove: &[Id]) -> Result<()> {
@@ -222,14 +258,18 @@ pub(crate) fn forget(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> {
             });
         }
     }
-    tell_gone(core, core.store.forget(items)?);
+    let gone = core.store.forget(items)?;
+    if !gone.is_empty() {
+        clear_traces(core);
+    }
+    tell_gone(core, gone);
     Ok(left)
 }
 
 /// Moves what Plop saved to the Recycle Bin. An item is forgotten only once all of it is there.
 pub(crate) fn delete_files(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> {
     let in_use = InUse::new(core.store.files_being_sent()?);
-    let mut left = Vec::new();
+    let (mut left, mut has_traces) = (Vec::new(), false);
     for some in items.chunks(AT_ONCE) {
         let mut done = Vec::new();
         for id in some {
@@ -250,7 +290,11 @@ pub(crate) fn delete_files(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> 
                 }),
             }
         }
+        has_traces |= !done.is_empty();
         tell_gone(core, done);
+    }
+    if has_traces {
+        clear_traces(core);
     }
     Ok(left)
 }
@@ -298,6 +342,7 @@ fn tidy(core: &Core) -> Result<()> {
     let forgotten = core.store.forget(&old)?;
     if !forgotten.is_empty() {
         tracing::info!(items = forgotten.len(), "forgot items older than wanted");
+        clear_traces(core);
     }
     tell_gone(core, forgotten);
     Ok(())

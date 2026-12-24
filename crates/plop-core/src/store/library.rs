@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use plop_protocol::{Hash, Id};
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params, params_from_iter};
 
 use super::{Store, blob, fixed, json, now, tags, text, to_path, to_text};
 use crate::error::Result;
@@ -443,6 +443,23 @@ impl Store {
             change.commit()?;
         }
         Ok(gone)
+    }
+
+    /// Empties the log beside the database, which still has the words of what was forgotten. False
+    /// if another program reads it just now.
+    pub fn empty_log(&self) -> Result<bool> {
+        let db = self.db();
+        // Everything here would wait along, so it's better tried again.
+        db.busy_timeout(Duration::ZERO)?;
+        let emptied = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, bool>(0)
+        });
+        db.busy_timeout(super::PATIENCE)?;
+        match emptied {
+            Ok(is_busy) => Ok(!is_busy),
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn forgotten(&self, id: &Id) -> Result<Option<Ended>> {
