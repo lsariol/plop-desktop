@@ -579,7 +579,8 @@ impl Store {
         let db = self.db();
         let mut query = db.prepare_cached(
             "SELECT f.path FROM transfers t JOIN files f ON f.transfer = t.id
-             WHERE t.settled = 0 AND t.state = 'sending' AND f.path IS NOT NULL",
+             WHERE t.settled = 0 AND t.state = 'sending' AND f.path IS NOT NULL
+                AND NOT t.damaged",
         )?;
         let paths = query
             .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?

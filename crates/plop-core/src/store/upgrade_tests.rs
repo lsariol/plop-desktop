@@ -307,6 +307,30 @@ fn what_cant_be_read_doesnt_stop_an_upgrade() {
     }
 }
 
+#[test]
+fn a_damaged_send_does_not_hide_what_else_is_being_sent() {
+    let folder = Folder::new();
+    let file = folder.database();
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch(
+        r"UPDATE transfers SET state = 'sending', settled = 0, finished_at = NULL
+              WHERE direction = 'outgoing';
+          INSERT INTO files (transfer, position, name, size, path)
+              SELECT id, 90, 'a.txt', 1, 'C:\a.txt' FROM transfers WHERE direction = 'outgoing';
+          UPDATE files SET path = X'01' WHERE position = 90 AND transfer =
+              (SELECT min(id) FROM transfers WHERE direction = 'outgoing');",
+    )
+    .unwrap();
+    let sends = "SELECT count(*) FROM transfers WHERE direction = 'outgoing'";
+    let sends: i64 = db.query_row(sends, [], |row| row.get(0)).unwrap();
+    assert!(sends > 1);
+    drop(db);
+    let store = Store::open(&file, has_room).unwrap();
+    let mut sent = store.files_being_sent().unwrap();
+    sent.retain(|path| path.ends_with("a.txt"));
+    assert_eq!(sent.len() as i64, sends - 1);
+}
+
 fn files(folder: &Folder) -> Vec<String> {
     let files = std::fs::read_dir(&folder.0).unwrap();
     let mut names: Vec<String> = files
