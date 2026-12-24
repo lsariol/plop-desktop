@@ -962,6 +962,7 @@ fn transfer(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
         saved_bytes: 0,
         retries: 0,
         route: None,
+        redirect_to: None,
         folder: Some(r"C:\Users\Sam\Documents\Plop".into()),
         added_at: arrived(ago),
         finished_at: Some(arrived(ago)),

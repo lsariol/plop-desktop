@@ -68,7 +68,7 @@ impl Desk {
             folder.0.join("data"),
             folder.0.join("received"),
             secrets,
-            "0.0.0",
+            env!("CARGO_PKG_VERSION"),
         );
         options.timing = Timing {
             first_retry: Duration::from_millis(30),

@@ -148,6 +148,7 @@ pub fn transfer_of(item: &Item, text: Option<&String>, files: &[ItemFile]) -> Tr
         saved_bytes: 0,
         retries: 0,
         route: None,
+        redirect_to: None,
         folder: item.folder.clone(),
         added_at: item.at,
         finished_at: Some(item.at),

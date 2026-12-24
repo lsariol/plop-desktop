@@ -794,6 +794,7 @@ pub mod tests {
             saved_bytes: 0,
             retries: 0,
             route: None,
+            redirect_to: None,
             folder: Some(r"C:\Plop\1".into()),
             added_at: 1,
             finished_at: Some(2),
