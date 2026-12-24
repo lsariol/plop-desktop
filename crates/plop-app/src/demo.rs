@@ -711,6 +711,18 @@ fn now() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
+/// When something arrived. Tests count back from the end of today, so the same things are from
+/// today whatever time it is.
+fn arrived(ago: i64) -> i64 {
+    let from = match cfg!(test) {
+        true => jiff::ZonedDateTime::now()
+            .end_of_day()
+            .map(|end| end.timestamp().as_second()),
+        false => Ok(now()),
+    };
+    from.expect("today has an end") - ago
+}
+
 fn id(number: u8) -> Id {
     let mut bytes = [number.wrapping_mul(57); 16];
     bytes[1] = number.wrapping_mul(23);
@@ -842,8 +854,8 @@ fn transfer(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
         total_bytes: total,
         done_bytes: total,
         folder: Some(r"C:\Users\Sam\Documents\Plop".into()),
-        added_at: now() - ago,
-        finished_at: Some(now() - ago),
+        added_at: arrived(ago),
+        finished_at: Some(arrived(ago)),
         expires_at: None,
     }
 }
@@ -882,8 +894,8 @@ fn many(count: u32) -> Vec<Transfer> {
             bytes[..4].copy_from_slice(&number.to_be_bytes());
             Transfer {
                 id: Id::from_slice(&bytes).expect("an ID has 16 bytes"),
-                added_at: now() - ago,
-                finished_at: Some(now() - ago),
+                added_at: arrived(ago),
+                finished_at: Some(arrived(ago)),
                 ..kind.clone()
             }
         })

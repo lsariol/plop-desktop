@@ -1586,13 +1586,17 @@ mod tests {
             assert_eq!(items.selected.len(), 5000);
             assert!(items.selecting.is_none());
         });
-        press("up shift-home", cx);
+        press("up", cx);
+        wait(cx);
+        let (place, columns) = items.read_with(cx, |items, _| {
+            (items.current.unwrap().index, items.shelf.columns)
+        });
+        // The row above can be a shorter one, where another day ends.
+        assert!((4999 - columns..4999).contains(&place), "{place}");
+        press("shift-home", cx);
         wait(cx);
         let selected = items.read_with(cx, |items, _| items.selected.len());
-        assert_eq!(
-            selected,
-            5000 - items.read_with(cx, |items, _| items.shelf.columns)
-        );
+        assert_eq!(selected, place + 1);
     }
 
     #[gpui::test]
