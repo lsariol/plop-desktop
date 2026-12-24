@@ -254,6 +254,22 @@ fn a_question_never_hides_its_buttons(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_long_question_can_be_read_with_the_keyboard(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(theme::Forced(LIGHT, 2.25)));
+    draw("delete-many", SMALLEST, cx, |_, cx| {
+        let hidden = |cx: &mut VisualTestContext| {
+            let words = cx.debug_bounds("question").expect("there's a question");
+            words.bottom() - cx.debug_bounds("buttons").unwrap().top()
+        };
+        assert!(hidden(cx) > px(0.), "it should be too long for this window");
+        press("pagedown pagedown pagedown pagedown", cx);
+        assert!(hidden(cx) <= px(0.), "{:?}", hidden(cx));
+        press("home", cx);
+        assert!(hidden(cx) > px(0.));
+    });
+}
+
+#[gpui::test]
 fn removing_a_phone_asks_about_its_inbox(cx: &mut TestAppContext) {
     for (scene, size) in [("remove-phone", SMALLEST), ("remove-both", USUAL)] {
         draw(scene, size, cx, |_, cx| {

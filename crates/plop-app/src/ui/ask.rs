@@ -6,15 +6,15 @@ use std::mem::discriminant;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FocusHandle, Focusable as _,
-    InteractiveElement as _, IntoElement, KeyBinding, NoAction, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, KeyBinding, NoAction, ParentElement as _, Point, Render,
+    ScrollHandle, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::radio::RadioGroup;
 use gpui_component::{FocusableExt as _, WindowExt as _, h_flex, v_flex};
 use plop_core::{Command, Connection, Private, Problem, ProblemKind, TagChange};
 
-use super::scroll::{reach, scroll};
+use super::scroll::{reach, scroll, scroll_by_key};
 use super::widgets::{
     FirstClick, big, choice as choice_button, main_button, plain_button, ringed, row, soft,
     status_line, strong,
@@ -36,8 +36,10 @@ pub struct Ask {
     again: Entity<InputState>,
     /// A device's or a tag's name.
     name: Entity<InputState>,
-    /// Has the keyboard when one question leads to another.
+    /// Has the keyboard until it's moved to a button, so the words can be scrolled.
     focus: FocusHandle,
+    /// For the words, where there's no room for all of them.
+    scroll: ScrollHandle,
     first_click: FirstClick,
     busy: bool,
     error: Option<String>,
@@ -48,16 +50,13 @@ impl Ask {
     pub fn open(plop: Entity<Plop>, window: &mut Window, cx: &mut App) {
         let ask = cx.new(|cx| Self::new(plop.clone(), window, cx));
         let first = match plop.read(cx).asking {
-            Some(Asking::ChangePassword) => Some(&ask.read(cx).password),
+            Some(Asking::ChangePassword) => ask.read(cx).password.focus_handle(cx),
             Some(Asking::Rename(_) | Asking::NewTag | Asking::RenameTag(_)) => {
-                Some(&ask.read(cx).name)
+                ask.read(cx).name.focus_handle(cx)
             }
-            _ => None,
+            _ => ask.read(cx).focus.clone(),
         };
-        if let Some(field) = first {
-            let field = field.focus_handle(cx);
-            window.defer(cx, move |window, cx| field.focus(window, cx));
-        }
+        window.defer(cx, move |window, cx| first.focus(window, cx));
         window.open_dialog(cx, move |dialog, window, cx| {
             let plop = plop.clone();
             let p = cx.colors();
@@ -76,6 +75,15 @@ impl Ask {
                         .p(px(4.))
                         .key_context("Ask")
                         .track_focus(&ask.read(cx).focus)
+                        .on_key_down({
+                            let ask = ask.clone();
+                            move |event, window, cx| {
+                                if scroll_by_key(&ask.read(cx).scroll, &event.keystroke.key) {
+                                    cx.stop_propagation();
+                                    window.refresh();
+                                }
+                            }
+                        })
                         .child(ask.clone()),
                 )
                 .on_ok(|_, _, _| false)
@@ -104,6 +112,7 @@ impl Ask {
             if std::mem::replace(&mut kind, now) != now && now.is_some() {
                 this.first_click.wait();
                 this.focus.focus(window, cx);
+                this.scroll.set_offset(Point::default());
             }
             cx.notify();
         });
@@ -130,6 +139,7 @@ impl Ask {
             again,
             name,
             focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
             first_click: FirstClick::default(),
             busy: false,
             error: None,
@@ -595,7 +605,10 @@ impl Ask {
         let taken = px(65. + lines * cx.text_scale());
         let most = (window.viewport_size().height - taken).max(px(80.));
         // Room for the ring around the control that has the focus.
-        let content = scroll("question", content.p(px(4.))).max_height(most);
+        let content = scroll("question", content.p(px(4.)).pr(px(16.)))
+            .max_height(most)
+            .handle(self.scroll.clone())
+            .shows_bar();
         v_flex()
             .gap(px(12.))
             .child(div().m(px(-4.)).child(content))
@@ -706,6 +719,7 @@ fn what_keeping_does(is_online: bool) -> String {
 
 fn question(title: impl Into<SharedString>, words: impl Into<SharedString>) -> Div {
     v_flex()
+        .debug_selector(|| "question".into())
         .gap(px(16.))
         .child(big(title, 21.))
         .child(div().line_height(em(22.)).child(words.into()))

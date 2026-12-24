@@ -1,11 +1,12 @@
 //! Areas that scroll, and that follow the keyboard to a control outside the visible part.
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Div, ElementId, FocusHandle, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, RenderOnce, ScrollHandle, StatefulInteractiveElement as _,
     Styled as _, WeakFocusHandle, Window, div, point, px,
 };
-use gpui_component::scroll::ScrollableElement as _;
+use gpui_component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
 
 /// The space kept around a control that was scrolled to.
 const SPACE: Pixels = px(24.);
@@ -17,6 +18,7 @@ pub struct Scroll {
     content: Div,
     max_height: Option<Pixels>,
     handle: Option<ScrollHandle>,
+    shows_bar: bool,
 }
 
 pub fn scroll(id: impl Into<ElementId>, content: Div) -> Scroll {
@@ -25,7 +27,30 @@ pub fn scroll(id: impl Into<ElementId>, content: Div) -> Scroll {
         content,
         max_height: None,
         handle: None,
+        shows_bar: false,
     }
+}
+
+/// Moves an area as a key asks for, and answers whether the key does that.
+pub fn scroll_by_key(handle: &ScrollHandle, key: &str) -> bool {
+    const LINE: Pixels = px(48.);
+    let (offset, end) = (handle.offset(), handle.max_offset().y);
+    if end <= px(0.) {
+        return false;
+    }
+    let page = (handle.bounds().size.height - LINE).max(LINE);
+    let down = match key {
+        "up" => -LINE,
+        "down" => LINE,
+        "pageup" => -page,
+        "pagedown" => page,
+        "home" => -end,
+        "end" => end,
+        _ => return false,
+    };
+    let y = (offset.y - down).clamp(-end, px(0.));
+    handle.set_offset(point(offset.x, y));
+    true
 }
 
 impl Scroll {
@@ -37,6 +62,12 @@ impl Scroll {
     /// Lets whoever has the handle scroll it too.
     pub fn handle(mut self, handle: ScrollHandle) -> Self {
         self.handle = Some(handle);
+        self
+    }
+
+    /// Always says that there's more, for what has to be read.
+    pub fn shows_bar(mut self) -> Self {
+        self.shows_bar = true;
         self
     }
 }
@@ -98,7 +129,15 @@ impl RenderOnce for Scroll {
             None => place.h_full(),
         }
         .child(area)
-        .vertical_scrollbar(&handle)
+        .map(|place| match self.shows_bar {
+            true => place.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(Scrollbar::vertical(&handle).mode(ScrollbarMode::Always)),
+            ),
+            false => place.vertical_scrollbar(&handle),
+        })
     }
 }
 
