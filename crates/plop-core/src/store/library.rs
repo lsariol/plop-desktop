@@ -302,6 +302,9 @@ impl Store {
             text,
             files,
             history,
+            route: None,
+            saved_bytes: 0,
+            retries: 0,
         }))
     }
 

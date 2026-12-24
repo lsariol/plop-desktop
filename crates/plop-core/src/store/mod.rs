@@ -23,7 +23,9 @@ use serde::de::DeserializeOwned;
 use crate::api::{Capabilities, DeviceRecord, DeviceState};
 use crate::error::{Error, Result};
 use crate::kinds;
-use crate::view::{Direction, RECENT_TRANSFERS, Transfer, TransferFile, TransferState, Trouble};
+use crate::view::{
+    Direction, RECENT_TRANSFERS, Stage, Transfer, TransferFile, TransferState, Trouble,
+};
 
 use copies::Copied;
 pub(crate) use library::{Ended, Saved};
@@ -859,6 +861,12 @@ fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
             files: vec![],
             total_bytes: row.get::<_, i64>(10)?.cast_unsigned(),
             done_bytes: row.get::<_, i64>(11)?.cast_unsigned(),
+            stage: stage_of(state),
+            bytes_per_second: None,
+            seconds_left: None,
+            saved_bytes: 0,
+            retries: 0,
+            route: None,
             // Chosen before the files are there, so only a saved transfer shows it.
             folder: path(15)?.filter(|_| state == TransferState::Delivered),
             added_at: row.get(12)?,
@@ -873,6 +881,16 @@ fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
     })
 }
 
+/// What a transfer is doing, as far as its record tells.
+fn stage_of(state: TransferState) -> Option<Stage> {
+    match state {
+        TransferState::Receiving | TransferState::Sending => Some(Stage::Preparing),
+        TransferState::Saving => Some(Stage::Finishing),
+        TransferState::Sent => Some(Stage::WaitingForDevice),
+        _ => None,
+    }
+}
+
 fn files_of(db: &Connection, id: &Id) -> Result<Vec<TransferFile>> {
     let mut query = db.prepare_cached(
         "SELECT f.name, f.size, CASE WHEN t.direction = 'outgoing' OR t.state = 'delivered' THEN f.path END
@@ -883,6 +901,7 @@ fn files_of(db: &Connection, id: &Id) -> Result<Vec<TransferFile>> {
         Ok(TransferFile {
             name: row.get(0)?,
             size: row.get::<_, i64>(1)?.cast_unsigned(),
+            done_bytes: 0,
             path: row.get::<_, Option<String>>(2)?.map(PathBuf::from),
         })
     };

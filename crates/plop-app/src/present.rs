@@ -675,11 +675,18 @@ pub mod tests {
                 .map(|name| TransferFile {
                     name: (*name).into(),
                     size: 2048,
+                    done_bytes: 2048,
                     path: None,
                 })
                 .collect(),
             total_bytes: 2048,
             done_bytes: 2048,
+            stage: None,
+            bytes_per_second: None,
+            seconds_left: None,
+            saved_bytes: 0,
+            retries: 0,
+            route: None,
             folder: Some(r"C:\Plop\1".into()),
             added_at: 1,
             finished_at: Some(2),
@@ -725,6 +732,8 @@ pub mod tests {
             settings: Settings {
                 receive_folder: r"C:\Plop".into(),
                 library_keeps: None,
+                limits: Default::default(),
+                direct: true,
             },
             database_problem: None,
         }
