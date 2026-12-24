@@ -24,8 +24,9 @@ use crate::error::{Error, Result};
 use crate::events::retry_after;
 use crate::partial::read_at;
 use crate::store::{KnownDevice, NewTransfer, Outgoing, StoredTransfer, now};
+use crate::tags;
 use crate::transfers::{Hint, Moving, Progress, Stop, Transfers};
-use crate::view::{Direction, Event, Notice, TransferState, Trouble, sealed_size};
+use crate::view::{Direction, Event, LibraryChange, Notice, TransferState, Trouble, sealed_size};
 
 /// How often one transfer is started before it's given up. Whatever keeps it from finishing would
 /// otherwise make it upload the same bytes forever.
@@ -68,7 +69,7 @@ pub(crate) fn prepare(
         v: 1,
         created_at: now(),
         text: text.filter(|t| !t.is_empty()),
-        tags,
+        tags: tags::rules::unique(&tags),
         chunk_size: DEFAULT_CHUNK_SIZE,
         files: entries,
     };
@@ -228,7 +229,7 @@ pub(crate) async fn work(
     hint: &mut watch::Receiver<Hint>,
 ) -> Result<(), Stop> {
     let Some(known) = core.store.transfer(&id)? else {
-        return Ok(());
+        return forget(core, session, id).await;
     };
     let sending = Sending {
         core,
@@ -241,6 +242,21 @@ pub(crate) async fn work(
         TransferState::Sending => sending.send(hint).await,
         TransferState::Sent => sending.wait_for_receipt(hint).await,
         _ => sending.withdraw().await,
+    }
+}
+
+/// Makes sure the server drops a transfer whose record is gone from here.
+async fn forget(core: &Core, session: &Session, id: Id) -> Result<(), Stop> {
+    match session.api.cancel(&id).await {
+        Err(error)
+            if !matches!(
+                error.code(),
+                Some(Code::NotFound | Code::WrongState | Code::Conflict)
+            ) =>
+        {
+            Err(error.into())
+        }
+        _ => Ok(core.store.settle(&id)?),
     }
 }
 
@@ -379,6 +395,11 @@ impl Sending<'_> {
         if let Some(new) = self.core.store.transfer(&id)? {
             let new = Box::new(new.view);
             self.core.emit(Event::Replaced { old: self.id, new });
+            self.core.emit(Event::Library(LibraryChange {
+                added: vec![id],
+                changed: vec![],
+                gone: vec![self.id],
+            }));
         }
         Transfers::start(self.core, self.session, id, Direction::Outgoing);
         Ok(())
@@ -525,6 +546,9 @@ impl Sending<'_> {
 
     /// Records how the server says it ended. "Delivered" takes the destination's signature.
     fn conclude(&self, record: &TransferRecord) -> Result<(), Stop> {
+        if !self.core.store.exists(&self.id)? {
+            return Ok(self.core.store.settle(&self.id)?);
+        }
         match record.state {
             ServerState::Delivered if self.has_receipt(record, Outcome::Delivered) => {
                 let id = &self.id;

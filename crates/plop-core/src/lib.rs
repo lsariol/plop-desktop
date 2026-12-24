@@ -11,15 +11,18 @@ mod devices;
 mod engine;
 mod error;
 mod events;
+mod export;
 mod kinds;
 mod library;
 mod names;
 mod pairing;
 mod partial;
 mod receive;
+mod recycling;
 mod secrets;
 mod send;
 mod store;
+mod tags;
 mod transfers;
 mod view;
 

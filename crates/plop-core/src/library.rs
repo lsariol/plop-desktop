@@ -1,67 +1,32 @@
 //! The library: reading it, and what the person does with its items.
 
-use std::collections::BTreeMap;
+use std::sync::Weak;
+use std::time::Duration;
 
 use jiff::Timestamp;
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use plop_protocol::Id;
 
 use crate::engine::Core;
-use crate::error::{Error, Result};
-use crate::kinds;
+use crate::error::{Error, Result, disk_words};
+use crate::recycling::{InUse, move_to_bin};
+use crate::store::{StoredTransfer, now};
 use crate::view::{
-    Choices, Cursor, Day, Direction, ITEM_FILES, ITEM_LINKS, ITEM_TEXT, Item, ItemDetails,
-    ItemFile, MissingFile, Page, Query, Tag, Transfer,
+    Choices, Cursor, Day, Direction, Event, ItemDetails, LeftAlone, LibraryChange, MissingFile,
+    Page, Query, Transfer,
 };
 
-fn item_of(transfer: Transfer) -> ItemDetails {
-    let text = transfer.text.clone().filter(|text| !text.is_empty());
-    let files: Vec<ItemFile> = (0..)
-        .zip(transfer.files)
-        .map(|(position, file)| ItemFile {
-            position,
-            kind: kinds::of_file(&file.name, None),
-            may_open: file.path.as_deref().is_some_and(kinds::may_open),
-            name: file.name,
-            size: file.size,
-            path: file.path,
-        })
-        .collect();
-    let short = |text: &String| text.chars().take(ITEM_TEXT).collect::<String>();
-    let item = Item {
-        id: transfer.id,
-        direction: transfer.direction,
-        peer: transfer.peer,
-        peer_name: transfer.peer_name,
-        state: transfer.state,
-        reason: transfer.reason,
-        at: transfer.added_at,
-        text_is_cut: text.as_ref().is_some_and(|t| t.chars().count() > ITEM_TEXT),
-        links: kinds::links(text.as_deref().unwrap_or_default(), ITEM_LINKS),
-        files: files.iter().take(ITEM_FILES).cloned().collect(),
-        file_count: files.len() as u32,
-        total_bytes: transfer.total_bytes,
-        kinds: kinds::of_item(text.as_deref(), files.iter().map(|f| f.kind)),
-        text: text.as_ref().map(short),
-        tags: vec![],
-        favorite: false,
-        read: true,
-        folder: transfer.folder,
-    };
-    ItemDetails {
-        item,
-        text,
-        files,
-        history: vec![],
-    }
-}
+/// The most items a page has.
+const LONGEST_PAGE: usize = 500;
+/// How often what's too old is looked for.
+const TIDY_AGAIN: Duration = Duration::from_secs(6 * 3600);
+const DAY: i64 = 24 * 3600;
+/// How many deleted items are told of at once.
+const AT_ONCE: usize = 50;
+const NOT_OVER: &str = "It's still on its way. Wait until it's over, or cancel it first.";
 
-fn found(core: &Core, query: &Query) -> Result<Vec<ItemDetails>> {
-    let is_item = |t: &Transfer| t.direction == Direction::Outgoing || t.state.is_finished();
-    let recent = core.store.recent_transfers()?.into_iter();
-    let wanted = recent.filter(|t| is_item(t) && query.direction.is_none_or(|d| d == t.direction));
-    Ok(wanted.map(item_of).collect())
-}
+// Reading
 
 pub(crate) fn page(
     core: &Core,
@@ -69,60 +34,238 @@ pub(crate) fn page(
     after: Option<Cursor>,
     limit: usize,
 ) -> Result<Page> {
-    let items = found(core, query)?.into_iter().map(|found| found.item);
-    let mut items = items.skip_while(|i| after.is_some_and(|after| i.id != after.id));
-    if after.is_some() {
-        items.next();
-    }
-    let items: Vec<Item> = items.by_ref().take(limit).collect();
-    let next = items.last().filter(|_| items.len() == limit);
-    let next = next.map(|last| Cursor {
-        at: last.at,
-        id: last.id,
-    });
+    let limit = limit.clamp(1, LONGEST_PAGE);
+    let (items, next) = core.store.find_items(query, after, limit)?;
     Ok(Page { items, next })
 }
 
-pub(crate) fn count(core: &Core, query: &Query) -> Result<u64> {
-    Ok(found(core, query)?.len() as u64)
-}
-
 pub(crate) fn days(core: &Core, query: &Query) -> Result<Vec<Day>> {
-    let mut days = BTreeMap::new();
-    for found in found(core, query)? {
-        let at = Timestamp::from_second(found.item.at).unwrap_or_default();
-        *days
-            .entry(at.to_zoned_datetime(TimeZone::system()).date())
-            .or_default() += 1;
-    }
-    let days = days.into_iter().rev();
-    Ok(days.map(|(date, count)| Day { date, count }).collect())
+    let times = core.store.item_times(query)?;
+    Ok(by_day(&times, &TimeZone::system()))
 }
 
-pub(crate) fn choices(_: &Core) -> Result<Choices> {
-    Ok(Choices::default())
+/// Counts sorted times by the calendar of a time zone.
+fn by_day(times: &[i64], zone: &TimeZone) -> Vec<Day> {
+    let mut days: Vec<Day> = Vec::new();
+    for at in times {
+        let at = Timestamp::from_second(*at).unwrap_or_default();
+        let date: Date = at.to_zoned_datetime(zone.clone()).date();
+        match days.last_mut() {
+            Some(day) if day.date == date => day.count += 1,
+            _ => days.push(Day { date, count: 1 }),
+        }
+    }
+    days
+}
+
+pub(crate) fn choices(core: &Core) -> Result<Choices> {
+    Ok(Choices {
+        devices: core.store.device_choices()?,
+        formats: core.store.format_choices()?,
+    })
 }
 
 pub(crate) fn item(core: &Core, id: &Id) -> Result<Option<ItemDetails>> {
-    let found = found(core, &Query::default())?;
-    Ok(found.into_iter().find(|found| found.item.id == *id))
+    core.store.item_details(id)
 }
 
-pub(crate) fn look_for_files(_: &Core, _: &[Id]) -> Result<Vec<MissingFile>> {
-    Ok(vec![])
+/// One that can't be looked at, say on a drive that needs a password, isn't called missing.
+pub(crate) fn look_for_files(core: &Core, items: &[Id]) -> Result<Vec<MissingFile>> {
+    let mut missing = Vec::new();
+    for id in items {
+        for (position, path) in core.store.paths(id)? {
+            let is_missing = match std::fs::metadata(&path) {
+                Ok(found) => !found.is_file(),
+                Err(error) => is_absent(&error),
+            };
+            if is_missing {
+                missing.push(MissingFile {
+                    item: *id,
+                    position,
+                });
+            }
+        }
+    }
+    Ok(missing)
 }
 
-pub(crate) fn tags(_: &Core) -> Result<Vec<Tag>> {
-    Ok(vec![])
+pub(crate) fn is_absent(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    matches!(error.kind(), NotFound | NotADirectory)
 }
 
-pub(crate) fn quick_tags(_: &Core) -> Result<Vec<Tag>> {
-    Ok(vec![])
+// Telling
+
+/// What a transfer's new state means for the library.
+pub(crate) fn change(before: Option<&Transfer>, now: &StoredTransfer) -> Option<LibraryChange> {
+    let is_item = |t: &Transfer| t.direction == Direction::Outgoing || t.state.is_finished();
+    if !is_item(&now.view) {
+        return None;
+    }
+    // One that isn't among the recent ones was there before, unless there's still work to do.
+    let was_there = before.map_or(now.settled, is_item);
+    if !was_there {
+        return Some(LibraryChange {
+            added: vec![now.view.id],
+            ..LibraryChange::default()
+        });
+    }
+    let shown = |t: &Transfer| {
+        let (state, reason) = (t.state, t.reason.clone());
+        (
+            state,
+            reason,
+            t.files.clone(),
+            t.tags.clone(),
+            t.folder.clone(),
+        )
+    };
+    let is_same = before.is_some_and(|before| shown(before) == shown(&now.view));
+    (!is_same).then(|| changed(vec![now.view.id]))
 }
 
-pub(crate) fn suggest_tags(_: &Core, _: &str) -> Result<Vec<Tag>> {
-    Ok(vec![])
+fn changed(items: Vec<Id>) -> LibraryChange {
+    LibraryChange {
+        changed: items,
+        ..LibraryChange::default()
+    }
 }
+
+pub(crate) fn gone(items: Vec<Id>) -> Event {
+    Event::Library(LibraryChange {
+        gone: items,
+        ..LibraryChange::default()
+    })
+}
+
+fn tell_changed(core: &Core, items: Vec<Id>) {
+    if !items.is_empty() {
+        core.emit(Event::Library(changed(items)));
+    }
+}
+
+/// Tells that items were removed, and that fewer have their tags.
+fn tell_gone(core: &Core, items: Vec<Id>) {
+    if !items.is_empty() {
+        core.emit(gone(items));
+        core.emit(Event::Tags);
+    }
+}
+
+// Changing
+
+pub(crate) fn set_tags(core: &Core, items: &[Id], add: &[Id], remove: &[Id]) -> Result<()> {
+    let list = core.store.tag_list()?;
+    if add.iter().any(|tag| list.live_id(tag).is_none()) {
+        return Err(Error::refused(
+            "That tag isn't there any more. Choose another one.",
+        ));
+    }
+    let changed = core.store.set_tags(items, add, remove, now())?;
+    if !changed.is_empty() {
+        tell_changed(core, changed);
+        core.show_tags()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn set_favorite(core: &Core, items: &[Id], on: bool) -> Result<()> {
+    tell_changed(core, core.store.set_favorite(items, on)?);
+    Ok(())
+}
+
+pub(crate) fn set_read(core: &Core, items: &[Id], on: bool) -> Result<()> {
+    tell_changed(core, core.store.set_read(items, on)?);
+    Ok(())
+}
+
+/// Records where a file is now, after it was moved or renamed outside Plop.
+pub(crate) fn locate(core: &Core, item: &Id, position: u32, path: &std::path::Path) -> Result<()> {
+    let name = path.to_str().and(path.file_name()).and_then(|n| n.to_str());
+    // A colon would lead to something hidden behind a file.
+    let name = name.filter(|name| path.is_absolute() && !name.contains(':'));
+    let name = name.ok_or_else(|| Error::refused("Choose the file itself, by its full path."))?;
+    match std::fs::metadata(path) {
+        Ok(found) if found.is_file() => {}
+        Ok(_) => return Err(Error::refused(format!("\"{name}\" isn't a file."))),
+        Err(error) => return Err(Error::disk(path)(error)),
+    }
+    let saved = core.store.saved(item)?;
+    let saved = saved.ok_or_else(|| Error::refused("That isn't in the library any more."))?;
+    if !saved.is_finished {
+        return Err(Error::refused(NOT_OVER));
+    }
+    let has_path = |(at, _): &(u32, _)| *at == position;
+    if !core.store.paths(item)?.iter().any(has_path) {
+        return Err(Error::refused("Plop never saved that file."));
+    }
+    core.store.locate(item, position, path, name)?;
+    core.show(item)?;
+    tell_changed(core, vec![*item]);
+    Ok(())
+}
+
+/// Removes the records of items, and says which are still on their way.
+pub(crate) fn forget(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> {
+    let mut left = Vec::new();
+    // One by one what's still on its way, before anything is removed.
+    for id in items {
+        if core
+            .store
+            .saved(id)?
+            .is_some_and(|saved| !saved.is_finished)
+        {
+            left.push(LeftAlone {
+                item: *id,
+                file: None,
+                why: NOT_OVER.into(),
+            });
+        }
+    }
+    tell_gone(core, core.store.forget(items)?);
+    Ok(left)
+}
+
+/// Moves what Plop saved to the Recycle Bin. An item is forgotten only once all of it is there.
+pub(crate) fn delete_files(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> {
+    let in_use = InUse::new(core.store.files_being_sent()?);
+    let mut left = Vec::new();
+    for some in items.chunks(AT_ONCE) {
+        let mut done = Vec::new();
+        for id in some {
+            let Some(saved) = core.store.saved(id)? else {
+                continue;
+            };
+            let moved = match saved.is_finished {
+                true => move_to_bin(id, &saved, &in_use),
+                false => Err((None, NOT_OVER.to_owned())),
+            };
+            match moved {
+                // At once, so an item never shows files that are gone, whatever happens next.
+                Ok(()) => done.extend(core.store.forget(&[*id])?),
+                Err((file, why)) => left.push(LeftAlone {
+                    item: *id,
+                    file,
+                    why,
+                }),
+            }
+        }
+        tell_gone(core, done);
+    }
+    Ok(left)
+}
+
+/// Why a file couldn't be moved, for people.
+pub(crate) fn why(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::Unsupported => {
+            "There's no Recycle Bin where it is, or it's too large for it. Delete it in File Explorer, then remove the item.".into()
+        }
+        _ => format!("Disk: {}. Try again later.", disk_words(error)),
+    }
+}
+
+// Forgetting by age
 
 pub(crate) fn set_keeps(core: &Core, days: Option<u32>) -> Result<()> {
     if days == Some(0) {
@@ -130,5 +273,55 @@ pub(crate) fn set_keeps(core: &Core, days: Option<u32>) -> Result<()> {
             "The library has to keep things for at least a day.",
         ));
     }
-    core.set_library_keeps(days)
+    core.set_library_keeps(days)?;
+    tidy(core)
+}
+
+/// Forgets what's older than the person wants it kept, at the start and a few times a day.
+pub(crate) async fn keep_tidy(core: Weak<Core>) {
+    while let Some(core) = core.upgrade() {
+        let tidying = tokio::task::spawn_blocking(move || {
+            if let Err(error) = tidy(&core) {
+                tracing::warn!(err = %error.for_log(), "couldn't forget old items");
+            }
+        });
+        let _ = tidying.await;
+        tokio::time::sleep(TIDY_AGAIN).await;
+    }
+}
+
+fn tidy(core: &Core) -> Result<()> {
+    let Some(days) = core.library_keeps() else {
+        return Ok(());
+    };
+    let old = core.store.items_before(now() - i64::from(days) * DAY)?;
+    let forgotten = core.store.forget(&old)?;
+    if !forgotten.is_empty() {
+        tracing::info!(items = forgotten.len(), "forgot items older than wanted");
+    }
+    tell_gone(core, forgotten);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_follow_the_calendar_of_the_place() {
+        let zone = TimeZone::get("Europe/Berlin").unwrap();
+        let at = |text: &str| text.parse::<Timestamp>().unwrap().as_second();
+        let times = [
+            // The night the clocks go forward: that day has 23 hours.
+            at("2026-03-28T22:59:59Z"),
+            at("2026-03-28T23:00:00Z"),
+            at("2026-03-29T21:59:59Z"),
+            at("2026-03-29T22:00:00Z"),
+        ];
+        let days = by_day(&times, &zone);
+        let days: Vec<_> = days.iter().map(|d| (d.date.to_string(), d.count)).collect();
+        let want = [("2026-03-28", 1), ("2026-03-29", 2), ("2026-03-30", 1)];
+        assert_eq!(days, want.map(|(date, count)| (date.to_owned(), count)));
+        assert_eq!(by_day(&[i64::MAX], &zone).len(), 1, "no time breaks it");
+    }
 }

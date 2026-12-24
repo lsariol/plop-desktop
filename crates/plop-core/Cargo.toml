@@ -11,6 +11,7 @@ plop-os.workspace = true
 plop-protocol.workspace = true
 base64 = "0.23"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+icu_normalizer = "2"
 jiff = { version = "1.1", features = ["serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
 rusqlite = { version = "0.44", features = ["bundled"] }

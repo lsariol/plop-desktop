@@ -20,7 +20,8 @@ use crate::partial::{
     Content, Partial, file_names, finish_files, partial_folder, prepare, reason, remove_partial,
     resume_saving,
 };
-use crate::store::{NewTransfer, StoredTransfer, Unreadable};
+use crate::store::{Ended, NewTransfer, StoredTransfer, Unreadable};
+use crate::tags;
 use crate::transfers::{Hint, Moving, Progress, Stop};
 use crate::view::{Notice, TransferState, Trouble};
 
@@ -40,13 +41,19 @@ pub(crate) async fn work(
     let known = core.store.transfer(&id)?;
     match &known {
         Some(known) if known.view.state.is_finished() => {
-            return answer(core, session, known).await;
+            return answer(core, session, &known.ended()).await;
         }
         Some(known) if known.view.state == TransferState::Saving => {
             let (core, known) = (core.clone(), known.clone());
             return blocking(move || resume_saving(&core, &known)).await;
         }
-        _ => {}
+        Some(_) => {}
+        None => {
+            // One the person removed is never received again, whatever the server still has.
+            if let Some(forgotten) = core.store.forgotten(&id)? {
+                return answer(core, session, &forgotten).await;
+            }
+        }
     }
 
     let record = match session.api.transfer(&id).await {
@@ -170,6 +177,8 @@ fn add(
         outgoing: None,
     })?;
     core.show(&record.id)?;
+    core.show_tags()?;
+    tags::hand_in(core);
     let added = core.store.transfer(&record.id)?;
     Ok(added.expect("it was just added"))
 }
@@ -202,10 +211,10 @@ fn refuse_unreadable(
 }
 
 /// Tells the server how a transfer ended here, as often as it takes.
-async fn answer(core: &Core, session: &Session, known: &StoredTransfer) -> Result<(), Stop> {
-    let id = known.view.id;
+async fn answer(core: &Core, session: &Session, known: &Ended) -> Result<(), Stop> {
+    let id = known.id;
     clean_up(core, known).await?;
-    let outcome = match known.view.state {
+    let outcome = match known.state {
         TransferState::Delivered => Outcome::Delivered,
         TransferState::Declined => Outcome::Declined,
         TransferState::Failed => Outcome::Failed,
@@ -217,12 +226,12 @@ async fn answer(core: &Core, session: &Session, known: &StoredTransfer) -> Resul
     let route = Route {
         account: known.account,
         transfer: id,
-        sender: known.view.peer,
+        sender: known.peer,
         destination: session.me,
         key_no: known.key_no,
     };
     let receipt = sign_receipt(&session.identity(), &route, &known.manifest_hash, outcome);
-    let reason = known.view.reason.as_deref();
+    let reason = known.reason.as_deref();
     match session
         .api
         .send_receipt(&id, outcome, reason, &receipt)
@@ -249,7 +258,7 @@ async fn ended(
     reason: Option<&str>,
 ) -> Result<(), Stop> {
     let id = known.view.id;
-    clean_up(core, known).await?;
+    clean_up(core, &known.ended()).await?;
     let is_news = core.store.finish(&id, state, reason)?;
     core.store.settle(&id)?;
     core.show(&id)?;
@@ -260,11 +269,11 @@ async fn ended(
 }
 
 /// Removes what was received of a transfer that won't be saved.
-async fn clean_up(core: &Core, known: &StoredTransfer) -> Result<()> {
+async fn clean_up(core: &Core, known: &Ended) -> Result<()> {
     let Some(root) = known.root.clone() else {
         return Ok(());
     };
-    let folder = partial_folder(core, &root, &known.view.id);
+    let folder = partial_folder(core, &root, &known.id);
     blocking(move || remove_partial(&folder)).await
 }
 

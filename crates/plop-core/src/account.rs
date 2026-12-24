@@ -1,6 +1,7 @@
 //! Signing in and out, and the session in between.
 
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -77,6 +78,9 @@ pub(crate) struct Session {
     pub refreshing: tokio::sync::Mutex<()>,
     /// The same for what the server says about the account.
     refreshing_account: tokio::sync::Mutex<()>,
+    /// Held while lining up the tags, so changes reach the server in order.
+    pub syncing_tags: tokio::sync::Mutex<()>,
+    has_tags: AtomicBool,
     tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -126,6 +130,11 @@ impl Session {
     /// Whether the server lets this device do more than wait.
     pub fn is_trusted(&self) -> bool {
         *lock(&self.trusted)
+    }
+
+    /// Whether the server said it keeps the account's tags.
+    pub fn has_tags(&self) -> bool {
+        self.has_tags.load(Ordering::Relaxed)
     }
 
     pub fn set_online(&self, core: &Core, device: Id, online: bool) {
@@ -274,6 +283,8 @@ fn start_session(
         upload_slots: Arc::new(Semaphore::new(UPLOADS)),
         refreshing: tokio::sync::Mutex::default(),
         refreshing_account: tokio::sync::Mutex::default(),
+        syncing_tags: tokio::sync::Mutex::default(),
+        has_tags: AtomicBool::new(false),
         tasks: Mutex::default(),
     });
     devices::recompute(core, &session)?;
@@ -350,6 +361,11 @@ pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
     let _refreshing = session.refreshing_account.lock().await;
     let found = session.api.account().await?;
     let features = session.api.features().await?;
+    let has_tags = features.iter().any(|f| f == "tags");
+    session.has_tags.store(has_tags, Ordering::Relaxed);
+    if has_tags {
+        session.work.tags();
+    }
     let sending = Sending {
         needs_online: found.policy.is_relay(),
         most_bytes: found.policy.most_bytes(),

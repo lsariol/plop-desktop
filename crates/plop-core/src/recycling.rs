@@ -1,0 +1,233 @@
+//! Moves the files of a received item to the Recycle Bin. Everything here errs on the side of
+//! leaving a file where it is: nothing outside the item's own folder is touched, nothing that
+//! Plop didn't put there, and nothing that a link leads to.
+
+use std::cell::OnceCell;
+use std::collections::HashSet;
+use std::fs::{self, File};
+use std::io;
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Component, Path, PathBuf};
+
+use plop_protocol::Id;
+
+use crate::library::{is_absent, why};
+use crate::partial::{MESSAGE, is_delivery_folder, without_number};
+use crate::store::Saved;
+
+/// The file that's in the way, and what's wrong with it.
+type Refusal = (Option<String>, String);
+
+/// The files that sends under way still have to read.
+pub(crate) struct InUse {
+    paths: Vec<PathBuf>,
+    real: OnceCell<HashSet<PathBuf>>,
+}
+
+impl InUse {
+    pub fn new(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            real: OnceCell::new(),
+        }
+    }
+
+    fn has(&self, path: &Path) -> bool {
+        // By their real paths, since one file has many ways to write its path.
+        let real = self.real.get_or_init(|| {
+            let real = self.paths.iter().filter_map(|p| fs::canonicalize(p).ok());
+            real.collect()
+        });
+        !real.is_empty() && fs::canonicalize(path).is_ok_and(|path| real.contains(&path))
+    }
+}
+
+/// How an item is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Folder {
+    /// In a folder of its own.
+    Own,
+    /// As single files beside those of others, as the first Plop did for a while.
+    Shared,
+}
+
+fn kind_of(folder: &Path, id: &Id) -> Folder {
+    let name = folder.file_name().and_then(|name| name.to_str());
+    let is_own = |name| is_delivery_folder(name, id) || old_name(without_number(name)) == Some("");
+    match name.is_some_and(is_own) {
+        true => Folder::Own,
+        false => Folder::Shared,
+    }
+}
+
+/// What follows in a name that begins as the first Plop's did, like `2025-05-01_0a1b2c3d`.
+fn old_name(name: &str) -> Option<&str> {
+    const PATTERN: &[u8] = b"0000-00-00_xxxxxxxx";
+    let (start, rest) = name.split_at_checked(PATTERN.len())?;
+    let fits = |(wanted, found): (&u8, u8)| match wanted {
+        b'0' => found.is_ascii_digit(),
+        b'x' => matches!(found, b'0'..=b'9' | b'a'..=b'f'),
+        other => *other == found,
+    };
+    let fits = PATTERN.iter().zip(start.bytes()).all(fits);
+    fits.then_some(rest)
+}
+
+/// Whether one of the files the first Plop put beside others is called that.
+fn is_old_file(name: &str) -> bool {
+    old_name(name).is_some_and(|rest| rest.starts_with(['_', '.']))
+}
+
+/// Moves everything Plop saved of an item to the Recycle Bin. What's gone already is fine.
+pub(crate) fn move_to_bin(id: &Id, saved: &Saved, in_use: &InUse) -> Result<(), Refusal> {
+    let Some(folder) = &saved.folder else {
+        // A send's files are the person's own, and one that failed never got any.
+        return Ok(());
+    };
+    // While it's held, nobody can put a link in its place.
+    let held = match hold(folder) {
+        Err(error) if is_absent(&error) => {
+            check_drive(folder)?;
+            None
+        }
+        held => Some(held.map_err(|error| (None, why(&error)))?),
+    };
+    let kind = kind_of(folder, id);
+    let recorded = saved.files.iter().filter_map(|(name, path)| {
+        let path = path.clone()?;
+        Some((name.clone(), path))
+    });
+    let mut files: Vec<(String, PathBuf)> = recorded.collect();
+    if kind == Folder::Own && saved.has_message && !files.iter().any(|(name, _)| name == MESSAGE) {
+        files.push((MESSAGE.into(), folder.join(MESSAGE)));
+    }
+    // All of them before the first is moved, so most refusals leave the item as it was.
+    let mut there = Vec::new();
+    for (name, path) in files {
+        match check(folder, kind, &path, in_use) {
+            Ok(true) => there.push((name, path)),
+            Ok(false) => {}
+            Err(why) => return Err((Some(name), why)),
+        }
+    }
+    let paths: Vec<PathBuf> = there.iter().map(|(_, path)| path.clone()).collect();
+    let moved = plop_os::recycle::recycle(&paths);
+    let failed = there.into_iter().zip(moved).find_map(|((name, _), moved)| {
+        let error = moved.err().filter(|error| !is_absent(error))?;
+        Some((Some(name), why(&error)))
+    });
+    drop(held);
+    if kind == Folder::Own && failed.is_none() {
+        // It stays if the person put something in it.
+        let _ = fs::remove_dir(folder);
+    }
+    failed.map_or(Ok(()), Err)
+}
+
+/// Opens a folder so that it can't be renamed or removed, unless it's a link.
+fn hold(folder: &Path) -> io::Result<File> {
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const SHARE_READ_AND_WRITE: u32 = 3;
+    let held = File::options()
+        .read(true)
+        .share_mode(SHARE_READ_AND_WRITE)
+        .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
+        .open(folder)?;
+    match held.metadata()?.is_dir() {
+        true => Ok(held),
+        false => Err(io::ErrorKind::NotADirectory.into()),
+    }
+}
+
+/// A folder on a drive that's away isn't gone.
+fn check_drive(folder: &Path) -> Result<(), Refusal> {
+    let drive = folder.ancestors().last().unwrap_or(folder);
+    match drive.is_dir() {
+        true => Ok(()),
+        false => Err((
+            None,
+            "The drive it's on isn't connected. Connect it, then try again.".into(),
+        )),
+    }
+}
+
+/// Whether a file is there and may go. False if it's gone already.
+fn check(folder: &Path, kind: Folder, path: &Path, in_use: &InUse) -> Result<bool, String> {
+    let elsewhere = || {
+        "It isn't in the folder Plop saved it in, so Plop leaves it alone. Delete it in File Explorer, then remove the item.".to_owned()
+    };
+    let inside = path.strip_prefix(folder).map_err(|_| elsewhere())?;
+    let steps: Vec<Component<'_>> = inside.components().collect();
+    let is_plain = |step: &Component<'_>| matches!(step, Component::Normal(_));
+    if steps.is_empty() || !steps.iter().all(is_plain) {
+        return Err(elsewhere());
+    }
+    if kind == Folder::Shared {
+        let is_ours = |name: &str| steps.len() == 1 && is_old_file(name);
+        if !inside.to_str().is_some_and(is_ours) {
+            return Err(elsewhere());
+        }
+    }
+    let mut at = folder.to_owned();
+    for (n, step) in steps.iter().enumerate() {
+        at.push(step);
+        let found = match fs::symlink_metadata(&at) {
+            Err(error) if is_absent(&error) => return Ok(false),
+            found => found.map_err(|error| why(&error))?,
+        };
+        let is_last = n + 1 == steps.len();
+        let is_right = if is_last {
+            found.is_file()
+        } else {
+            found.is_dir()
+        };
+        if !is_right {
+            return Err(
+                "Something else is in its place now. Look at it in File Explorer, then remove the item."
+                    .into(),
+            );
+        }
+    }
+    if in_use.has(path) {
+        return Err("Plop is still sending it to another device. Try again once it's sent.".into());
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_folders_plop_made_for_an_item_are_its_own() {
+        let id = plop_protocol::Fixed([0xab; 16]);
+        let kind = |name: &str| kind_of(&Path::new(r"C:\Plop").join(name), &id);
+        for own in [
+            "120000-ababab",
+            "120000-ababab (2)",
+            "2025-05-01_0a1b2c3d",
+            "2025-05-01_0a1b2c3d (12)",
+        ] {
+            assert_eq!(kind(own), Folder::Own, "{own}");
+        }
+        for shared in [
+            "120000-abab00",
+            "12000-ababab",
+            "120000-ababab (x)",
+            "120000-ababab ()",
+            "photos",
+            "2025-05-01_0a1b2c3",
+            "2025-05-01_0a1b2c3d_cat.jpg",
+            "2025-05-01 0a1b2c3d",
+            "é025-05-01_0a1b2c3d",
+        ] {
+            assert_eq!(kind(shared), Folder::Shared, "{shared}");
+        }
+        assert_eq!(kind_of(Path::new(r"C:\"), &id), Folder::Shared);
+        assert!(is_old_file("2025-05-01_0a1b2c3d_cat.jpg"));
+        assert!(is_old_file("2025-05-01_0a1b2c3d.jpg"));
+        assert!(!is_old_file("2025-05-01_0a1b2c3dcat.jpg"));
+        assert!(!is_old_file("cat.jpg"));
+    }
+}

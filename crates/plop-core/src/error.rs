@@ -2,6 +2,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use plop_protocol::Id;
+
 use crate::api::Code;
 use crate::view::{Problem, ProblemKind};
 
@@ -36,6 +38,8 @@ pub(crate) enum Error {
     /// Something the person asked for that can't be done.
     #[error("{0}")]
     Refused(String),
+    #[error("There's a tag called \"{name}\" already. Merge the two instead?")]
+    TagExists { name: String, tag: Id },
     #[error("Sign in first.")]
     SignedOut,
 }
@@ -54,7 +58,7 @@ impl Error {
     pub fn for_log(&self) -> String {
         match self {
             Self::Disk { source, .. } => format!("Disk: {source}"),
-            Self::Refused(_) => "Refused".into(),
+            Self::Refused(_) | Self::TagExists { .. } => "Refused".into(),
             error => error.to_string(),
         }
     }
@@ -112,6 +116,7 @@ impl From<Error> for Problem {
             Error::Network(_) => ProblemKind::Offline,
             Error::SignedOut => ProblemKind::SignedOut,
             Error::NewerDatabase { .. } => ProblemKind::TooOld,
+            Error::TagExists { tag, .. } => ProblemKind::TagExists(*tag),
             Error::Refused(_) | Error::Protocol(_) | Error::BadAnswer(_) => ProblemKind::Refused,
             Error::Database(_) | Error::Disk { .. } | Error::Secrets(_) => ProblemKind::Local,
         };
