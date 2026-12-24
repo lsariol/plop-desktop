@@ -428,6 +428,31 @@ async fn a_merged_tag_takes_its_items_along() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_tag_put_on_an_item_stays_when_a_merge_into_it_fails() {
+    let (server, mut desk) = start().await;
+    let (account, _) = desk.account();
+    let phone = Phone::new(&server, &mut desk).await.id;
+    let thing = item(&desk, phone, &["Old"]).await;
+    let (old, new) = (desk.tag("Old").await, create(&desk, "New").await);
+    until(|| server.tags(&account).len() == 2).await;
+    be_away(&server);
+    let merge = Command::MergeTags {
+        tag: old,
+        into: new,
+    };
+    desk.run(merge).await;
+    // It shows this tag already, but only because of the merge.
+    put(&desk, thing, new).await;
+    assert_eq!(desk.tags().await, [("New".to_owned(), 1)]);
+    server.change_tags(&account, &[json!({"op": "delete", "id": old})]);
+    let asked = server.count("GET tags");
+    server.stop_judging();
+    until(|| server.count("GET tags") > asked).await;
+    until(|| server.count("GET tags?after=3") > 0).await;
+    assert_eq!(names_on(&desk, &thing).await, ["New"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_server_without_tags_gets_them_once_it_can() {
     let server = FakeServer::start().await;
     server.keep_tags(false);

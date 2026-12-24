@@ -48,12 +48,12 @@ impl Store {
         Ok(counts)
     }
 
-    /// Every time a tag was put on something: the live tag, and when.
+    /// When each tag was last put on each item that has it, by live tag.
     pub fn tag_uses(&self) -> Result<Vec<(Id, i64)>> {
         let db = self.db();
         let mut query = db.prepare_cached(
-            "SELECT g.stands_for, i.used_at FROM item_tags i JOIN tags g ON g.id = i.tag
-             WHERE g.stands_for IS NOT NULL",
+            "SELECT g.stands_for, max(i.used_at) FROM item_tags i JOIN tags g ON g.id = i.tag
+             WHERE g.stands_for IS NOT NULL GROUP BY i.item, g.stands_for",
         )?;
         let read = |row: &Row<'_>| Ok((fixed(row, 0)?, row.get(1)?));
         let uses = query.query_map([], read)?.collect::<Result<_, _>>()?;
@@ -81,13 +81,11 @@ impl Store {
                     (SELECT id FROM tags WHERE stands_for =
                         (SELECT stands_for FROM tags WHERE id = ?2))",
             )?;
-            // One that has it under the ID of a merged tag has it already.
+            // Also if it has one that was merged into it, since the server may not do that merge.
             let mut on = change.prepare_cached(
-                "INSERT INTO item_tags SELECT t.id, g.stands_for, ?3
+                "INSERT OR IGNORE INTO item_tags SELECT t.id, g.stands_for, ?3
                  FROM transfers t JOIN tags g ON g.id = ?2
-                 WHERE t.id = ?1 AND g.stands_for IS NOT NULL AND NOT EXISTS
-                    (SELECT 1 FROM item_tags i JOIN tags o ON o.id = i.tag
-                     WHERE i.item = t.id AND o.stands_for = g.stands_for)",
+                 WHERE t.id = ?1 AND g.stands_for IS NOT NULL",
             )?;
             for item in items {
                 let mut rows = 0;
