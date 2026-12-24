@@ -5,10 +5,11 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::Desk;
+use common::{Desk, until};
 use plop_core::{Command, Cursor, Direction, Id, Kind, Order, Query, Reply};
 use plop_fake::FakeServer;
 use rusqlite::params;
+use serde_json::json;
 
 const ITEMS: usize = 50_000;
 const GOAL: Duration = Duration::from_millis(100);
@@ -76,13 +77,6 @@ fn fill(desk: &Desk) {
     let mut db = rusqlite::Connection::open(desk.options.data_folder.join("plop.db")).unwrap();
     let change = db.transaction().unwrap();
     let mut numbers = Numbers(42);
-    for tag in 0..200 {
-        let sql = "INSERT INTO tags VALUES (?1, ?2, NULL, ?3, ?1)";
-        let name = format!("tag {tag}");
-        change
-            .execute(sql, params![id(9, tag), name, tag < 3])
-            .unwrap();
-    }
     for item in 0..ITEMS {
         let (is_sent, at) = (numbers.below(3) == 0, 1_600_000_000 + item as i64 * 3_700);
         let length = [0, 5, 20, 60, 400][numbers.below(5)];
@@ -142,12 +136,24 @@ async fn every_question_is_answered_quickly() {
     let server = FakeServer::start().await;
     let mut desk = Desk::new();
     desk.register(&server).await;
+    // The server has to know the tags too, or they would count as deleted.
+    let create = |tag: usize| {
+        let id: Id = plop_protocol::Fixed(id(9, tag));
+        json!({"op": "create", "id": id, "name": format!("tag {tag}"), "pinned": tag < 3})
+    };
+    for some in (0..200).map(create).collect::<Vec<_>>().chunks(100) {
+        server.change_tags(&desk.account().0, some);
+    }
+    while desk.engine().tags().await.unwrap().len() < 200 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     desk.stop();
     fill(&desk);
     let started = Instant::now();
     desk.start();
     println!("start: {:?}", started.elapsed());
     desk.until_online().await;
+    until(|| server.count("GET tags?after=200") > 0).await;
     let size = std::fs::metadata(desk.options.data_folder.join("plop.db"));
     println!("database: {} MB", size.unwrap().len() >> 20);
 
