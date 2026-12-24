@@ -14,6 +14,13 @@ phone.
 - **Sending:** a message, files or both go to any other device of the account, with tags if you like.
   Files are chosen, dropped on the window or pasted. The Sent page shows what's under way, what was
   delivered and what couldn't be, and why.
+- **The library:** Received and Sent show photos, videos, messages, links and files as tiles, a list
+  or a gallery. They can be searched, narrowed down by kind, date, device or tag, and opened at any
+  day from a calendar. Opening one shows a large preview and everything that came with it.
+- **Tags:** they have a color, can be pinned, renamed and merged, and are the same on all your
+  devices if the server supports it. The server can read their names, but not what has them.
+- **Deleting:** what you received goes to the Recycle Bin. It can also leave the list alone, or do so
+  by itself after a time you choose. Files you sent are never touched. The list can be exported.
 - **Quick Send:** Ctrl+Alt+P opens a small window for sending from anywhere, and so does the tray
   menu. Where your keyboard types a character with that, or another program has it, Plop takes
   another shortcut. Settings shows which one, and it can be changed or turned off there. What you
@@ -160,7 +167,7 @@ which they remove.
 | `plop-protocol` | The protocol: keys, sealing, signatures and whom to trust. No network or files. |
 | `plop-core` | The engine: account, devices, transfers and the local database, behind commands, events and a snapshot for an interface |
 | `plop-app` | Plop itself: the window, the tray icon, notifications and updates |
-| `plop-os` | What needs Windows itself: Credential Manager, notifications, the clipboard, the tray icon, the shortcut, windows on top, starting with Windows |
+| `plop-os` | What needs Windows itself: Credential Manager, notifications, the clipboard, the Recycle Bin, thumbnails, the tray icon, the shortcut, windows on top, starting with Windows |
 | `plop-fake` | A stand-in for the server, for the tests and for trying things out |
 | `plop-dev` | The command-line tool, for development only |
 
