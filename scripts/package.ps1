@@ -1,7 +1,7 @@
 # Builds Plop's Windows installer and update files with Inlay and Velopack.
 # Run on Windows: powershell -File scripts/package.ps1 [-Version 0.1.0] [-Out <dir>] [-NoBuild]
-# Needs inlay, vpk, cargo-about and Visual Studio's C++ tools; the messages below say how to
-# install each. Writes
+# Needs vpk and Visual Studio's C++ tools; the messages below say how to install each. Inlay and
+# cargo-about are downloaded by scripts/get-tool.ps1. Writes
 # Plop-win-Setup.exe, a portable zip and the update feed to -Out, .dev/releases by default.
 # Packaging several versions into the same folder gives a feed that updates from one to the next.
 param([string]$Version = "", [string]$Out = "", [switch]$NoBuild)
@@ -20,15 +20,13 @@ if (-not $Version) {
 }
 if (-not $Out) { $Out = Join-Path (Get-Location) ".dev\releases" }
 
-$tools = [ordered]@{
-    'inlay'       = 'cargo install --locked --git https://github.com/lsariol/inlay --tag v0.1.1 inlay inlay-setup'
-    'vpk'         = 'dotnet tool install -g vpk --version 1.3.39-g8d2844f'
-    'cargo-about' = 'cargo install --locked cargo-about --version 0.9.3 --features cli'
+if (-not (Get-Command vpk -ErrorAction SilentlyContinue)) {
+    Stop-Packaging "vpk not found. Install it with: dotnet tool install -g vpk --version 1.3.39-g8d2844f"
 }
-foreach ($tool in $tools.Keys) {
-    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-        Stop-Packaging "$tool not found. Install it with: $($tools[$tool])"
-    }
+$tools = @{}
+foreach ($name in 'inlay', 'cargo-about') {
+    $tools[$name] = & "$PSScriptRoot\get-tool.ps1" $name
+    if ($LASTEXITCODE -ne 0) { Stop-Packaging "$name is missing. See the message above." }
 }
 
 if (-not $NoBuild) {
@@ -62,13 +60,16 @@ Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage | Out-Null
 Copy-Item "target\release\plop.exe" $stage
 $notices = Join-Path $stage "third-party-licenses.html"
-cargo about generate -c about.toml scripts/licenses.hbs -o $notices
+& "$($tools['cargo-about'])\cargo-about.exe" generate -c about.toml scripts/licenses.hbs -o $notices
 if ($LASTEXITCODE -ne 0) { Stop-Packaging "The license notices couldn't be generated. See cargo-about's messages above." }
 # cargo-about only knows crates, so the font's license is filled in here.
 $font = [IO.File]::ReadAllText((Resolve-Path "crates\plop-app\assets\font\OFL.txt"))
 [IO.File]::WriteAllText($notices, [IO.File]::ReadAllText($notices).Replace("FIGTREE-LICENSE", $font))
 
-inlay package --source $stage --version $Version --out $Out
+# The installer has software of its own, which comes with Inlay.
+Copy-Item "$($tools['inlay'])\inlay-setup-licenses.txt" (Join-Path $stage "installer-licenses.txt")
+
+& "$($tools['inlay'])\inlay.exe" package --source $stage --version $Version --out $Out
 if ($LASTEXITCODE -ne 0) { Stop-Packaging "Packaging failed. See Inlay's messages above." }
 Write-Host "$ok Plop $Version packaged in $Out" -ForegroundColor Green
 Get-ChildItem $Out | Select-Object Name, @{n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } } | Format-Table -AutoSize

@@ -1,5 +1,6 @@
 # Builds the Windows installer and update files for a version and adds them to its GitHub
 # Release. Runs only when a Release is published; it never creates, edits or deletes one.
+# The checks and the build run at the same time, and nothing is added unless all of them pass.
 name: Release files
 
 on:
@@ -7,21 +8,45 @@ on:
     types: [published]
 
 permissions:
-  contents: write       # add files to the Release
-  id-token: write       # build provenance
-  attestations: write
+  contents: read
 
 concurrency:
   group: release-files-${{ github.event.release.tag_name }}
   cancel-in-progress: false
 
+env:
+  TAG: ${{ github.event.release.tag_name }}
+
 jobs:
-  windows:
+  lints:
     runs-on: windows-2025
-    timeout-minutes: 120
-    env:
-      TAG: ${{ github.event.release.tag_name }}
-      INLAY_COMMIT: ad85e6220f89b51919c4d794ea82b6e9a1e20dff # v0.1.1
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Lints
+        shell: pwsh
+        run: powershell -File scripts/check.ps1 -Only "rustfmt,cargo-deny,clippy"
+
+  tests:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          persist-credentials: false
+
+      - name: Tests
+        shell: pwsh
+        run: powershell -File scripts/check.ps1 -Only tests
+
+  package:
+    runs-on: windows-2025
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -40,17 +65,9 @@ jobs:
           }
           "VERSION=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
-      - name: Tools
+      - name: Velopack
         shell: pwsh
-        run: |
-          cargo install --locked cargo-deny --version 0.20.2
-          cargo install --locked cargo-about --version 0.9.3 --features cli
-          dotnet tool install -g vpk --version 1.3.39-g8d2844f
-          cargo install --locked --git https://github.com/lsariol/inlay --rev $env:INLAY_COMMIT inlay inlay-setup
-
-      - name: Checks
-        shell: pwsh
-        run: powershell -File scripts/check.ps1
+        run: dotnet tool install -g vpk --version 1.3.39-g8d2844f
 
       # With it, the new version also gets a small update file. The first release has none before it.
       - name: Latest release
@@ -72,19 +89,44 @@ jobs:
         shell: pwsh
         run: powershell -File scripts/try-installer.ps1 -Setup "$env:GITHUB_WORKSPACE\.dev\releases\Plop-win-Setup.exe" -Version $env:VERSION
 
+      # The latest release's own packages stay where they are.
+      - name: Keep only this version's files
+        shell: pwsh
+        run: |
+          Get-ChildItem .dev\releases -Filter *.nupkg |
+            Where-Object { $_.Name -notlike "Plop-$env:VERSION-*" } | Remove-Item
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-files
+          path: .dev/releases/*
+          include-hidden-files: true # .dev counts as hidden
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  publish:
+    needs: [lints, tests, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write       # add files to the Release
+      id-token: write       # build provenance
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-files
+          path: files
+
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
-            .dev/releases/Plop-win-Setup.exe
-            .dev/releases/Plop-win-Portable.zip
-            .dev/releases/Plop-${{ env.VERSION }}-*.nupkg
+            files/Plop-win-Setup.exe
+            files/Plop-win-Portable.zip
+            files/*.nupkg
 
       - name: Add the files to the Release
-        shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          # The latest release's own files stay where they are.
-          $files = (Get-ChildItem .dev\releases -File |
-            Where-Object { $_.Extension -ne '.nupkg' -or $_.Name -like "Plop-$env:VERSION-*" }).FullName
-          gh release upload $env:TAG @files --clobber --repo $env:GITHUB_REPOSITORY
+        run: gh release upload "$TAG" files/* --clobber --repo "$GITHUB_REPOSITORY"
