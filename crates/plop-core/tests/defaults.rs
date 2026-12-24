@@ -21,6 +21,8 @@ async fn defaults_are_shared_between_devices_and_go_with_their_device() {
     join_by_link(&mut one, &mut two).await;
     let phone = Phone::new(&server, &mut one).await.id;
     let (me, other) = (one.account().1, two.account().1);
+    let is_trusted = |s: &Snapshot| s.devices.iter().any(|d| d.id == phone && d.trusted);
+    two.until("trusting the phone", is_trusted).await;
     one.until("support", |s| s.sending.has_defaults).await;
     assert_eq!(
         one.snapshot().default_destination(),
