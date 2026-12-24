@@ -14,7 +14,7 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 icu_normalizer = "2"
 jiff = { version = "1.1", features = ["serde"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "system-proxy"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

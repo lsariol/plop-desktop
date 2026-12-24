@@ -427,7 +427,7 @@ fn child_that_writes_until_it_is_killed() {
     let Ok(file) = std::env::var(DATABASE) else {
         return;
     };
-    let store = Store::open(Path::new(&file)).unwrap();
+    let store = Store::open(Path::new(&file), |_| Ok(u64::MAX)).unwrap();
     println!("it writes");
     let mut there = vec![];
     // Far more than it gets to, but it ends if nobody kills it.
@@ -463,7 +463,7 @@ fn the_index_is_right_after_plop_was_killed() {
         std::thread::sleep(std::time::Duration::from_millis(150 + round * 37));
         child.kill().unwrap();
         child.wait().unwrap();
-        check_index(&Store::open(&file).unwrap().db());
+        check_index(&Store::open(&file, |_| Ok(u64::MAX)).unwrap().db());
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
@@ -473,7 +473,7 @@ fn nothing_of_a_forgotten_item_stays_in_the_file() {
     let name = crate::partial::hex(&Id::random().0);
     let folder = std::env::temp_dir().join(format!("plop-test-forgotten-{name}"));
     let file = folder.join("plop.db");
-    let store = Store::open(&file).unwrap();
+    let store = Store::open(&file, |_| Ok(u64::MAX)).unwrap();
     for n in 0..50 {
         receive(&store, Some(&format!("filler {n}")), &[], &["filler.txt"]);
     }

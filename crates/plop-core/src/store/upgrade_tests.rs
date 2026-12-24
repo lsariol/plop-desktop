@@ -49,6 +49,10 @@ impl Drop for Folder {
     }
 }
 
+fn has_room(_: &Path) -> io::Result<u64> {
+    Ok(u64::MAX)
+}
+
 type Rows = Vec<Vec<Value>>;
 
 /// Every value v0.2.0 recorded, by table and column.
@@ -95,7 +99,7 @@ fn found(store: &Store, text: &str) -> Vec<Item> {
 }
 
 fn check_upgraded(file: &Path, before: &[(String, Rows)]) {
-    let store = Store::open(file).unwrap();
+    let store = Store::open(file, has_room).unwrap();
     assert_eq!(version(&store.db()), 3);
     // Not one value changed, those of a half received and an unsettled transfer included.
     assert_eq!(old_values(&store.db()), before);
@@ -118,7 +122,7 @@ fn a_database_of_v0_2_0_comes_through_whole() {
 
     // Opening it again changes nothing.
     check_upgraded(&file, &before);
-    let store = Store::open(&file).unwrap();
+    let store = Store::open(&file, has_room).unwrap();
     let everything = found(&store, "");
     assert!(everything.iter().all(|item| item.read && !item.favorite));
     let item = |text| {
@@ -182,6 +186,82 @@ fn what_the_old_plops_import_added_comes_through_too() {
     assert!(formats.iter().any(|f| f.format == "jpg" && f.count == 2));
     let cake = found(&store, "cake");
     assert_eq!((cake.len(), cake[0].tags.len()), (1, 0));
+}
+
+fn files(folder: &Folder) -> Vec<String> {
+    let files = std::fs::read_dir(&folder.0).unwrap();
+    let mut names: Vec<String> = files
+        .map(|file| file.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn an_upgrade_leaves_a_copy_to_go_back_to() {
+    let folder = Folder::new();
+    let file = folder.database();
+    let numbers = |db: &Connection| {
+        let mut query = db.prepare("SELECT rowid, id FROM transfers ORDER BY 1");
+        let query = query.as_mut().unwrap();
+        let read = |row: &Row<'_>| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?));
+        let rows = query.query_map([], read).unwrap();
+        rows.collect::<Result<Vec<_>, _>>().unwrap()
+    };
+    // Still in the log when it's copied, and with a gap that a copy could close.
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys = OFF; DELETE FROM transfers WHERE rowid = 1; DELETE FROM files",
+    )
+    .unwrap();
+    let (before, numbered) = (old_values(&db), numbers(&db));
+    // What's left of a try that was cut off.
+    std::fs::write(folder.0.join("plop.v2.db.part"), "half of it").unwrap();
+    std::fs::write(folder.0.join("plop.v2.db.part-journal"), "half of it").unwrap();
+    drop(Store::open(&file, has_room).unwrap());
+    drop(db);
+    assert_eq!(files(&folder), ["plop.db", "plop.v2.db"]);
+
+    // Opening the upgraded one neither takes its place nor makes another.
+    let copy = folder.0.join("plop.v2.db");
+    let bytes = std::fs::read(&copy).unwrap();
+    drop(Store::open(&file, has_room).unwrap());
+    assert!(std::fs::read(&copy).unwrap() == bytes);
+    assert_eq!(files(&folder), ["plop.db", "plop.v2.db"]);
+    let copy = Connection::open(&copy).unwrap();
+    assert_eq!(version(&copy), 2);
+    assert_eq!((old_values(&copy), numbers(&copy)), (before, numbered));
+    let sound: String = copy
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(sound, "ok");
+}
+
+#[test]
+fn a_database_is_upgraded_without_a_copy_if_there_is_no_room() {
+    let folder = Folder::new();
+    for no_room in [
+        |_: &Path| Ok(1 << 20),
+        |_: &Path| Err(io::ErrorKind::Other.into()),
+    ] {
+        let file = folder.database();
+        let store = Store::open(&file, no_room).unwrap();
+        assert_eq!(version(&store.db()), 3);
+        drop(store);
+        assert_eq!(files(&folder), ["plop.db"]);
+    }
+    // Nor does something in the copy's place stop it.
+    let file = folder.database();
+    std::fs::create_dir(folder.0.join("plop.v2.db")).unwrap();
+    assert_eq!(version(&Store::open(&file, has_room).unwrap().db()), 3);
+    assert_eq!(files(&folder), ["plop.db", "plop.v2.db"]);
+}
+
+#[test]
+fn a_new_database_has_no_copy() {
+    let folder = Folder::new();
+    drop(Store::open(&folder.0.join("plop.db"), has_room).unwrap());
+    assert_eq!(files(&folder), ["plop.db"]);
 }
 
 /// Opens a database, and stops for good at a point of the upgrade, or just before it's saved.

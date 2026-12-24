@@ -634,6 +634,71 @@ async fn forgotten_words_go_once_nobody_reads_the_database() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_copy_from_before_an_upgrade_goes_once_something_is_forgotten() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let copy = desk.options.data_folder.join("plop.v2.db");
+    let is_there = |copy: &Path| copy.exists();
+    let mut items = vec![];
+    for _ in 0..4 {
+        items.push(receive(&phone, &mut desk, Some("words"), &[]).await.0);
+    }
+    let items: [Id; 4] = items.try_into().unwrap();
+
+    fs::write(&copy, "a copy").unwrap();
+    let (forget, unknown) = (vec![items[0]], vec![Id::random()]);
+    desk.run(Command::Forget { items: unknown }).await;
+    assert!(is_there(&copy), "nothing was forgotten");
+    desk.run(Command::Forget { items: forget }).await;
+    assert!(!is_there(&copy));
+
+    fs::write(&copy, "a copy").unwrap();
+    assert_eq!(delete(&desk, items[1]).await, []);
+    assert!(!is_there(&copy));
+
+    // One that's open goes later.
+    fs::write(&copy, "a copy").unwrap();
+    let open = fs::File::options().read(true).share_mode(1).open(&copy);
+    let forget = vec![items[2]];
+    desk.run(Command::Forget { items: forget }).await;
+    assert!(is_there(&copy));
+    drop(open);
+    until(|| !is_there(&copy)).await;
+
+    // Also if Plop was closed before that.
+    desk.stop();
+    let hour = std::time::Duration::from_secs(3600);
+    let made = |ago| {
+        let file = fs::File::create(&copy).unwrap();
+        file.set_modified(std::time::SystemTime::now() - ago)
+            .unwrap();
+    };
+    made(hour);
+    desk.start();
+    until(|| !is_there(&copy)).await;
+
+    // By age, whether or not old items are forgotten.
+    let day = 24 * hour;
+    for (ago, stays) in [(13 * day, true), (15 * day, false)] {
+        record(&mut desk, "DELETE FROM forgotten", &[]);
+        made(ago);
+        desk.until_online().await;
+        desk.run(Command::SetLibraryKeeps { days: None }).await;
+        assert_eq!(is_there(&copy), stays);
+    }
+
+    // And with the account.
+    made(hour);
+    desk.run(Command::Leave).await;
+    assert!(!is_there(&copy));
+    made(hour);
+    let options = desk.options.clone();
+    desk.stop();
+    plop_core::remove_for_good(options, hour).await.unwrap();
+    assert!(!is_there(&copy));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_library_can_be_exported() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;

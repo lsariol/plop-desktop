@@ -14,7 +14,7 @@ use tokio::task::JoinHandle;
 use crate::error::{Error, Result};
 use crate::partial::hex;
 use crate::secrets::{SecretStore, Vault};
-use crate::store::{Store, now};
+use crate::store::{Store, now, remove_copies};
 use crate::view::{
     Account, Choices, Command, Connection, Cursor, Day, Event, ItemDetails, MissingFile, Notice,
     Page, Problem, Query, Reply, Sending, Settings, Snapshot, Tag, Transfer, Trouble,
@@ -23,6 +23,7 @@ use crate::{account, devices, export, library, pairing, tags, transfers};
 
 /// How many events an interface may fall behind before it gets the whole snapshot instead.
 const EVENT_BACKLOG: usize = 256;
+const DATABASE: &str = "plop.db";
 const RECEIVE_FOLDER: &str = "receive_folder";
 const LIBRARY_KEEPS: &str = "library_keeps";
 const PARTIALS: &str = "partials";
@@ -236,12 +237,15 @@ impl Drop for Engine {
 /// keys and sign-in even when the server can't be told within `patience`.
 pub async fn remove_for_good(options: Options, patience: Duration) -> Result<(), Problem> {
     let vault = Vault(options.secrets.clone());
+    let database = options.data_folder.join(DATABASE);
     if let Ok(engine) = Engine::start(options) {
         // If it isn't told, the account's other devices still show this one, and can remove it.
         let _ = tokio::time::timeout(patience, engine.run(Command::Leave)).await;
     }
+    let copies = remove_copies(&database);
     vault.forget_sign_in()?;
-    Ok(vault.forget_keys()?)
+    vault.forget_keys()?;
+    Ok(copies?)
 }
 
 /// A stream of events. It ends when the engine is dropped.
@@ -429,7 +433,7 @@ struct View {
 
 impl Core {
     fn open(options: Options) -> Result<Arc<Self>> {
-        let store = Store::open(&options.data_folder.join("plop.db"))?;
+        let store = Store::open(&options.data_folder.join(DATABASE), options.free_space)?;
         let receive_folder = store.setting(RECEIVE_FOLDER)?;
         let partials = match store.setting(PARTIALS)? {
             Some(partials) => partials,

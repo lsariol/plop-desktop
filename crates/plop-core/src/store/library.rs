@@ -1,13 +1,14 @@
 //! Finding, reading and changing the library's items.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use plop_protocol::{Hash, Id};
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params, params_from_iter};
 
-use super::{Store, blob, fixed, json, now, tags, text, to_path, to_text};
+use super::{Store, blob, copies, fixed, json, now, tags, text, to_path, to_text};
 use crate::error::Result;
 use crate::kinds;
 use crate::tags::rules::{List, fold};
@@ -442,12 +443,30 @@ impl Store {
             }
             change.commit()?;
         }
+        if !gone.is_empty() {
+            self.copies_must_go.store(true, Ordering::Relaxed);
+        }
         Ok(gone)
     }
 
-    /// Empties the log beside the database, which still has the words of what was forgotten. False
-    /// if another program reads it just now.
-    pub fn empty_log(&self) -> Result<bool> {
+    /// Clears what was forgotten out of the files beside the database. False if another program is in
+    /// the way just now.
+    pub fn clear_traces(&self) -> Result<bool> {
+        let mut copies = Ok(());
+        if let Some(file) = &self.file
+            && self.copies_must_go.load(Ordering::Relaxed)
+        {
+            copies = copies::remove_all(file);
+            if copies.is_ok() {
+                self.copies_must_go.store(false, Ordering::Relaxed);
+            }
+        }
+        let is_empty = self.empty_log()?;
+        copies.map(|()| is_empty)
+    }
+
+    /// Empties the database's log, which has everything written lately.
+    fn empty_log(&self) -> Result<bool> {
         let db = self.db();
         // Everything here would wait along, so it's better tried again.
         db.busy_timeout(Duration::ZERO)?;

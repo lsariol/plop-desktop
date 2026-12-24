@@ -26,7 +26,7 @@ use crate::transfers::Transfers;
 use crate::view::{
     Account, Connection, Event, LostDevice, Notice, Private, Sending, SignedIn, SignedOut,
 };
-use crate::{devices, pairing, partial};
+use crate::{devices, library, pairing, partial};
 
 const ACCOUNT: &str = "account";
 const SIGNED_OUT: &str = "signed_out";
@@ -684,6 +684,7 @@ fn end(core: &Arc<Core>, why: Option<SignedOut>) -> Result<()> {
 fn forget_keys(core: &Arc<Core>) -> Result<()> {
     core.vault.forget_keys()?;
     core.store.forget_account()?;
+    library::clear_traces(core);
     partial::sweep(core);
     core.store.unset(PASSWORD_SEEN)?;
     core.store.unset(SENDING)?;

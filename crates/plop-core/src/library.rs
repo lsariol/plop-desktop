@@ -156,14 +156,14 @@ fn tell_gone(core: &Core, items: Vec<Id>) {
 // Leaving no traces
 
 /// Clears the words of what was forgotten out of the database's other files, or has it done soon.
-fn clear_traces(core: &Core) {
+pub(crate) fn clear_traces(core: &Core) {
     if !are_traces_cleared(core) {
         core.traces.notify_one();
     }
 }
 
 fn are_traces_cleared(core: &Core) -> bool {
-    core.store.empty_log().unwrap_or_else(|error| {
+    core.store.clear_traces().unwrap_or_else(|error| {
         tracing::warn!(err = %error.for_log(), "couldn't clear the traces of what was forgotten");
         false
     })
@@ -335,6 +335,7 @@ pub(crate) async fn keep_tidy(core: Weak<Core>) {
 }
 
 fn tidy(core: &Core) -> Result<()> {
+    core.store.remove_old_copies()?;
     let Some(days) = core.library_keeps() else {
         return Ok(());
     };
