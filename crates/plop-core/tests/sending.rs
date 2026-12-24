@@ -733,7 +733,6 @@ fn is_expired(server: &FakeServer, id: &Id) -> bool {
 async fn an_upload_that_ran_out_of_time_starts_again_by_itself() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
-    server.set_policy(impatient(Duration::from_secs(1)));
     server.judge(|request| match request.ends_with("/chunks/1") {
         true => Verdict::Refuse(503, "unavailable"),
         false => Verdict::Pass,
@@ -744,7 +743,7 @@ async fn an_upload_that_ran_out_of_time_starts_again_by_itself() {
     until(|| server.stored(&old).len() == 1).await;
     let added_at = desk.snapshot().transfers[0].added_at;
     desk.stop();
-    until(|| is_expired(&server, &old)).await;
+    server.end_transfer(&old, "expired", None);
     server.stop_judging();
     desk.start();
 
