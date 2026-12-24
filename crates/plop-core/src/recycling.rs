@@ -19,6 +19,9 @@ use crate::store::Saved;
 /// The file that's in the way, and what's wrong with it.
 type Refusal = (Option<String>, String);
 
+const SOMETHING_ELSE: &str =
+    "Something else is in its place now. Look at it in File Explorer, then remove the item.";
+
 /// The files that sends under way still have to read.
 pub(crate) struct InUse {
     paths: Vec<PathBuf>,
@@ -96,7 +99,9 @@ pub(crate) fn move_to_bin(
             check_drive(folder)?;
             None
         }
-        held => Some(held.map_err(|error| (None, why(&error)))?),
+        Err(error) => return Err((None, why(&error))),
+        Ok(None) => return Err((None, SOMETHING_ELSE.into())),
+        Ok(held) => held,
     };
     let kind = kind_of(folder, id);
     let recorded = saved.files.iter().filter_map(|(name, path)| {
@@ -116,6 +121,10 @@ pub(crate) fn move_to_bin(
             Err(why) => return Err((Some(name), why)),
         }
     }
+    if held.is_none() {
+        // Whatever turned up there since isn't what Plop saved.
+        return Ok(());
+    }
     let paths: Vec<PathBuf> = there.iter().map(|(_, path)| path.clone()).collect();
     let moved = (core.options.recycle)(&paths);
     let failed = there.into_iter().zip(moved).find_map(|((name, _), moved)| {
@@ -130,8 +139,8 @@ pub(crate) fn move_to_bin(
     failed.map_or(Ok(()), Err)
 }
 
-/// Opens a folder so that it can't be renamed or removed, unless it's a link.
-fn hold(folder: &Path) -> io::Result<File> {
+/// Opens a folder so that it can't be renamed or removed. None if it's a link, or no folder.
+fn hold(folder: &Path) -> io::Result<Option<File>> {
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const SHARE_READ_AND_WRITE: u32 = 3;
@@ -140,10 +149,8 @@ fn hold(folder: &Path) -> io::Result<File> {
         .share_mode(SHARE_READ_AND_WRITE)
         .custom_flags(BACKUP_SEMANTICS | OPEN_REPARSE_POINT)
         .open(folder)?;
-    match held.metadata()?.is_dir() {
-        true => Ok(held),
-        false => Err(io::ErrorKind::NotADirectory.into()),
-    }
+    let is_folder = held.metadata()?.is_dir();
+    Ok(is_folder.then_some(held))
 }
 
 /// A folder on a drive that's away isn't gone.
@@ -189,10 +196,7 @@ fn check(folder: &Path, kind: Folder, path: &Path, in_use: &InUse) -> Result<boo
             found.is_dir()
         };
         if !is_right {
-            return Err(
-                "Something else is in its place now. Look at it in File Explorer, then remove the item."
-                    .into(),
-            );
+            return Err(SOMETHING_ELSE.into());
         }
     }
     if in_use.has(path) {
