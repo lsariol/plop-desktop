@@ -102,7 +102,7 @@ fn check_upgraded(file: &Path, before: &[(String, Rows)]) {
     assert_eq!(tag_names(&store), TAGS);
     assert_eq!(store.unheard_changes(0, 100).unwrap().len(), TAGS.len());
     assert_eq!(store.recent_transfers().unwrap().len(), 7);
-    assert_eq!(found(&store, "").len(), 6, "one is still on its way");
+    assert_eq!(found(&store, "").len(), 5, "two are still on their way");
     assert_eq!(found(&store, "cafe plans").len(), 1);
 }
 

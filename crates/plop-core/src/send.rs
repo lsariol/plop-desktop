@@ -26,7 +26,7 @@ use crate::partial::read_at;
 use crate::store::{KnownDevice, NewTransfer, Outgoing, StoredTransfer, now};
 use crate::tags;
 use crate::transfers::{Hint, Moving, Progress, Stop, Transfers};
-use crate::view::{Direction, Event, LibraryChange, Notice, TransferState, Trouble, sealed_size};
+use crate::view::{Direction, Event, Notice, TransferState, Trouble, sealed_size};
 
 /// How often one transfer is started before it's given up. Whatever keeps it from finishing would
 /// otherwise make it upload the same bytes forever.
@@ -395,11 +395,6 @@ impl Sending<'_> {
         if let Some(new) = self.core.store.transfer(&id)? {
             let new = Box::new(new.view);
             self.core.emit(Event::Replaced { old: self.id, new });
-            self.core.emit(Event::Library(LibraryChange {
-                added: vec![id],
-                changed: vec![],
-                gone: vec![self.id],
-            }));
         }
         Transfers::start(self.core, self.session, id, Direction::Outgoing);
         Ok(())

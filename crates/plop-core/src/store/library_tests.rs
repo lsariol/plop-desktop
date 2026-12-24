@@ -8,7 +8,7 @@ use plop_protocol::FileEntry;
 
 use super::*;
 use crate::tags::rules::Change;
-use crate::view::{Cursor, Item, Kind, Order, Query};
+use crate::view::{Cursor, DeviceChoice, Item, Kind, Order, Query};
 
 const DATABASE: &str = "PLOP_TEST_INDEX";
 
@@ -45,6 +45,37 @@ fn receive(store: &Store, text: Option<&str>, tags: &[&str], files: &[&str]) -> 
     store.add_transfer(&new).unwrap();
     assert!(store.finish(&id, TransferState::Delivered, None).unwrap());
     store.settle(&id).unwrap();
+    id
+}
+
+/// A send that's still on its way.
+fn send(store: &Store, text: &str, tags: &[&str]) -> Id {
+    let manifest = Manifest {
+        v: 1,
+        created_at: 1,
+        text: Some(text.into()),
+        tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+        chunk_size: 1 << 20,
+        files: vec![],
+    };
+    let sealed = Outgoing {
+        key: ContentKey([0; 32]),
+        sealed_key: vec![],
+        sealed_manifest: vec![],
+        signature: Fixed([0; 64]),
+    };
+    let id = Id::random();
+    let new = NewTransfer {
+        id,
+        account: Id::random(),
+        peer: Fixed([7; 16]),
+        peer_name: "Küche",
+        key_no: 1,
+        manifest: &manifest,
+        manifest_hash: Fixed([0; 32]),
+        outgoing: Some((&sealed, &[])),
+    };
+    store.add_transfer(&new).unwrap();
     id
 }
 
@@ -236,6 +267,64 @@ fn filters_work_alone_and_together() {
     assert_eq!(found(&time), [photo], "the end isn't part of it");
     let both = |q: &mut Query| (q.text, q.kinds) = ("sea".into(), vec![Kind::Archive]);
     assert_eq!(found(&both), [photo]);
+}
+
+#[test]
+fn whats_on_its_way_isnt_in_the_library_yet() {
+    let store = new();
+    let (sent, there) = (
+        send(&store, "sea", &["Trip"]),
+        receive(&store, None, &[], &["a"]),
+    );
+    let query = Query::default();
+    let ids = |items: Vec<Item>| items.iter().map(|item| item.id).collect::<Vec<_>>();
+    // Page, count and days agree, whatever is asked for.
+    assert_eq!(ids(find(&store, &query)), [there]);
+    assert_eq!(search(&store, "sea"), 0);
+    let count = |choices: Vec<DeviceChoice>| choices.iter().map(|d| d.count).sum::<u64>();
+    assert_eq!(count(store.device_choices().unwrap()), 1);
+    assert!(
+        store.item_details(&sent).unwrap().is_some(),
+        "but it can be opened"
+    );
+    let (sending, over) = (TransferState::Sending, TransferState::Sent);
+    assert!(store.advance(&sent, sending, over).unwrap());
+    assert_eq!(ids(find(&store, &query)), [there], "nobody has it yet");
+    assert!(store.finish(&sent, TransferState::Canceled, None).unwrap());
+    assert_eq!(find(&store, &query).len(), 2, "however it ended");
+    assert_eq!(search(&store, "sea"), 1);
+}
+
+#[test]
+fn a_tile_gets_the_pictures_and_videos_first() {
+    let store = new();
+    let files = ["1.txt", "2.jpg", "3.exe", "4.mp4", "5.pdf", "6.png"];
+    let many = receive(&store, None, &[], &files);
+    let few = receive(&store, None, &[], &files[..4]);
+    let shown = |id: &Id| {
+        let items = find(&store, &Query::default());
+        let item = items.into_iter().find(|item| item.id == *id).unwrap();
+        let files = item
+            .files
+            .into_iter()
+            .map(|file| (file.position, file.name));
+        (item.file_count, files.collect::<Vec<_>>())
+    };
+    let named = |wanted: &[u32]| {
+        let named = wanted
+            .iter()
+            .map(|at| (*at, files[*at as usize].to_owned()));
+        named.collect::<Vec<_>>()
+    };
+    assert_eq!(shown(&many), (6, named(&[1, 3, 5, 0])));
+    assert_eq!(
+        shown(&few),
+        (4, named(&[0, 1, 2, 3])),
+        "all of them, as they are"
+    );
+    let details = store.item_details(&many).unwrap().unwrap();
+    let all: Vec<u32> = details.files.iter().map(|file| file.position).collect();
+    assert_eq!(all, [0, 1, 2, 3, 4, 5]);
 }
 
 #[test]

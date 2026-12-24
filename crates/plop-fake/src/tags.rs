@@ -84,6 +84,11 @@ impl Tags {
         self.list.retain(|tag| tag.state == "live");
     }
 
+    pub fn forget_changes(&mut self) {
+        self.revision += 1;
+        self.forgotten = self.revision;
+    }
+
     fn apply(&mut self, change: &Value) -> Result<Tag, Refused> {
         const INVALID: Refused = ("invalid_request", None);
         let change = change.as_object().ok_or(INVALID)?;

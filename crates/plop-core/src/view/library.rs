@@ -21,7 +21,8 @@ pub const ITEM_FILES: usize = 4;
 /// How many tags the account may have.
 pub const MOST_TAGS: usize = 500;
 
-/// A finished receive, or a send in any state, short enough for a list.
+/// Something that was received or sent, short enough for a list. What's still on its way isn't in
+/// the library yet: the snapshot has it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub id: Id,
@@ -40,8 +41,10 @@ pub struct Item {
     pub text_is_cut: bool,
     /// The first [`ITEM_LINKS`] web addresses of the whole message, `http` and `https` only.
     pub links: Vec<String>,
-    /// The first [`ITEM_FILES`] files.
+    /// All files, or if there are more than [`ITEM_FILES`], the best to show: pictures and videos
+    /// first, then the others, each in their own order.
     pub files: Vec<ItemFile>,
+    /// How many there are in all.
     pub file_count: u32,
     pub total_bytes: u64,
     pub kinds: Vec<Kind>,
@@ -88,7 +91,7 @@ pub struct HistoryEntry {
     pub detail: Option<String>,
 }
 
-/// Which items to find. The empty one finds all of them.
+/// Which items to find. The empty one finds all of them, but never what's still on its way.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Query {
@@ -181,7 +184,7 @@ pub struct Tag {
     /// None also for a color this version doesn't know.
     pub color: Option<TagColor>,
     pub pinned: bool,
-    /// How many items here have it.
+    /// How many items here have it, those still on their way included.
     pub count: u64,
 }
 
@@ -210,7 +213,7 @@ pub enum TagChange {
 /// Which items to read again. A page that shows none of them stays right.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryChange {
-    /// Just sent or received.
+    /// Just became part of the library: it arrived, or the send is over.
     pub added: Vec<Id>,
     pub changed: Vec<Id>,
     /// Not in the library any more.

@@ -13,8 +13,8 @@ use crate::error::{Error, Result, disk_words};
 use crate::recycling::{InUse, move_to_bin};
 use crate::store::{StoredTransfer, now};
 use crate::view::{
-    Choices, Cursor, Day, Direction, Event, ItemDetails, LeftAlone, LibraryChange, MissingFile,
-    Page, Query, Transfer,
+    Choices, Cursor, Day, Event, ItemDetails, LeftAlone, LibraryChange, MissingFile, Page, Query,
+    Transfer,
 };
 
 /// The most items a page has.
@@ -98,7 +98,7 @@ pub(crate) fn is_absent(error: &std::io::Error) -> bool {
 
 /// What a transfer's new state means for the library.
 pub(crate) fn change(before: Option<&Transfer>, now: &StoredTransfer) -> Option<LibraryChange> {
-    let is_item = |t: &Transfer| t.direction == Direction::Outgoing || t.state.is_finished();
+    let is_item = |t: &Transfer| t.state.is_finished();
     if !is_item(&now.view) {
         return None;
     }
@@ -237,7 +237,7 @@ pub(crate) fn delete_files(core: &Core, items: &[Id]) -> Result<Vec<LeftAlone>> 
                 continue;
             };
             let moved = match saved.is_finished {
-                true => move_to_bin(id, &saved, &in_use),
+                true => move_to_bin(core, id, &saved, &in_use),
                 false => Err((None, NOT_OVER.to_owned())),
             };
             match moved {

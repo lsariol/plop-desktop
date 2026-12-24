@@ -243,6 +243,33 @@ impl Desk {
         path
     }
 
+    /// The names of the tags, sorted, and how many items have each.
+    pub async fn tags(&self) -> Vec<(String, u64)> {
+        let tags = self.engine().tags().await.unwrap();
+        tags.into_iter().map(|tag| (tag.name, tag.count)).collect()
+    }
+
+    /// Waits until the tags are these, with so many items each.
+    pub async fn until_tags(&self, wanted: &[(&str, u64)]) {
+        let wanted: Vec<(String, u64)> = wanted
+            .iter()
+            .map(|(name, n)| ((*name).to_owned(), *n))
+            .collect();
+        for _ in 0..400 {
+            if self.tags().await == wanted {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(self.tags().await, wanted, "waited too long");
+    }
+
+    pub async fn tag(&self, name: &str) -> Id {
+        let tags = self.engine().tags().await.unwrap();
+        let tag = tags.iter().find(|tag| tag.name == name);
+        tag.unwrap_or_else(|| panic!("no tag {name}")).id
+    }
+
     pub async fn send(&self, to: Id, text: Option<&str>, files: Vec<PathBuf>) -> Id {
         let reply = self
             .run(Command::Send {

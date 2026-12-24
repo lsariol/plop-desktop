@@ -13,7 +13,7 @@ use crate::kinds;
 use crate::tags::rules::{List, fold};
 use crate::view::{
     Cursor, DeviceChoice, Direction, FormatChoice, HistoryEntry, ITEM_FILES, ITEM_LINKS, ITEM_TEXT,
-    Item, ItemDetails, ItemFile, Order, Query, TransferState,
+    Item, ItemDetails, ItemFile, Kind, Order, Query, TransferState,
 };
 
 /// Words of a search beyond this many, and letters of one beyond this many, don't count.
@@ -27,8 +27,8 @@ const MARKED_AT_ONCE: usize = 500;
 const FORGOTTEN_AT_ONCE: usize = 20;
 const TURN: Duration = Duration::from_millis(1);
 
-/// What a transfer has to be to count as an item.
-const IS_ITEM: &str = "(t.direction = 'outgoing' OR t.finished_at IS NOT NULL)";
+/// What a transfer has to be to count as an item. What's still on its way isn't in the library yet.
+const IS_ITEM: &str = "t.finished_at IS NOT NULL";
 /// Every filter is in this index, so looking through it never reads the messages.
 const LIBRARY: &str = "FROM transfers t INDEXED BY transfers_library WHERE";
 
@@ -302,7 +302,7 @@ impl Store {
         let history = query
             .query_map([blob(id)], read)?
             .collect::<Result<_, _>>()?;
-        let files = read_files(&db, id, None, item.shows_paths())?;
+        let files = read_files(&db, id, item.shows_paths())?;
         Ok(Some(ItemDetails {
             item,
             text,
@@ -514,7 +514,7 @@ impl Store {
         let Some(mut saved) = found else {
             return Ok(None);
         };
-        let files = read_files(&db, id, None, true)?;
+        let files = read_files(&db, id, true)?;
         saved.files = files.into_iter().map(|f| (f.name, f.path)).collect();
         Ok(Some(saved))
     }
@@ -590,16 +590,21 @@ fn read_item(db: &Connection, id: &Id) -> Result<Option<(Item, Option<String>)>>
     let sql = format!(
         "SELECT t.direction, t.peer, ifnull(d.name, t.peer_name), t.state, t.reason, t.added_at,
             t.text, t.total_bytes, t.kinds, t.favorite, t.unread, t.folder
-         FROM transfers t LEFT JOIN devices d ON d.id = t.peer WHERE t.id = ?1 AND {IS_ITEM}"
+         FROM transfers t LEFT JOIN devices d ON d.id = t.peer WHERE t.id = ?1
+            AND (t.direction = 'outgoing' OR {IS_ITEM})"
     );
     let found = db.prepare_cached(&sql)?.query_row([blob(id)], read);
     let Some((mut item, text)) = found.optional()? else {
         return Ok(None);
     };
-    item.files = read_files(db, id, Some(ITEM_FILES), item.shows_paths())?;
-    item.file_count = db
-        .prepare_cached("SELECT count(*) FROM files WHERE transfer = ?1")?
-        .query_row([blob(id)], |row| row.get(0))?;
+    let mut files = read_files(db, id, item.shows_paths())?;
+    item.file_count = files.len() as u32;
+    if files.len() > ITEM_FILES {
+        // The best to look at first, each kind in its own order.
+        files.sort_by_key(|file| !matches!(file.kind, Kind::Image | Kind::Video));
+        files.truncate(ITEM_FILES);
+    }
+    item.files = files;
     let mut query = db.prepare_cached(
         "SELECT DISTINCT o.stands_for, g.name FROM item_tags i JOIN tags o ON o.id = i.tag
          JOIN tags g ON g.id = o.stands_for WHERE i.item = ?1 ORDER BY g.name COLLATE NOCASE",
@@ -609,15 +614,10 @@ fn read_item(db: &Connection, id: &Id) -> Result<Option<(Item, Option<String>)>>
     Ok(Some((item, text)))
 }
 
-fn read_files(
-    db: &Connection,
-    id: &Id,
-    limit: Option<usize>,
-    with_paths: bool,
-) -> Result<Vec<ItemFile>> {
+fn read_files(db: &Connection, id: &Id, with_paths: bool) -> Result<Vec<ItemFile>> {
     let mut query = db.prepare_cached(
         "SELECT position, name, size, media_type, path FROM files
-         WHERE transfer = ?1 ORDER BY position LIMIT ?2",
+         WHERE transfer = ?1 ORDER BY position",
     )?;
     let read = |row: &Row<'_>| {
         let (name, media_type): (String, Option<String>) = (row.get(1)?, row.get(3)?);
@@ -632,9 +632,8 @@ fn read_files(
             path,
         })
     };
-    let limit = limit.map_or(-1, |limit| limit as i64);
     let files = query
-        .query_map(params![blob(id), limit], read)?
+        .query_map([blob(id)], read)?
         .collect::<Result<_, _>>()?;
     Ok(files)
 }
@@ -644,7 +643,7 @@ pub(super) fn work_out_kinds(db: &Connection, id: &Id) -> Result<()> {
     let text: Option<String> = db
         .prepare_cached("SELECT text FROM transfers WHERE id = ?1")?
         .query_row([blob(id)], |row| row.get(0))?;
-    let files = read_files(db, id, None, false)?;
+    let files = read_files(db, id, false)?;
     let kinds = kinds::of_item(text.as_deref(), files.iter().map(|file| file.kind));
     db.prepare_cached("UPDATE transfers SET kinds = ?2 WHERE id = ?1")?
         .execute(params![blob(id), kinds::to_bits(&kinds)])?;

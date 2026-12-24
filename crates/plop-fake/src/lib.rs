@@ -136,6 +136,11 @@ impl FakeServer {
         self.fake.state().account(account).tags.forget_gone();
     }
 
+    /// Forgets what changed when, so every device is given the whole list next.
+    pub fn forget_changes(&self, account: &Id) {
+        self.fake.state().account(account).tags.forget_changes();
+    }
+
     /// Loses every tag, as when an old backup is restored.
     pub fn lose_tags(&self, account: &Id) {
         self.fake.state().account(account).tags = Default::default();

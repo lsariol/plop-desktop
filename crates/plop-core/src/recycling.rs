@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 
 use plop_protocol::Id;
 
+use crate::engine::Core;
 use crate::library::{is_absent, why};
 use crate::partial::{MESSAGE, is_delivery_folder, without_number};
 use crate::store::Saved;
@@ -79,7 +80,12 @@ fn is_old_file(name: &str) -> bool {
 }
 
 /// Moves everything Plop saved of an item to the Recycle Bin. What's gone already is fine.
-pub(crate) fn move_to_bin(id: &Id, saved: &Saved, in_use: &InUse) -> Result<(), Refusal> {
+pub(crate) fn move_to_bin(
+    core: &Core,
+    id: &Id,
+    saved: &Saved,
+    in_use: &InUse,
+) -> Result<(), Refusal> {
     let Some(folder) = &saved.folder else {
         // A send's files are the person's own, and one that failed never got any.
         return Ok(());
@@ -111,7 +117,7 @@ pub(crate) fn move_to_bin(id: &Id, saved: &Saved, in_use: &InUse) -> Result<(), 
         }
     }
     let paths: Vec<PathBuf> = there.iter().map(|(_, path)| path.clone()).collect();
-    let moved = plop_os::recycle::recycle(&paths);
+    let moved = (core.options.recycle)(&paths);
     let failed = there.into_iter().zip(moved).find_map(|((name, _), moved)| {
         let error = moved.err().filter(|error| !is_absent(error))?;
         Some((Some(name), why(&error)))

@@ -41,6 +41,8 @@ pub struct Options {
     pub timing: Timing,
     /// How many bytes a folder's drive has left. Only tests change this.
     pub free_space: fn(&Path) -> io::Result<u64>,
+    /// Moves files to the Recycle Bin. Only tests change this.
+    pub recycle: fn(&[PathBuf]) -> Vec<io::Result<PathBuf>>,
 }
 
 impl Options {
@@ -58,6 +60,7 @@ impl Options {
             secrets,
             timing: Timing::default(),
             free_space: plop_os::free_space,
+            recycle: plop_os::recycle::recycle,
         }
     }
 }
