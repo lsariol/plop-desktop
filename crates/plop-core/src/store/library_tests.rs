@@ -370,15 +370,16 @@ fn pages_have_every_item_once_whatever_arrives_meanwhile() {
 }
 
 /// Compares the index with one made anew from what's recorded now, down to each word's place.
-fn check_index(db: &Connection) {
+pub(super) fn check_index(db: &Connection) {
     db.execute_batch(
         "INSERT INTO search (search) VALUES ('integrity-check');
          CREATE VIRTUAL TABLE temp.anew USING fts5
             (words, content = '', tokenize = 'unicode61 remove_diacritics 2', prefix = '1 2 3');
          INSERT INTO temp.anew (rowid, words)
-            SELECT rowid << 20, ifnull(text, '') || char(10) || peer_name FROM transfers;
+            SELECT rowid << 20, ifnull(text, '') || char(10) || peer_name
+            FROM transfers WHERE NOT damaged;
          INSERT INTO temp.anew (rowid, words) SELECT (t.rowid << 20) + f.position + 1, f.name
-            FROM files f JOIN transfers t ON t.id = f.transfer;
+            FROM files f JOIN transfers t ON t.id = f.transfer WHERE NOT t.damaged;
          CREATE VIRTUAL TABLE temp.found USING fts5vocab(main, search, instance);
          CREATE VIRTUAL TABLE temp.wanted USING fts5vocab(temp, anew, instance);",
     )

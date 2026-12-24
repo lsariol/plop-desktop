@@ -1,14 +1,16 @@
--- `store::upgrade` works out the rest for what's there already: kinds, formats and tag IDs.
+-- `library::upgrade` works out the rest for what's there already: kinds, formats, tag IDs and words.
 
 ALTER TABLE transfers ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
 -- Set when something is received. What came before this version counts as read.
 ALTER TABLE transfers ADD COLUMN unread INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE transfers ADD COLUMN kinds INTEGER NOT NULL DEFAULT 0; -- a bit for each `Kind`
+-- Something of it can't be read, so it's left out of everything.
+ALTER TABLE transfers ADD COLUMN damaged INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE files ADD COLUMN format TEXT; -- the extension, in lower case
 
 -- Has every column the library filters by, so it's searched without reading the messages.
 CREATE INDEX transfers_library ON transfers
-    (added_at, id, direction, finished_at, peer, kinds, favorite, unread);
+    (added_at, id, direction, finished_at, peer, kinds, favorite, unread, damaged);
 CREATE INDEX transfers_by_peer ON transfers (peer, peer_name);
 CREATE INDEX files_by_format ON files (format, transfer) WHERE format IS NOT NULL;
 
@@ -19,11 +21,6 @@ CREATE VIRTUAL TABLE search USING fts5
     (words, content = '', tokenize = 'unicode61 remove_diacritics 2', prefix = '1 2 3');
 -- Words of what's forgotten leave the file at once.
 INSERT INTO search (search, rank) VALUES ('secure-delete', 1);
-
-INSERT INTO search (rowid, words)
-    SELECT rowid << 20, ifnull(text, '') || char(10) || peer_name FROM transfers;
-INSERT INTO search (rowid, words)
-    SELECT (t.rowid << 20) + f.position + 1, f.name FROM files f JOIN transfers t ON t.id = f.transfer;
 
 CREATE TRIGGER search_transfer_added AFTER INSERT ON transfers BEGIN
     INSERT INTO search (rowid, words)

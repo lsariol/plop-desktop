@@ -8,8 +8,11 @@ use plop_protocol::{Hash, Id};
 use rusqlite::types::Value;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, params, params_from_iter};
 
-use super::{Store, blob, copies, fixed, json, now, tags, text, to_path, to_text};
-use crate::error::Result;
+use super::{
+    SELECT_TRANSFER, Store, blob, copies, fixed, json, now, read_transfer, tags, text, to_path,
+    to_text,
+};
+use crate::error::{Error, Result};
 use crate::kinds;
 use crate::tags::rules::{List, fold};
 use crate::view::{
@@ -27,9 +30,11 @@ const MOST_FORMATS: i64 = 200;
 const MARKED_AT_ONCE: usize = 500;
 const FORGOTTEN_AT_ONCE: usize = 20;
 const TURN: Duration = Duration::from_millis(1);
+/// The index has room for the words of this many files of one item. The protocol allows far fewer.
+const MOST_POSITIONS: u32 = (1 << 20) - 1;
 
 /// What a transfer has to be to count as an item. What's still on its way isn't in the library yet.
-const IS_ITEM: &str = "t.finished_at IS NOT NULL";
+const IS_ITEM: &str = "t.finished_at IS NOT NULL AND NOT t.damaged";
 /// Every filter is in this index, so looking through it never reads the messages.
 const LIBRARY: &str = "FROM transfers t INDEXED BY transfers_library WHERE";
 
@@ -290,19 +295,7 @@ impl Store {
         let Some((item, text)) = read_item(&db, id)? else {
             return Ok(None);
         };
-        let mut query = db.prepare_cached(
-            "SELECT at, state, detail FROM history WHERE transfer = ?1 ORDER BY at, rowid",
-        )?;
-        let read = |row: &Row<'_>| {
-            Ok(HistoryEntry {
-                at: row.get(0)?,
-                state: super::text(row, 1)?,
-                detail: row.get(2)?,
-            })
-        };
-        let history = query
-            .query_map([blob(id)], read)?
-            .collect::<Result<_, _>>()?;
+        let history = read_history(&db, id)?;
         let files = read_files(&db, id, item.shows_paths())?;
         Ok(Some(ItemDetails {
             item,
@@ -316,7 +309,8 @@ impl Store {
         let db = self.db();
         let sql = format!(
             "SELECT peer, ifnull((SELECT name FROM devices WHERE id = peer),
-                    (SELECT peer_name FROM transfers WHERE peer = known.peer LIMIT 1)), found
+                    (SELECT peer_name FROM transfers WHERE peer = known.peer AND NOT damaged
+                        LIMIT 1)), found
              FROM (SELECT t.peer, count(*) AS found {LIBRARY} {IS_ITEM} GROUP BY t.peer) AS known
              ORDER BY found DESC, 2"
         );
@@ -424,7 +418,8 @@ impl Store {
                         "INSERT INTO forgotten SELECT id, direction, account, peer, key_no,
                             manifest_hash, state, reason, CASE WHEN NOT settled THEN root END,
                             settled, ?2
-                         FROM transfers WHERE id = ?1 AND finished_at IS NOT NULL",
+                         FROM transfers WHERE id = ?1 AND finished_at IS NOT NULL
+                            AND NOT damaged",
                     )?
                     .execute(params![blob(id), now()])?;
                 if kept == 0 {
@@ -515,6 +510,7 @@ impl Store {
         let mut query = db.prepare_cached(
             "SELECT id FROM transfers INDEXED BY transfers_library
              WHERE added_at < ?1 AND finished_at < ?1 AND NOT favorite AND settled
+                AND NOT damaged
              ORDER BY added_at",
         )?;
         let found = query
@@ -627,7 +623,7 @@ fn read_item(db: &Connection, id: &Id) -> Result<Option<(Item, Option<String>)>>
         "SELECT t.direction, t.peer, ifnull(d.name, t.peer_name), t.state, t.reason, t.added_at,
             t.text, t.total_bytes, t.kinds, t.favorite, t.unread, t.folder
          FROM transfers t LEFT JOIN devices d ON d.id = t.peer WHERE t.id = ?1
-            AND (t.direction = 'outgoing' OR {IS_ITEM})"
+            AND NOT t.damaged AND (t.direction = 'outgoing' OR {IS_ITEM})"
     );
     let found = db.prepare_cached(&sql)?.query_row([blob(id)], read);
     let Some((mut item, text)) = found.optional()? else {
@@ -674,6 +670,23 @@ fn read_files(db: &Connection, id: &Id, with_paths: bool) -> Result<Vec<ItemFile
     Ok(files)
 }
 
+fn read_history(db: &Connection, id: &Id) -> Result<Vec<HistoryEntry>> {
+    let mut query = db.prepare_cached(
+        "SELECT at, state, detail FROM history WHERE transfer = ?1 ORDER BY at, rowid",
+    )?;
+    let read = |row: &Row<'_>| {
+        Ok(HistoryEntry {
+            at: row.get(0)?,
+            state: super::text(row, 1)?,
+            detail: row.get(2)?,
+        })
+    };
+    let history = query
+        .query_map([blob(id)], read)?
+        .collect::<Result<_, _>>()?;
+    Ok(history)
+}
+
 /// Records what an item is, from its message and its files' names.
 pub(super) fn work_out_kinds(db: &Connection, id: &Id) -> Result<()> {
     let text: Option<String> = db
@@ -686,9 +699,23 @@ pub(super) fn work_out_kinds(db: &Connection, id: &Id) -> Result<()> {
     Ok(())
 }
 
-/// Brings what an earlier version recorded up to this one: kinds, formats, and tags by ID.
+/// Brings what an earlier version recorded up to this one: kinds, formats, tags by ID, and the
+/// words to search. What can't be read is marked and otherwise left as it is.
 pub(super) fn upgrade(db: &Connection) -> Result<()> {
-    let mut query = db.prepare("SELECT transfer, position, name FROM files")?;
+    mark_damaged(db)?;
+    db.execute_batch(
+        "INSERT INTO search (rowid, words)
+            SELECT rowid << 20, ifnull(text, '') || char(10) || peer_name
+            FROM transfers WHERE NOT damaged;
+         INSERT INTO search (rowid, words)
+            SELECT (t.rowid << 20) + f.position + 1, f.name
+            FROM files f JOIN transfers t ON t.id = f.transfer WHERE NOT t.damaged;",
+    )?;
+
+    let mut query = db.prepare(
+        "SELECT f.transfer, f.position, f.name FROM files f JOIN transfers t ON t.id = f.transfer
+         WHERE NOT t.damaged",
+    )?;
     let files: Vec<(Id, i64, String)> = query
         .query_map([], |row| Ok((fixed(row, 0)?, row.get(1)?, row.get(2)?)))?
         .collect::<Result<_, _>>()?;
@@ -700,8 +727,9 @@ pub(super) fn upgrade(db: &Connection) -> Result<()> {
         }
     }
 
-    let mut query =
-        db.prepare("SELECT id, tags, added_at FROM transfers ORDER BY added_at, rowid")?;
+    let mut query = db.prepare(
+        "SELECT id, tags, added_at FROM transfers WHERE NOT damaged ORDER BY added_at, rowid",
+    )?;
     let transfers: Vec<(Id, Vec<String>, i64)> = query
         // Tags that can't be read aren't worth not starting for. They stay where they are.
         .query_map([], |row| {
@@ -718,4 +746,55 @@ pub(super) fn upgrade(db: &Connection) -> Result<()> {
         naming.put(&id, &names, at)?;
     }
     naming.finish()
+}
+
+/// Marks the transfers of which something can't be read, so nothing that reads many trips over one.
+fn mark_damaged(db: &Connection) -> Result<()> {
+    let mut query = db.prepare("SELECT rowid FROM transfers")?;
+    let numbers: Vec<i64> = query
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut damaged = 0;
+    for number in numbers {
+        match read_everything(db, number) {
+            Err(Error::Database(error)) if is_unreadable(&error) => {
+                let sql = "UPDATE transfers SET damaged = 1 WHERE rowid = ?1";
+                db.prepare_cached(sql)?.execute([number])?;
+                damaged += 1;
+            }
+            read => read?,
+        }
+    }
+    if damaged > 0 {
+        tracing::warn!(items = damaged, "left out items that can't be read");
+    }
+    Ok(())
+}
+
+/// Reads all of a transfer that anything here ever reads, by its row's number.
+fn read_everything(db: &Connection, number: i64) -> Result<()> {
+    let sql = format!("{SELECT_TRANSFER} WHERE rowid = ?1");
+    let id = db
+        .prepare_cached(&sql)?
+        .query_row([number], read_transfer)?
+        .view
+        .id;
+    let files = read_files(db, &id, true)?;
+    if let Some(file) = files.iter().find(|file| file.position >= MOST_POSITIONS) {
+        return Err(rusqlite::Error::IntegralValueOutOfRange(0, file.position.into()).into());
+    }
+    read_history(db, &id)?;
+    Ok(())
+}
+
+/// Whether an error is about the value itself, and not about the disk or the database.
+fn is_unreadable(error: &rusqlite::Error) -> bool {
+    use rusqlite::Error as E;
+    matches!(
+        error,
+        E::FromSqlConversionFailure(..)
+            | E::InvalidColumnType(..)
+            | E::IntegralValueOutOfRange(..)
+            | E::Utf8Error(..)
+    )
 }

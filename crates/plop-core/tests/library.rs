@@ -278,6 +278,29 @@ async fn whats_under_way_isnt_touched() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_transfer_holds_up_no_other() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let parcel = phone.pack(&desk, None, &[("a.bin", &noise(2 * CHUNK as usize, 1))]);
+    phone.create(&parcel);
+    phone.upload(&parcel, [0]);
+    let half = |t: &plop_core::Transfer| t.done_bytes == CHUNK;
+    desk.until_transfer(&parcel.id, "half of it", half).await;
+    let after = phone.pack(&desk, Some("after it"), &[]);
+    // As the upgrade marks one from an earlier version. The other arrives while Plop is closed.
+    desk.stop();
+    phone.send(&after);
+    let sql = "UPDATE transfers SET peer_name = X'00', damaged = 1 WHERE id = ?1";
+    record(&mut desk, sql, &[&parcel.id.0.as_slice()]);
+    desk.until_state(&after.id, TransferState::Delivered).await;
+    let transfers = desk.snapshot().transfers;
+    assert_eq!(
+        transfers.iter().map(|t| t.id).collect::<Vec<_>>(),
+        [after.id]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn deleting_moves_what_plop_saved_and_nothing_else() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;

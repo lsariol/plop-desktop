@@ -507,11 +507,11 @@ impl Store {
     pub fn recent_transfers(&self) -> Result<Vec<Transfer>> {
         let db = self.db();
         let mut query = db.prepare(&format!(
-            "{SELECT_TRANSFER} WHERE finished_at IS NULL OR id IN
+            "{SELECT_TRANSFER} WHERE finished_at IS NULL AND NOT damaged OR id IN
                 (SELECT id FROM transfers WHERE finished_at IS NOT NULL AND direction = 'incoming'
-                 ORDER BY added_at DESC, rowid DESC LIMIT ?1) OR id IN
+                 AND NOT damaged ORDER BY added_at DESC, rowid DESC LIMIT ?1) OR id IN
                 (SELECT id FROM transfers WHERE finished_at IS NOT NULL AND direction = 'outgoing'
-                 ORDER BY added_at DESC, rowid DESC LIMIT ?1)
+                 AND NOT damaged ORDER BY added_at DESC, rowid DESC LIMIT ?1)
              ORDER BY added_at DESC, rowid DESC"
         ))?;
         let found: Vec<_> = query
@@ -530,8 +530,8 @@ impl Store {
     pub fn unsettled_transfers(&self) -> Result<Vec<(Id, Direction)>> {
         let db = self.db();
         let mut query = db.prepare(
-            "SELECT * FROM (SELECT id, direction FROM transfers WHERE settled = 0
-                ORDER BY added_at, rowid)
+            "SELECT * FROM (SELECT id, direction FROM transfers
+                WHERE settled = 0 AND NOT damaged ORDER BY added_at, rowid)
              UNION ALL SELECT id, direction FROM forgotten WHERE settled = 0",
         )?;
         let found = query
@@ -639,11 +639,19 @@ impl Store {
         Ok(())
     }
 
+    /// Whether something of a transfer from an earlier version can't be read. Nothing can be done
+    /// with it.
+    pub fn is_damaged(&self, id: &Id) -> Result<bool> {
+        let db = self.db();
+        let mut query = db.prepare_cached("SELECT 1 FROM transfers WHERE id = ?1 AND damaged")?;
+        Ok(query.exists([blob(id)])?)
+    }
+
     /// Every folder transfers were received in.
     pub fn roots(&self) -> Result<Vec<PathBuf>> {
         let db = self.db();
         let mut query = db.prepare(
-            "SELECT root FROM transfers WHERE root IS NOT NULL
+            "SELECT root FROM transfers WHERE root IS NOT NULL AND NOT damaged
              UNION SELECT root FROM forgotten WHERE root IS NOT NULL",
         )?;
         let found = query
