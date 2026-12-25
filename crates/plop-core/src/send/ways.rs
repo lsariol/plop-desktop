@@ -16,6 +16,7 @@ use crate::api::{Code, ServerState};
 use crate::carry::{Carrier, News};
 use crate::chunks::ChunkSet;
 use crate::direct;
+use crate::engine::Backoff;
 use crate::progress::{Carried, Live, Meter};
 use crate::queue::{Class, SMALL_TRANSFER};
 use crate::routes::{Choice, Seen, Way};
@@ -48,6 +49,9 @@ struct Ways<'a> {
     uploads: BTreeMap<u64, Upload>,
     /// Why the server takes none for now. The direct way still may.
     refused: Option<Stop>,
+    /// When it's asked again, unless there's a connection by then.
+    ask_server_at: Instant,
+    backoff: Backoff,
     opening: Option<Opening>,
     carrier: Option<Carrier>,
     opened_at: Instant,
@@ -143,6 +147,8 @@ impl<'a> Ways<'a> {
             to_server: Moving::new(),
             uploads: BTreeMap::new(),
             refused: None,
+            ask_server_at: Instant::now(),
+            backoff: Backoff::new(&sending.core.options.timing),
             opening: None,
             carrier: None,
             opened_at: Instant::now(),
@@ -314,6 +320,11 @@ impl<'a> Ways<'a> {
         while let Some((chunk, _)) = self.uploads.last_key_value() {
             self.take_back(*chunk);
         }
+        let wait = match stop {
+            Stop::Wait(_, wait) => wait.unwrap_or_default(),
+            _ => Duration::ZERO,
+        };
+        self.ask_server_at = Instant::now() + wait.max(self.backoff.next());
         self.refused = Some(stop);
         self.choice.server_failed();
     }
@@ -424,6 +435,10 @@ impl<'a> Ways<'a> {
             let timing = &core.options.timing;
             session.direct.was_slow(timing, self.sending.destination);
             self.close();
+        }
+        if self.carrier.is_none() && Instant::now() >= self.ask_server_at {
+            self.refused = None;
+            self.choice.server_is_back();
         }
         self.try_direct();
     }

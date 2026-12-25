@@ -239,7 +239,12 @@ impl<'a, 'b> Ways<'a, 'b> {
             Err(stop) if stop.is_about_server() && self.is_direct() => {
                 tracing::debug!("the server can't be asked, so chunks only come directly");
                 self.refused = Some(stop);
-                self.look_at = Instant::now() + self.receiving.core.options.timing.poll;
+                let timing = &self.receiving.core.options.timing;
+                self.look_at = Instant::now()
+                    + match self.taker {
+                        Some(_) => timing.poll,
+                        None => timing.first_retry,
+                    };
                 Ok(None)
             }
             Err(stop) => Err(stop),
