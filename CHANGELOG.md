@@ -11,6 +11,8 @@ There was no v0.4.0.
 - When both devices are online and can reach each other, large files go directly between them, still
   end-to-end encrypted. If that doesn't work, or is slower, they go through the server. Settings turns
   it off.
+- Files larger than the server can keep, up to the account's limit, go straight to the other device
+  once both are connected.
 - Transfers can be paused and resumed, also after a restart.
 - Something nobody has received yet can go to another device instead, also while this PC is offline.
   If the first device turns out to have it already, that's shown.
@@ -33,6 +35,7 @@ There was no v0.4.0.
 
 - Sends finish on a very slow connection, where they used to start over.
 - Something stays open when its transfer starts over.
+- Leaving an account no longer sometimes keeps its unused tags.
 
 ## v0.3.1 (2026-12-24)
 
