@@ -24,6 +24,8 @@ mod progress;
 mod queue;
 mod receive;
 mod recycling;
+#[allow(dead_code)]
+mod routes;
 mod secrets;
 mod send;
 mod store;
