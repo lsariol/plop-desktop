@@ -95,9 +95,11 @@ impl Pair {
         until(|| sees(&self.one) && sees(&self.two)).await;
     }
 
-    /// Lets so many chunks through to the server. The others stay on their way.
+    /// Lets so many chunks through to the server. The others stay on their way, and are refused once
+    /// some went directly.
     fn hold_uploads(&self, most: usize) {
         let mut passed = 0;
+        let road = self.road.clone();
         self.server.judge(move |request| {
             if !is_upload(request) {
                 return Verdict::Pass;
@@ -105,7 +107,8 @@ impl Pair {
             passed += 1;
             match passed <= most {
                 true => Verdict::Pass,
-                false => FOREVER,
+                false if road.moved() < 10 * MIB as u64 => FOREVER,
+                false => Verdict::Refuse(503, "unavailable"),
             }
         });
     }
@@ -115,19 +118,18 @@ impl Pair {
         self.one.send(self.to, None, vec![file]).await
     }
 
-    /// Sends something that can only go directly, slowly, and waits until some of it arrived.
+    /// Sends something that can only go directly, and waits until some of it arrived.
     async fn halfway(&mut self, content: &[u8]) -> Id {
         self.server.judge(|request| match is_upload(request) {
             true => Verdict::Refuse(503, "unavailable"),
             false => Verdict::Pass,
         });
-        self.road.set_speed(6 * MIB as u64);
+        // It isn't over before anything happens, however long that takes.
+        self.road.slow_after(10 * MIB as u64);
         let id = self.send("a.bin", content).await;
         let some = |t: &Transfer| t.done_bytes >= 2 * PIECE;
         self.one.until_transfer(&id, "some of it", some).await;
         self.two.until_transfer(&id, "some of it", some).await;
-        // It isn't over before anything happens, however long that takes.
-        self.road.set_speed(200_000);
         id
     }
 
@@ -248,34 +250,33 @@ async fn when_the_road_breaks_the_rest_goes_through_the_server() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_connection_that_broke_is_made_again() {
-    let mut pair = Pair::new().await;
-    let content = noise(40 * MIB, 3);
-    let id = pair.halfway(&content).await;
-    // The server still takes nothing.
-    pair.road.cut();
-    let before = offers(&pair.server);
-    until(|| offers(&pair.server) > before).await;
-    pair.road.mend();
-    pair.road.set_speed(0);
-    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
-    assert_eq!(sent.route, Some(TransferRoute::Direct));
-    pair.arrives(&id, &content).await;
+async fn a_connection_that_broke_is_made_again_also_for_the_last_pieces() {
+    for pieces in [10, 4] {
+        let mut pair = Pair::new().await;
+        let content = noise(pieces * PIECE as usize, 3);
+        let id = pair.halfway(&content).await;
+        // The server still takes nothing.
+        pair.road.cut();
+        let before = offers(&pair.server);
+        until(|| offers(&pair.server) > before).await;
+        pair.road.mend();
+        pair.road.set_speed(0);
+        let sent = pair.one.until_state(&id, TransferState::Delivered).await;
+        assert_eq!(sent.route, Some(TransferRoute::Direct));
+        pair.arrives(&id, &content).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_road_slower_than_the_server_is_left() {
     let mut pair = Pair::new().await;
-    pair.road.set_speed(400_000);
-    // Until some went directly.
-    let road = pair.road.clone();
-    let is_early = move || road.moved() < 1 << 20;
-    pair.server
-        .judge(move |request| match is_upload(request) && is_early() {
-            true => Verdict::Delay(Duration::from_secs(1)),
-            false => Verdict::Pass,
-        });
-    let content = noise(160 * MIB, 4);
+    pair.road.set_speed(1_000_000);
+    // It's several times as fast, but there's enough to compare the two.
+    pair.server.judge(|request| match is_upload(request) {
+        true => Verdict::Delay(Duration::from_secs(4)),
+        false => Verdict::Pass,
+    });
+    let content = noise(240 * MIB, 4);
     let id = pair.send("a.bin", &content).await;
     let sent = pair.one.until_state(&id, TransferState::Delivered).await;
     let got = pair.two.until_state(&id, TransferState::Delivered).await;
@@ -283,6 +284,23 @@ async fn a_road_slower_than_the_server_is_left() {
     let (direct, server) = by_route(&sent);
     assert!(server > 2 * direct, "{direct} and {server}");
     assert!(pair.road.moved() > 1 << 20);
+
+    // It isn't used again, unless the server takes nothing.
+    pair.server.stop_judging();
+    let content = noise(16 * MIB, 5);
+    let before = offers(&pair.server);
+    let id = pair.send("b.bin", &content).await;
+    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
+    assert_eq!(sent.route, Some(TransferRoute::Server));
+    assert_eq!(offers(&pair.server), before);
+    pair.server.judge(|request| match is_upload(request) {
+        true => Verdict::Refuse(503, "unavailable"),
+        false => Verdict::Pass,
+    });
+    pair.road.set_speed(0);
+    let id = pair.send("c.bin", &content).await;
+    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
+    assert_eq!(sent.route, Some(TransferRoute::Direct));
 }
 
 #[tokio::test(flavor = "multi_thread")]

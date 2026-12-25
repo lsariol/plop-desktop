@@ -63,6 +63,8 @@ struct State {
     talks: HashMap<Id, Talk>,
     /// Devices that aren't tried again for now.
     rests: HashMap<Id, Rest>,
+    /// Devices the server is the faster way to, and until when that's believed.
+    slow: HashMap<Id, Instant>,
 }
 
 struct Rest {
@@ -125,6 +127,7 @@ impl Direct {
         state.out = Some(out);
         // This may be another network.
         state.rests.clear();
+        state.slow.clear();
         messages
     }
 
@@ -138,6 +141,12 @@ impl Direct {
         let state = lock(&self.state);
         let rest = state.rests.get(device);
         rest.is_some_and(|rest| rest.until > Instant::now())
+    }
+
+    /// Whether the server was faster lately.
+    pub fn is_slow(&self, device: &Id) -> bool {
+        let until = lock(&self.state).slow.get(device).copied();
+        until.is_some_and(|until| until > Instant::now())
     }
 
     /// A connection to this device couldn't be opened, or broke after it lasted for a while.
@@ -156,16 +165,16 @@ impl Direct {
     }
 
     /// The server was faster.
-    pub fn was_slow(&self, timing: &Timing, device: Id) {
-        self.failed(timing, device, Duration::ZERO);
-        if let Some(rest) = lock(&self.state).rests.get_mut(&device) {
-            rest.until = Instant::now() + SLOW;
-        }
+    pub fn was_slow(&self, device: Id) {
+        let until = Instant::now() + SLOW;
+        lock(&self.state).slow.insert(device, until);
     }
 
     /// Lets a device be tried at once: it connected anew, perhaps from another network.
     pub fn try_again(&self, device: &Id) {
-        lock(&self.state).rests.remove(device);
+        let mut state = lock(&self.state);
+        state.rests.remove(device);
+        state.slow.remove(device);
     }
 
     /// Takes in a signal from a trusted device.

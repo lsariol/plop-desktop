@@ -195,7 +195,8 @@ impl<'a> Ways<'a> {
         self.next_chunk().or_else(last_upload)
     }
 
-    /// Offers a connection if there may be one and it's worth it.
+    /// Offers a connection if there may be one and it's worth it. While the server takes nothing, that's
+    /// also for the last few pieces, and however slow it was.
     fn try_direct(&mut self) {
         let Sending {
             core,
@@ -204,8 +205,11 @@ impl<'a> Ways<'a> {
             destination,
             ..
         } = *self.sending;
+        let server_is_better =
+            || self.left() <= SMALL_TRANSFER || session.direct.is_slow(&destination);
         if self.is_direct()
-            || self.left() <= SMALL_TRANSFER
+            || self.uploading.class == Class::Small
+            || (self.refused.is_none() && server_is_better())
             || session.direct.rests(&destination)
             || !direct::may_connect(core, session, &destination, Direction::Outgoing)
         {
@@ -304,9 +308,7 @@ impl<'a> Ways<'a> {
             Some(Err(Stop::Error(error))) if error.is(Code::TooLarge) => {
                 self.too_large_for_server()?;
             }
-            Some(Err(stop)) if stop.is_about_server() && self.is_direct() => {
-                self.refuse(stop);
-            }
+            Some(Err(stop)) if stop.is_about_server() => self.refuse(stop),
             Some(Err(stop)) => return Err(stop),
             // Only some that were taken back were left.
             None => {}
@@ -314,7 +316,7 @@ impl<'a> Ways<'a> {
         Ok(())
     }
 
-    /// Sends the rest only directly for now.
+    /// Sends the rest only directly for now, if that's possible.
     fn refuse(&mut self, stop: Stop) {
         tracing::debug!("the server takes no chunks, so they only go directly");
         while let Some((chunk, _)) = self.uploads.last_key_value() {
@@ -327,15 +329,12 @@ impl<'a> Ways<'a> {
         self.ask_server_at = Instant::now() + wait.max(self.backoff.next());
         self.refused = Some(stop);
         self.choice.server_failed();
+        self.try_direct();
     }
 
     /// It's more than the account can ever keep on the server, so it goes directly or not at all.
     fn too_large_for_server(&mut self) -> Result<(), Stop> {
-        let full = Stop::Wait(Trouble::QuotaFull, None);
-        if self.is_direct() {
-            self.refuse(full);
-            return Ok(());
-        }
+        self.refuse(Stop::Wait(Trouble::QuotaFull, None));
         let Sending {
             core,
             session,
@@ -343,12 +342,13 @@ impl<'a> Ways<'a> {
             ..
         } = self.sending;
         // If some of it went, the rest may too.
-        let has_hope =
-            self.meter.tally().direct_bytes > 0 || direct::has_hope(core, session, destination);
-        Err(match has_hope {
-            true => full,
-            false => Stop::Failed("too_large"),
-        })
+        let has_hope = self.is_direct()
+            || self.meter.tally().direct_bytes > 0
+            || direct::has_hope(core, session, destination);
+        match has_hope {
+            true => Ok(()),
+            false => Err(Stop::Failed("too_large")),
+        }
     }
 
     fn heed(&mut self, news: News) {
@@ -432,11 +432,9 @@ impl<'a> Ways<'a> {
         });
         // The last few pieces are no reason to wait for the slower way either.
         let has_nothing_else = || self.next_chunk().is_none() && self.uploads.is_empty();
-        let is_done = self.carrier.is_some() && self.choice.way() == Way::Server;
-        if (self.choice.gave_up_direct() && !direct_moves) || (is_done && has_nothing_else()) {
+        if self.choice.gave_up_direct() && (!direct_moves || has_nothing_else()) {
             tracing::debug!("the server is faster than the direct connection");
-            let timing = &core.options.timing;
-            session.direct.was_slow(timing, self.sending.destination);
+            session.direct.was_slow(self.sending.destination);
             self.close();
         }
         if self.carrier.is_none() && Instant::now() >= self.ask_server_at {

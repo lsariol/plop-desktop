@@ -11,6 +11,9 @@ use serde_json::Value;
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
+/// So slow that nothing large arrives before a test does something, in bytes a second.
+const SLOW: u64 = 200_000;
+
 #[derive(Clone, Default)]
 pub struct Road(Arc<State>);
 
@@ -19,6 +22,8 @@ struct State {
     is_cut: AtomicBool,
     /// None if it's zero.
     bytes_a_second: AtomicU64,
+    /// After so many bytes it becomes slow by itself. Never if it's zero.
+    slow_after: AtomicU64,
     moved: AtomicU64,
     /// Attempts whose packets don't come through, however good the road is by then.
     lost: Mutex<HashSet<String>>,
@@ -77,7 +82,12 @@ impl Road {
             if state.lost.lock().unwrap().contains(&session) {
                 continue;
             }
-            state.moved.fetch_add(size as u64, Ordering::Relaxed);
+            let moved = state.moved.fetch_add(size as u64, Ordering::Relaxed);
+            let slow_after = state.slow_after.load(Ordering::Relaxed);
+            if slow_after > 0 && moved >= slow_after {
+                state.slow_after.store(0, Ordering::Relaxed);
+                self.set_speed(SLOW);
+            }
             let speed = state.bytes_a_second.load(Ordering::Relaxed);
             if speed > 0 {
                 let from = free_at.max(Instant::now() - Duration::from_millis(50));
@@ -105,6 +115,10 @@ impl Road {
     pub fn set_speed(&self, bytes_a_second: u64) {
         let speed = &self.0.bytes_a_second;
         speed.store(bytes_a_second, Ordering::Relaxed);
+    }
+
+    pub fn slow_after(&self, bytes: u64) {
+        self.0.slow_after.store(bytes, Ordering::Relaxed);
     }
 
     /// Bytes that went over it so far.
