@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use common::road::Road;
 use common::{Desk, join_by_link, noise, until};
-use plop_core::{Command, Id, TransferRoute, TransferState};
-use plop_fake::{FakeServer, Verdict};
+use plop_core::{Command, Id, Reply, TransferRoute, TransferState};
+use plop_fake::{FakeServer, Policy, Verdict};
 
 const MIB: usize = 1 << 20;
 
@@ -28,6 +28,14 @@ impl Chance {
 async fn round(seed: u64) {
     let mut chance = Chance(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let server = FakeServer::start().await;
+    // Every other time, what's larger than this can only go directly.
+    let has_little_room = seed.is_multiple_of(2);
+    if has_little_room {
+        server.set_policy(Policy {
+            pending_bytes: 10 * MIB as u64,
+            ..Policy::queue()
+        });
+    }
     let road = Road::of(&server);
     let mut desks = [Desk::new(), Desk::new()];
     let [one, two] = &mut desks;
@@ -65,8 +73,16 @@ async fn round(seed: u64) {
                 let name = format!("{step}.bin");
                 let file = desk.file(&name, &content);
                 let to = desks[1 - from].account().1;
-                let id = desks[from].send(to, None, vec![file]).await;
-                sent.insert(id.to_string(), (id, from, content));
+                let send = Command::Send {
+                    to,
+                    text: None,
+                    tags: vec![],
+                    files: vec![file],
+                };
+                match desks[from].engine().run(send).await {
+                    Ok(Reply::Sending(id)) => _ = sent.insert(id.to_string(), (id, from, content)),
+                    refused => assert!(has_little_room, "seed {seed}: {refused:?}"),
+                }
             }
             (6, Some(transfer)) => run(Command::Pause { transfer }).await,
             (7 | 8, Some(transfer)) => run(Command::Resume { transfer }).await,
@@ -103,6 +119,9 @@ async fn round(seed: u64) {
         let what = format!("the end of seed {seed}");
         let is_over = |t: &plop_core::Transfer| t.finished_at.is_some();
         let ended = desks[*from].until_transfer(id, &what, is_over).await;
+        if has_little_room && ended.reason.as_deref() == Some("direct_off") {
+            continue;
+        }
         let states = [
             TransferState::Delivered,
             TransferState::Canceled,
