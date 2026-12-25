@@ -21,8 +21,9 @@ const CLASS: Class = Class::Large;
 /// Pieces that were written, but not looked at yet by the transfer's task.
 const WRITTEN: usize = 4;
 
-/// What makes a connection its transfer's only one, and one of few on this device.
-pub(crate) type Place = (Talking, OwnedSemaphorePermit);
+/// What makes a connection its transfer's only one, and one of few on this device. The one that
+/// replaces it takes over its permit.
+pub(crate) type Place = (Talking, Arc<OwnedSemaphorePermit>);
 
 /// The sender's end.
 pub(crate) struct Carrier {

@@ -270,20 +270,21 @@ async fn a_connection_that_broke_is_made_again_also_for_the_last_pieces() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_road_slower_than_the_server_is_left() {
     let mut pair = Pair::new().await;
-    pair.road.set_speed(1_000_000);
-    // It's several times as fast, but there's enough to compare the two.
+    pair.road.set_speed(500_000);
+    // It's several times as fast, but there's enough to compare the two on any computer.
     pair.server.judge(|request| match is_upload(request) {
         true => Verdict::Delay(Duration::from_secs(4)),
         false => Verdict::Pass,
     });
-    let content = noise(240 * MIB, 4);
+    let content = noise(16 * MIB, 4).repeat(50);
     let id = pair.send("a.bin", &content).await;
-    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
-    let got = pair.two.until_state(&id, TransferState::Delivered).await;
-    assert!(content_of(&got) == content);
-    let (direct, server) = by_route(&sent);
-    assert!(server > 2 * direct, "{direct} and {server}");
-    assert!(pair.road.moved() > 1 << 20);
+    let is_both = |t: &Transfer| matches!(t.route, Some(TransferRoute::Both { .. }));
+    pair.one.until_transfer(&id, "both ways", is_both).await;
+    pair.road.until_still().await;
+    let before = pair.one.snapshot().transfers[0].done_bytes;
+    let goes_on = |t: &Transfer| t.state == TransferState::Sending && t.done_bytes > before;
+    pair.one.until_transfer(&id, "the rest", goes_on).await;
+    pair.one.run(Command::Cancel { transfer: id }).await;
 
     // It isn't used again, unless the server takes nothing.
     pair.server.stop_judging();
@@ -514,6 +515,60 @@ async fn an_offer_played_back_gets_no_answer_even_after_a_restart() {
     let again = signals[heard..].iter();
     let again = again.filter(|s| s["session"] == offer["session"]);
     assert_eq!(again.count(), 0);
+    pair.arrives(&id, &content).await;
+}
+
+/// The kinds of the signals a device sent about a transfer, or about one of its attempts.
+fn said(server: &FakeServer, from: &Id, about: impl Fn(&serde_json::Value) -> bool) -> Vec<String> {
+    let from = serde_json::to_value(from).unwrap();
+    let signals = server.signals();
+    let own = signals.iter().filter(|s| s["from"] == from && about(s));
+    own.map(|s| s["kind"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_that_wants_no_connection_says_so() {
+    let mut pair = Pair::new().await;
+    let down = Some(999_999);
+    pair.two.run(Command::SetLimits { up: None, down }).await;
+    pair.hold_uploads(0);
+    let content = noise(20 * MIB, 14);
+    let id = pair.send("a.bin", &content).await;
+    until(|| !said(&pair.server, &pair.to, |_| true).is_empty()).await;
+    assert_eq!(said(&pair.server, &pair.to, |_| true), ["end"]);
+
+    // It's asked again after a rest, and may want one by then.
+    let down = None;
+    pair.two.run(Command::SetLimits { up: None, down }).await;
+    let is_direct = |t: &Transfer| t.route == Some(TransferRoute::Direct);
+    pair.one
+        .until_transfer(&id, "a connection", is_direct)
+        .await;
+    pair.arrives(&id, &content).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_offer_takes_the_place_of_an_older_attempt() {
+    let mut pair = Pair::new().await;
+    let content = noise(40 * MIB, 15);
+    let id = pair.halfway(&content).await;
+    // The sender is gone without a word, and the destination doesn't know yet.
+    pair.road.cut();
+    pair.one.stop();
+    pair.road.mend();
+    pair.road.set_speed(0);
+    let before = pair.server.signals().len();
+    pair.one.start();
+    let offered = || {
+        let signals = pair.server.signals();
+        let offer = signals[before..].iter().find(|s| s["kind"] == "offer");
+        offer.map(|offer| offer["session"].clone())
+    };
+    until(|| offered().is_some()).await;
+    let session = offered().unwrap();
+    let answers = || said(&pair.server, &pair.to, |s| s["session"] == session);
+    until(|| answers().contains(&"answer".to_owned())).await;
     pair.arrives(&id, &content).await;
 }
 

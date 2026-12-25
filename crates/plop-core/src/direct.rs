@@ -10,7 +10,7 @@ use plop_direct::{
     Addresses, Chunks, Config, Gots, Inbox, Incoming, Opening, Outgoing, Signal, SignalKind,
     Signals, Stored,
 };
-use plop_protocol::{Attempt, Id};
+use plop_protocol::{Attempt, Id, PublicKey};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
@@ -151,16 +151,25 @@ impl Direct {
 
     /// A connection to this device couldn't be opened, or broke after it lasted for a while.
     pub fn failed(&self, timing: &Timing, device: Id, lasted: Duration) {
-        let mut state = lock(&self.state);
         if lasted >= LASTING {
-            state.rests.remove(&device);
+            lock(&self.state).rests.remove(&device);
         }
+        self.rest(timing, device, 1);
+    }
+
+    /// It wants no connection now, but may later.
+    pub fn declined(&self, timing: &Timing, device: Id) {
+        self.rest(timing, device, 0);
+    }
+
+    fn rest(&self, timing: &Timing, device: Id, tries: u32) {
+        let mut state = lock(&self.state);
         let rest = state.rests.entry(device).or_insert_with(|| Rest {
             tries: 0,
             until: Instant::now(),
             backoff: Backoff::new(timing),
         });
-        rest.tries += 1;
+        rest.tries += tries;
         rest.until = Instant::now() + rest.backoff.next() * PATIENCE;
     }
 
@@ -245,14 +254,10 @@ impl Direct {
         }
     }
 
-    /// Takes the offer that waits. There's none while a connection lasts: a transfer has one at
-    /// most.
+    /// Takes the offer that waits.
     fn take_offer(&self, transfer: &Id) -> Option<Offer> {
         let mut state = lock(&self.state);
         let talk = state.talks.get_mut(transfer)?;
-        if talk.current.is_some() {
-            return None;
-        }
         let waiting = talk.waiting.as_mut().filter(|w| w.is_fresh())?;
         let signal = waiting.offer.take()?;
         Some(Offer {
@@ -261,52 +266,54 @@ impl Direct {
         })
     }
 
-    /// Passes this session's signals on from now on, those that came early first. None if the
-    /// transfer has a connection already.
-    fn begin(self: &Arc<Self>, transfer: Id, session: Id, inbox: Inbox) -> Option<Talking> {
+    /// Passes this session's signals on from now on, those that came early first, and no longer those
+    /// of an attempt before.
+    fn begin(self: &Arc<Self>, transfer: Id, session: Id, inbox: Inbox) -> Talking {
         let mut state = lock(&self.state);
         let talk = state.talks.entry(transfer).or_default();
-        if talk.current.is_some() {
-            return None;
-        }
         if let Some(waiting) = talk.waiting.take_if(|w| w.session == session) {
             waiting.candidates.into_iter().for_each(|c| inbox.put(c));
         }
         talk.current = Some((session, inbox));
-        Some(Talking {
+        Talking {
             direct: self.clone(),
             transfer,
-        })
+            session,
+        }
     }
 
     /// Sends signals to the other device. None are kept: without an event connection there's no use
     /// in them.
-    fn pass_on(self: &Arc<Self>, from: Id, to: Id, transfer_id: Id, mut signals: Signals) {
+    fn pass_on(self: &Arc<Self>, from: Id, to: Id, transfer: Id, mut signals: Signals) {
+        let direct = self.clone();
+        tokio::spawn(async move {
+            while let Some(signal) = signals.next().await {
+                direct.say(from, to, transfer, signal);
+            }
+        });
+    }
+
+    fn say(&self, from: Id, to: Id, transfer_id: Id, signal: Signal) {
         #[derive(Serialize)]
         struct Event {
             r#type: &'static str,
             #[serde(flatten)]
             envelope: Envelope,
         }
-        let direct = self.clone();
-        tokio::spawn(async move {
-            while let Some(signal) = signals.next().await {
-                let event = Event {
-                    r#type: "signal",
-                    envelope: Envelope {
-                        to,
-                        from,
-                        transfer_id,
-                        signal,
-                    },
-                };
-                let event = serde_json::to_string(&event).expect("a signal can be written");
-                if let Some(out) = &lock(&direct.state).out {
-                    // It isn't kept for the next event connection either.
-                    let _ = out.send(event);
-                }
-            }
-        });
+        let event = Event {
+            r#type: "signal",
+            envelope: Envelope {
+                to,
+                from,
+                transfer_id,
+                signal,
+            },
+        };
+        let event = serde_json::to_string(&event).expect("a signal can be written");
+        if let Some(out) = &lock(&self.state).out {
+            // It isn't kept for the next event connection either.
+            let _ = out.send(event);
+        }
     }
 }
 
@@ -347,19 +354,20 @@ impl Drop for Offers {
     }
 }
 
-/// Keeps a transfer from having a second connection.
+/// Signals of a transfer's attempt are passed on to it for as long as this is kept.
 pub(crate) struct Talking {
     direct: Arc<Direct>,
     transfer: Id,
+    session: Id,
 }
 
 impl Drop for Talking {
     fn drop(&mut self) {
         let mut state = lock(&self.direct.state);
         if let Some(talk) = state.talks.get_mut(&self.transfer) {
-            talk.current = None;
-            // An offer may have come meanwhile.
-            talk.tell();
+            // A newer attempt may have taken its place.
+            talk.current
+                .take_if(|(session, _)| *session == self.session);
             if talk.is_over() {
                 state.talks.remove(&self.transfer);
             }
@@ -479,23 +487,10 @@ pub(crate) async fn answer(
     if offer.from != sender || !may_connect(core, session, &sender, Direction::Incoming) {
         return None;
     }
-    let key = session.device(&sender)?.keys.sign_pub;
-    let attempt = Attempt {
-        account: session.account,
-        transfer,
-        session: offer.signal.session,
-        sender,
-        destination: session.me,
-    };
+    let (key, attempt) = offered(session, transfer, sender, &offer)?;
     let session2 = session.clone();
     let answered = blocking(core, move |core| {
-        let first_use = |session: &Id| {
-            let used = core.store.use_session(&transfer, session);
-            used.unwrap_or_else(|error| {
-                tracing::warn!(err = %error.for_log(), "an offer couldn't be recorded");
-                false
-            })
-        };
+        let first_use = |session: &Id| is_first_use(core, &transfer, session);
         let (config, identity) = (config(&session2), session2.identity());
         let signal = &offer.signal;
         Ok(plop_direct::answer(
@@ -503,6 +498,57 @@ pub(crate) async fn answer(
         ))
     });
     attempted(session, attempt, sender, answered.await)
+}
+
+/// Tells the sender that it needn't wait for an answer. Only a good offer from a trusted device hears
+/// anything at all.
+pub(crate) async fn decline(
+    core: &Arc<Core>,
+    session: &Arc<Session>,
+    transfer: Id,
+    sender: Id,
+    offer: Offer,
+) {
+    if offer.from != sender || !session.trusts(&sender) {
+        return;
+    }
+    let Some((key, attempt)) = offered(session, transfer, sender, &offer) else {
+        return;
+    };
+    let is_good = blocking(core, move |core| {
+        let checked = plop_direct::check_offer(&attempt, &key, &offer.signal);
+        Ok(checked.is_ok() && is_first_use(core, &transfer, &attempt.session))
+    });
+    if is_good.await.is_ok_and(|is_good| is_good) {
+        let end = Signal::end(attempt.session);
+        session.direct.say(session.me, sender, transfer, end);
+    }
+}
+
+/// The key an offer must be signed with, and the attempt it must be for.
+fn offered(
+    session: &Session,
+    transfer: Id,
+    sender: Id,
+    offer: &Offer,
+) -> Option<(PublicKey, Attempt)> {
+    let attempt = Attempt {
+        account: session.account,
+        transfer,
+        session: offer.signal.session,
+        sender,
+        destination: session.me,
+    };
+    Some((session.device(&sender)?.keys.sign_pub, attempt))
+}
+
+/// Records that a transfer has used a session, and says whether it's the first time.
+fn is_first_use(core: &Core, transfer: &Id, session: &Id) -> bool {
+    let used = core.store.use_session(transfer, session);
+    used.unwrap_or_else(|error| {
+        tracing::warn!(err = %error.for_log(), "an offer couldn't be recorded");
+        false
+    })
 }
 
 type Begun<End> = Result<(Opening<End>, Signals), plop_direct::Error>;
@@ -518,7 +564,7 @@ fn attempted<End>(
         .inspect_err(|error| tracing::debug!(%error, "no direct connection"))
         .ok()?;
     let (direct, transfer) = (&session.direct, attempt.transfer);
-    let talking = direct.begin(transfer, attempt.session, opening.inbox())?;
+    let talking = direct.begin(transfer, attempt.session, opening.inbox());
     direct.pass_on(session.me, other, transfer, signals);
     Some(Attempted { opening, talking })
 }
@@ -657,7 +703,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_transfer_has_one_connection_at_a_time() {
+    async fn a_newer_attempt_takes_the_place_of_the_one_before() {
         let sender = Sender::new();
         let transfer = Id::random();
         let offers = sender.direct.listen(transfer);
@@ -665,12 +711,18 @@ mod tests {
         assert_eq!(next(&offers).as_deref(), Some("first"));
         let (opening, _signals) = unanswered();
         let begin = |session| sender.direct.begin(transfer, session, opening.inbox());
-        let talking = begin(session).expect("it's the only one");
-        assert!(begin(Id::random()).is_none());
+        let first = begin(session);
 
-        sender.offers(transfer, "second");
-        assert_eq!(next(&offers), None);
-        drop(talking);
+        let session = sender.offers(transfer, "second");
         assert_eq!(next(&offers).as_deref(), Some("second"));
+        let second = begin(session);
+        drop(first);
+        let current = |direct: &Direct| {
+            let current = &lock(&direct.state).talks[&transfer].current;
+            current.as_ref().map(|(session, _)| *session)
+        };
+        assert_eq!(current(&sender.direct), Some(session));
+        drop(second);
+        assert_eq!(current(&sender.direct), None);
     }
 }

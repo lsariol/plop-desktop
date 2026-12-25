@@ -34,7 +34,8 @@ struct Upload {
 }
 
 /// A connection that's being opened, and which chunks the destination has when it's open.
-type Opening = Pin<Box<dyn Future<Output = Option<(Carrier, ChunkSet)>> + Send>>;
+type Opening = Pin<Box<dyn Future<Output = Opened> + Send>>;
+type Opened = Result<(Carrier, ChunkSet), plop_direct::Error>;
 
 struct Ways<'a> {
     sending: &'a Sending<'a>,
@@ -109,7 +110,7 @@ impl Sending<'_> {
     }
 }
 
-async fn opened(opening: &mut Option<Opening>) -> Option<(Carrier, ChunkSet)> {
+async fn opened(opening: &mut Option<Opening>) -> Opened {
     match opening {
         Some(opening) => opening.await,
         None => std::future::pending().await,
@@ -222,24 +223,34 @@ impl<'a> Ways<'a> {
             (core.clone(), session.clone(), self.uploading.source.clone());
         let total = self.there.total();
         self.opening = Some(Box::pin(async move {
-            let offered = direct::offer(&core, &session, id, destination, total).await?;
+            let offered = direct::offer(&core, &session, id, destination, total).await;
+            let offered = offered.ok_or(plop_direct::Error::NotOpened)?;
             let opened = offered.opened().await;
-            let (ends, talking) = opened
-                .inspect_err(|error| tracing::debug!(%error, "no direct connection"))
-                .ok()?;
+            let (ends, talking) =
+                opened.inspect_err(|error| tracing::debug!(%error, "no direct connection"))?;
             let has = |chunk: &u64| u32::try_from(*chunk).is_ok_and(|chunk| ends.0.has(chunk));
             let there = ChunkSet::of(total, (0..total).filter(has));
             let up = core.traffic.up.clone();
             let seal = move |chunk| source.seal(&core, &id, chunk);
-            Some((Carrier::new(ends, (talking, permit), &up, seal), there))
+            let place = (talking, Arc::new(permit));
+            Ok((Carrier::new(ends, place, &up, seal), there))
         }));
     }
 
-    fn opened(&mut self, opened: Option<(Carrier, ChunkSet)>) -> Result<(), Stop> {
+    fn opened(&mut self, opened: Opened) -> Result<(), Stop> {
         self.opening = None;
-        let Some((carrier, has)) = opened else {
-            self.failed(Duration::ZERO);
-            return Ok(());
+        let (carrier, has) = match opened {
+            Ok(opened) => opened,
+            Err(plop_direct::Error::Declined) => {
+                let Sending { core, session, .. } = self.sending;
+                let timing = &core.options.timing;
+                session.direct.declined(timing, self.sending.destination);
+                return Ok(());
+            }
+            Err(_) => {
+                self.failed(Duration::ZERO);
+                return Ok(());
+            }
         };
         self.carrier = Some(carrier);
         self.opened_at = Instant::now();

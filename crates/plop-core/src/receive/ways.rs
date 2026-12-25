@@ -2,12 +2,12 @@
 
 use std::collections::VecDeque;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use plop_direct::Chunks;
 use plop_protocol::{Hash, Piece};
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, watch};
 use tokio::time::Instant;
 
 use super::{Batch, Fetched, Fetching, Receiving};
@@ -72,8 +72,9 @@ impl Landing {
     }
 }
 
+type Work<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// An answer on its way to become a connection.
-type Opening = Pin<Box<dyn Future<Output = Option<Taker>> + Send>>;
+type Opening = Work<Option<Taker>>;
 
 struct Ways<'a, 'b> {
     receiving: &'a Receiving<'a>,
@@ -91,8 +92,12 @@ struct Ways<'a, 'b> {
     refused: Option<Stop>,
     /// The sender's offers. Small transfers have none.
     offers: Option<Offers>,
+    /// An offer that's being checked. There's nothing to open if it's no good, or declined.
+    answering: Option<Work<Option<Opening>>>,
     opening: Option<Opening>,
     taker: Option<Taker>,
+    /// What this transfer's connection keeps from others, also while a newer one replaces it.
+    permit: Weak<OwnedSemaphorePermit>,
 }
 
 impl Receiving<'_> {
@@ -127,9 +132,9 @@ async fn offered(offers: &Option<Offers>) -> Offer {
     }
 }
 
-async fn opened(opening: &mut Option<Opening>) -> Option<Taker> {
-    match opening {
-        Some(opening) => opening.await,
+async fn done<T>(work: &mut Option<Work<T>>) -> T {
+    match work {
+        Some(work) => work.await,
         None => std::future::pending().await,
     }
 }
@@ -172,8 +177,10 @@ impl<'a, 'b> Ways<'a, 'b> {
             look_at: Instant::now(),
             refused: None,
             offers: (class == Class::Large).then(|| direct.listen(receiving.id)),
+            answering: None,
             opening: None,
             taker: None,
+            permit: Weak::new(),
         }
     }
 
@@ -203,14 +210,21 @@ impl<'a, 'b> Ways<'a, 'b> {
                 self.checkpoint().await?;
                 live.show(Stage::WaitingForDevice);
             }
-            let can_answer = !self.is_direct();
+            let can_answer = self.answering.is_none();
             tokio::select! {
                 fetched = self.from_server.next(&live.meter), if is_fetching => {
                     self.fetched(fetched).await?;
                 }
                 written = next(&mut self.taker) => self.written(written?).await?,
                 offer = offered(&self.offers), if can_answer => self.answer(offer),
-                taker = opened(&mut self.opening) => (self.opening, self.taker) = (None, taker),
+                opening = done(&mut self.answering) => {
+                    self.answering = None;
+                    if opening.is_some() {
+                        // The sender gave up the one before.
+                        (self.opening, self.taker) = (opening, None);
+                    }
+                }
+                taker = done(&mut self.opening) => (self.opening, self.taker) = (None, taker),
                 news = hint.changed() => {
                     self.receiving.heed(news.is_ok(), hint)?;
                     self.look_again().await?;
@@ -229,7 +243,7 @@ impl<'a, 'b> Ways<'a, 'b> {
 
     /// Whether there's a connection, or may be soon.
     fn is_direct(&self) -> bool {
-        self.opening.is_some() || self.taker.is_some()
+        self.answering.is_some() || self.opening.is_some() || self.taker.is_some()
     }
 
     /// Leaves the server alone for a while if it couldn't do something and there's another way.
@@ -362,10 +376,19 @@ impl<'a, 'b> Ways<'a, 'b> {
             sender,
         } = self.receiving;
         let (id, sender) = (*id, *sender);
-        let Ok(permit) = core.traffic.direct_down.clone().try_acquire_owned() else {
-            // The sender goes on through the server, and tries again later.
+        let (core, session) = (Arc::clone(core), Arc::clone(session));
+        let new = || core.traffic.direct_down.clone().try_acquire_owned();
+        let permit = self.permit.upgrade().or_else(|| new().ok().map(Arc::new));
+        let permit =
+            permit.filter(|_| direct::may_go_on(&core, &session, &sender, Direction::Incoming));
+        let Some(permit) = permit else {
+            self.answering = Some(Box::pin(async move {
+                direct::decline(&core, &session, id, sender, offer).await;
+                None
+            }));
             return;
         };
+        self.permit = Arc::downgrade(&permit);
         let total = self.here.total();
         let recorded = (0..total).filter(|chunk| self.batch.recorded.contains(*chunk));
         let have = to_ranges(recorded).into_iter().map(|Range(first, last)| {
@@ -381,23 +404,25 @@ impl<'a, 'b> Ways<'a, 'b> {
             have: have.collect(),
             piece_size: Box::new(size),
         };
-        let (core, session) = (Arc::clone(core), Arc::clone(session));
         let (landing, meter) = (self.landing.clone(), self.fetching.meter.clone());
-        self.opening = Some(Box::pin(async move {
+        self.answering = Some(Box::pin(async move {
             let answered = direct::answer(&core, &session, id, sender, offer, chunks).await?;
-            let opened = answered.opened().await;
-            let (ends, talking) = opened
-                .inspect_err(|error| tracing::debug!(%error, "no direct connection"))
-                .ok()?;
-            let of = landing.clone();
-            Some(Taker::new(
-                ends,
-                (talking, permit),
-                &core.traffic.down,
-                &meter,
-                move |chunk| of.piece(chunk),
-                move |chunk, sealed, carried| landing.write(chunk, sealed, carried),
-            ))
+            let opening: Opening = Box::pin(async move {
+                let opened = answered.opened().await;
+                let (ends, talking) = opened
+                    .inspect_err(|error| tracing::debug!(%error, "no direct connection"))
+                    .ok()?;
+                let of = landing.clone();
+                Some(Taker::new(
+                    ends,
+                    (talking, permit),
+                    &core.traffic.down,
+                    &meter,
+                    move |chunk| of.piece(chunk),
+                    move |chunk, sealed, carried| landing.write(chunk, sealed, carried),
+                ))
+            });
+            Some(opening)
         }));
     }
 
@@ -412,7 +437,7 @@ impl<'a, 'b> Ways<'a, 'b> {
             ..
         } = self.receiving;
         if self.is_direct() && !direct::may_go_on(core, session, sender, Direction::Incoming) {
-            (self.opening, self.taker) = (None, None);
+            (self.answering, self.opening, self.taker) = (None, None, None);
             self.take_in();
             self.batch.checkpoint().await?;
         }
