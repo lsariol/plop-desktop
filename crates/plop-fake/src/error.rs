@@ -11,7 +11,7 @@ pub(crate) struct Refusal {
     message: String,
     retry_after: Option<u64>,
     /// What else the error says.
-    more: Option<(&'static str, Value)>,
+    more: Option<Box<(&'static str, Value)>>,
 }
 
 impl Refusal {
@@ -28,14 +28,14 @@ impl Refusal {
     /// What a removed device is told, and whether to keep what it received.
     pub fn revoked(keep_received: bool) -> Self {
         Self {
-            more: keep_received.then(|| ("keep_received", true.into())),
+            more: keep_received.then(|| Box::new(("keep_received", true.into()))),
             ..Self::new(403, "device_revoked")
         }
     }
 
     pub fn missing_chunks(ranges: &[[u64; 2]]) -> Self {
         Self {
-            more: Some(("missing", json!(ranges))),
+            more: Some(Box::new(("missing", json!(ranges)))),
             ..Self::new(409, "missing_chunks")
         }
     }
@@ -61,8 +61,8 @@ impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).expect("written in this crate");
         let mut body = json!({"error": {"code": self.code, "message": self.message}});
-        if let Some((name, value)) = self.more {
-            body["error"][name] = value;
+        if let Some(more) = self.more {
+            body["error"][more.0] = more.1;
         }
         let mut response = (status, Json(body)).into_response();
         if let Some(seconds) = self.retry_after {
