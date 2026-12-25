@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use plop_protocol::Id;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{Notify, Semaphore, oneshot};
 use tokio::time::Instant;
 
 use crate::api::Code;
@@ -21,7 +21,7 @@ use crate::pace::Pace;
 use crate::view::Limits;
 
 /// A transfer up to this size is small: a message's pictures, a few documents.
-const SMALL_TRANSFER: u64 = 8 << 20;
+pub(crate) const SMALL_TRANSFER: u64 = 8 << 20;
 /// The usual size of a piece.
 const PIECE: u64 = 4 << 20;
 /// The most bytes of large transfers' pieces at once.
@@ -93,6 +93,10 @@ pub(crate) struct Traffic {
     pub queue: Arc<Queue>,
     pub up: Arc<Pace>,
     pub down: Arc<Pace>,
+    /// One direct connection sends at a time, and one receives. They're not part of the queue, and
+    /// each may keep about 20 MiB in memory.
+    pub direct_up: Arc<Semaphore>,
+    pub direct_down: Arc<Semaphore>,
 }
 
 impl Traffic {
@@ -101,6 +105,8 @@ impl Traffic {
             queue: Queue::new(limits),
             up: Arc::new(Pace::new(limits.up)),
             down: Arc::new(Pace::new(limits.down)),
+            direct_up: Arc::new(Semaphore::new(1)),
+            direct_down: Arc::new(Semaphore::new(1)),
         }
     }
 

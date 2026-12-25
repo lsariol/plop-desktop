@@ -3,6 +3,8 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
+pub mod road;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -74,6 +76,7 @@ impl Desk {
             first_retry: Duration::from_millis(30),
             longest_retry: Duration::from_millis(300),
             poll: Duration::from_millis(500),
+            open_direct: Duration::from_secs(20),
             ..Timing::default()
         };
         change(&mut options);

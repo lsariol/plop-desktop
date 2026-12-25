@@ -184,11 +184,12 @@ mod tests {
         };
         let (offset, size) = (0, 3 * PART as u64);
         let meter = Meter::new(vec![0], Tally::default());
-        let carried = Arc::new(meter.begin(&Piece {
+        let piece = Piece {
             place,
             offset,
             size,
-        }));
+        };
+        let carried = Arc::new(meter.begin(&piece, crate::routes::Way::Server));
         let flow = Flow::new(&pace, Class::Large, &carried);
         let (mut body, signs, cut) = Upload::new(vec![0; 2 * PART + 1], flow);
         assert_eq!(body.size_hint().exact(), Some(2 * PART as u64 + 1));

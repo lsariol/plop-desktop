@@ -134,6 +134,7 @@ impl Session {
         let mut known = self.known();
         if online {
             known.online.insert(device);
+            self.direct.try_again(&device);
         } else {
             known.online.remove(&device);
         }
@@ -278,7 +279,7 @@ fn start_session(
         reconnect: Notify::new(),
         pairing: tokio::sync::Mutex::default(),
         transfers: Transfers::default(),
-        direct: Arc::default(),
+        direct: Direct::new(core.options.timing.open_direct),
         refreshing: tokio::sync::Mutex::default(),
         refreshing_account: tokio::sync::Mutex::default(),
         has_tags: AtomicBool::new(false),

@@ -14,6 +14,8 @@ const FAST: f64 = 10e6;
 const ENOUGH: f64 = 0.7;
 /// Finding out how fast the server is takes about two windows, so there has to be more left.
 const WORTH_IT: Duration = Duration::from_secs(20);
+/// How long it's known how fast the server is.
+const TRUE_FOR: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Way {
@@ -43,6 +45,8 @@ pub(crate) struct Choice {
     /// Trying the server out, to compare the two.
     on_trial: bool,
     server_speed: Option<f64>,
+    /// When the server was last in use.
+    server_seen: Option<Instant>,
     direct_speed: Option<f64>,
     /// Since only this way was in use.
     alone: VecDeque<(Instant, u64)>,
@@ -55,6 +59,7 @@ impl Choice {
             is_open: false,
             on_trial: false,
             server_speed: None,
+            server_seen: None,
             direct_speed: None,
             alone: VecDeque::new(),
         }
@@ -78,6 +83,11 @@ impl Choice {
     pub fn direct_closed(&mut self) {
         self.is_open = false;
         self.go(Way::Server);
+    }
+
+    /// It may work again, however fast it is then.
+    pub fn server_is_back(&mut self) {
+        self.server_speed = self.server_speed.filter(|speed| *speed > 0.0);
     }
 
     /// Whatever keeps it from working, the direct way can't be slower.
@@ -119,13 +129,16 @@ impl Choice {
         }
         let speed = (moved - before) as f64 / time.as_secs_f64();
         match self.way {
-            Way::Server => self.server_speed = Some(speed),
+            Way::Server => (self.server_speed, self.server_seen) = (Some(speed), Some(seen.at)),
             Way::Direct => self.direct_speed = Some(speed),
         }
         self.compare(seen);
     }
 
     fn compare(&mut self, seen: Seen) {
+        if self.server_seen.is_some_and(|at| seen.at - at >= TRUE_FOR) {
+            (self.server_speed, self.server_seen) = (None, None);
+        }
         let (true, Some(direct)) = (self.is_open, self.direct_speed) else {
             return;
         };

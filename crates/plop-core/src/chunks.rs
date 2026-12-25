@@ -63,7 +63,11 @@ impl ChunkSet {
     }
 
     pub fn missing(&self) -> impl Iterator<Item = u64> + '_ {
-        (0..self.total).filter(|chunk| !self.contains(*chunk))
+        let words = self.bits.iter().zip((0..self.total).step_by(64));
+        words
+            .filter(|(word, _)| **word != u64::MAX)
+            .flat_map(|(_, first)| first..self.total.min(first + 64))
+            .filter(|chunk| !self.contains(*chunk))
     }
 
     pub fn is_full(&self) -> bool {

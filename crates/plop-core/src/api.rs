@@ -1133,7 +1133,7 @@ mod tests {
                 size: 4 << 20,
             };
             let meter = Meter::new(vec![0], crate::store::Tally::default());
-            let carried = std::sync::Arc::new(meter.begin(&piece));
+            let carried = std::sync::Arc::new(meter.begin(&piece, crate::routes::Way::Server));
             let pace = std::sync::Arc::new(Pace::new(None));
             let flow = Flow::new(&pace, Class::Large, &carried);
             let (id, sealed) = (Id::random(), vec![7; 4 << 20]);

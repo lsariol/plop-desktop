@@ -1,6 +1,8 @@
 //! Receiving a transfer: from the server's hint to the signed receipt.
 
-use std::collections::VecDeque;
+mod ways;
+
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,10 +25,12 @@ use crate::partial::{
 };
 use crate::progress::{Flow, Live, Meter};
 use crate::queue::{Class, Lane, Need};
+use crate::routes::Way;
 use crate::store::{Ended, NewTransfer, StoredTransfer, Unreadable};
 use crate::tags;
-use crate::transfers::{Hint, Moving, Stop};
+use crate::transfers::{Hint, Stop};
 use crate::view::{Notice, Stage, Transfer, TransferState, Trouble};
+use ways::Landing;
 
 /// Received pieces are flushed to disk and reported after this much, or this long.
 const CHECKPOINT_BYTES: u64 = 64 << 20;
@@ -378,83 +382,13 @@ impl Receiving<'_> {
         }
         let mut live = Live::new(self.core, known, files);
         let mut batch = Batch::new(self, partial, live.meter.clone(), here.clone());
-        let fetched = self
-            .fetch_all(partial, here, &mut batch, &mut live, hint)
-            .await;
+        let fetched = self.fetch_all(partial, here, &mut batch, &mut live, hint);
+        let fetched = fetched.await;
         // What arrived counts, whatever stopped the rest.
         batch.checkpoint().await?;
         fetched?;
         live.show(Stage::Finishing);
         Ok(())
-    }
-
-    /// Keeps chunks moving, and asks the server for more whenever there may be some.
-    async fn fetch_all(
-        &self,
-        partial: &Arc<Partial>,
-        mut here: ChunkSet,
-        batch: &mut Batch<'_>,
-        live: &mut Live<'_>,
-        hint: &mut watch::Receiver<Hint>,
-    ) -> Result<(), Stop> {
-        let fetching = Arc::new(Fetching {
-            core: self.core.clone(),
-            session: self.session.clone(),
-            partial: partial.clone(),
-            id: self.id,
-            class: Class::of(partial.content.manifest.total_size()),
-            meter: live.meter.clone(),
-        });
-        let mut on_way = ChunkSet::new(partial.content.manifest.chunks());
-        let mut ready = VecDeque::new();
-        let mut may_have_more = true;
-        let mut moving = Moving::new();
-        let mut ticks = Live::ticks();
-        loop {
-            if may_have_more && ready.is_empty() {
-                let stored = self.look(&here, &batch.recorded).await?;
-                let next = here.missing();
-                ready.extend(next.filter(|c| stored.contains(*c) && !on_way.contains(*c)));
-                may_have_more = false;
-            }
-            if here.is_full() {
-                return Ok(());
-            }
-            while moving.has_room()
-                && let Some(chunk) = ready.pop_front()
-            {
-                on_way.insert(chunk);
-                moving.start(fetching.clone().one(chunk));
-            }
-            let is_idle = moving.is_empty();
-            if is_idle {
-                // The server may need the room of what's here for what's missing.
-                batch.checkpoint().await?;
-                live.show(Stage::WaitingForDevice);
-            }
-            tokio::select! {
-                next = moving.next(&live.meter), if !is_idle => match next {
-                    Some(fetched) => {
-                        let (chunk, hash) = fetched?;
-                        on_way.remove(chunk);
-                        may_have_more |= hash.is_none() || moving.is_empty();
-                        if let Some(hash) = hash {
-                            here.insert(chunk);
-                            batch.add(chunk, hash).await?;
-                        }
-                    }
-                    None => may_have_more = true,
-                },
-                news = hint.changed() => {
-                    self.heed(news.is_ok(), hint)?;
-                    may_have_more = true;
-                }
-                _ = ticks.tick(), if !is_idle => live.tick(),
-                () = tokio::time::sleep(self.core.options.timing.poll), if is_idle => {
-                    may_have_more = true;
-                }
-            }
-        }
     }
 
     /// Asks which chunks the server has, and tells it again which are here if it didn't hear.
@@ -471,9 +405,9 @@ impl Receiving<'_> {
             return Err(Stop::Failed("chunks_lost"));
         }
         self.core.set_trouble(&self.id, None)?;
-        // A lost report is made again, or the server would keep these for nothing.
-        let unreported = (0..total)
-            .filter(|c| recorded.contains(*c) && stored.contains(*c) && !received.contains(*c));
+        // A lost report is made again: the server would keep these for nothing, and the sender
+        // couldn't complete a transfer whose chunks came directly.
+        let unreported = (0..total).filter(|c| recorded.contains(*c) && !received.contains(*c));
         let unreported = to_ranges(unreported);
         if !unreported.is_empty() {
             let api = &self.session.api;
@@ -549,16 +483,23 @@ impl Receiving<'_> {
 struct Fetching {
     core: Arc<Core>,
     session: Arc<Session>,
-    partial: Arc<Partial>,
+    landing: Arc<Landing>,
     id: Id,
     class: Class,
     meter: Arc<Meter>,
 }
 
+/// What came of fetching a chunk.
+enum Fetched {
+    /// The server doesn't have it yet.
+    NotYet,
+    Written,
+}
+
 impl Fetching {
-    /// Fetches and writes one chunk. It has no hash if the server doesn't have it yet.
-    async fn one(self: Arc<Self>, chunk: u64) -> Result<(u64, Option<Hash>), Stop> {
-        let piece = self.partial.piece(chunk);
+    /// Fetches and writes one chunk.
+    async fn one(self: Arc<Self>, chunk: u64) -> Result<(u64, Fetched), Stop> {
+        let piece = self.landing.piece(chunk);
         let traffic = &self.core.traffic;
         let mut backoff = Backoff::new(&self.core.options.timing);
         loop {
@@ -569,7 +510,7 @@ impl Fetching {
                 bytes: piece.size,
             });
             let turn = turn.await;
-            let carried = Arc::new(self.meter.begin(&piece));
+            let carried = Arc::new(self.meter.begin(&piece, Way::Server));
             let flow = Flow::new(&traffic.down, self.class, &carried);
             let started = Instant::now();
             let sealed = match self.session.api.get_chunk(&self.id, chunk, &flow).await {
@@ -577,7 +518,7 @@ impl Fetching {
                 Ok(Chunk::NotYet(wait)) => {
                     drop((flow, carried, turn));
                     traffic.queue.rest(wait).await;
-                    return Ok((chunk, None));
+                    return Ok((chunk, Fetched::NotYet));
                 }
                 Err(error) => {
                     if matches!(error, Error::Network(_)) {
@@ -595,10 +536,9 @@ impl Fetching {
             drop(flow);
             let took = started.elapsed();
             traffic.queue.arrived(Lane::Download, piece.size, took);
-            let partial = self.partial.clone();
-            let hash = blocking(move || partial.write(chunk, sealed)).await?;
-            carried.finish();
-            return Ok((chunk, Some(hash)));
+            let landing = self.landing.clone();
+            blocking(move || landing.write(chunk, sealed, carried)).await?;
+            return Ok((chunk, Fetched::Written));
         }
     }
 }
@@ -613,6 +553,8 @@ struct Batch<'a> {
     done: u64,
     pieces: Vec<(u64, Hash)>,
     bytes: u64,
+    /// Recorded ones the server didn't hear of yet.
+    unreported: BTreeSet<u64>,
     since: Instant,
 }
 
@@ -631,22 +573,27 @@ impl<'a> Batch<'a> {
             recorded,
             pieces: vec![],
             bytes: 0,
+            unreported: BTreeSet::new(),
             since: Instant::now(),
         }
     }
 
-    async fn add(&mut self, chunk: u64, hash: Hash) -> Result<(), Stop> {
+    fn add(&mut self, chunk: u64, hash: Hash) {
         self.pieces.push((chunk, hash));
         self.bytes += self.partial.piece(chunk).size;
-        if self.bytes >= CHECKPOINT_BYTES || self.since.elapsed() >= CHECKPOINT_TIME {
-            self.checkpoint().await?;
-        }
-        Ok(())
+    }
+
+    fn is_due(&self) -> bool {
+        self.bytes >= CHECKPOINT_BYTES || self.since.elapsed() >= CHECKPOINT_TIME
     }
 
     /// Pieces are recorded only once they're safely on disk, and reported only once recorded.
     async fn checkpoint(&mut self) -> Result<(), Stop> {
-        self.since = Instant::now();
+        self.keep().await?;
+        self.report().await
+    }
+
+    async fn keep(&mut self) -> Result<(), Stop> {
         if self.pieces.is_empty() {
             return Ok(());
         }
@@ -654,17 +601,27 @@ impl<'a> Batch<'a> {
         blocking(move || partial.flush()).await?;
         let mut pieces = std::mem::take(&mut self.pieces);
         pieces.sort_unstable_by_key(|(chunk, _)| *chunk);
-        let Receiving {
-            core, session, id, ..
-        } = self.receiving;
+        let Receiving { core, id, .. } = self.receiving;
         core.store.add_pieces(id, &pieces)?;
         self.done += std::mem::take(&mut self.bytes);
         let tally = self.meter.tally();
         core.store.set_progress(id, self.done, &tally)?;
-        let pieces = pieces.iter().map(|(chunk, _)| *chunk);
-        pieces.clone().for_each(|chunk| self.recorded.insert(chunk));
-        let ranges = to_ranges(pieces);
+        for (chunk, _) in pieces {
+            self.recorded.insert(chunk);
+            self.unreported.insert(chunk);
+        }
+        Ok(())
+    }
+
+    async fn report(&mut self) -> Result<(), Stop> {
+        self.since = Instant::now();
+        if self.unreported.is_empty() {
+            return Ok(());
+        }
+        let ranges = to_ranges(self.unreported.iter().copied());
+        let Receiving { session, id, .. } = self.receiving;
         session.api.report_received(id, &ranges).await?;
+        self.unreported.clear();
         Ok(())
     }
 }

@@ -6,9 +6,9 @@
 
 mod account;
 mod api;
+mod carry;
 mod chunks;
 mod devices;
-#[expect(dead_code, reason = "sending and receiving use it next")]
 mod direct;
 mod engine;
 mod error;
@@ -24,7 +24,6 @@ mod progress;
 mod queue;
 mod receive;
 mod recycling;
-#[allow(dead_code)]
 mod routes;
 mod secrets;
 mod send;

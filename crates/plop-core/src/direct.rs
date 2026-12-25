@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use plop_direct::{
     Addresses, Chunks, Config, Gots, Inbox, Incoming, Opening, Outgoing, Signal, SignalKind,
@@ -16,7 +17,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
 
 use crate::account::Session;
-use crate::engine::{Core, blocking, lock};
+use crate::engine::{Backoff, Core, Timing, blocking, lock};
 use crate::error::Result;
 use crate::view::Direction;
 
@@ -26,6 +27,15 @@ const LOWEST_LIMIT: u64 = 1_000_000;
 /// Whoever sent an offer stops waiting for the answer about when it's too old here.
 const MOST_WAITING: usize = 16;
 const MOST_CANDIDATES: usize = 32;
+/// After a connection couldn't be opened, or broke soon, the next try waits so many times longer
+/// than one to reach the server: up to ten minutes. Most likely it isn't possible at all.
+const PATIENCE: u32 = 10;
+/// One that lasted this long shows that it's possible.
+const LASTING: Duration = Duration::from_secs(60);
+/// How long the server is used after it turned out to be faster.
+const SLOW: Duration = Duration::from_secs(600);
+/// After so many failures in a row a transfer that can only go directly is given up.
+const TRIES: u32 = 3;
 
 /// A signal as it goes through the server.
 #[derive(Debug, Serialize, Deserialize)]
@@ -38,8 +48,11 @@ pub(crate) struct Envelope {
 }
 
 /// What a session knows of direct connections.
-#[derive(Default)]
-pub(crate) struct Direct(Mutex<State>);
+pub(crate) struct Direct {
+    state: Mutex<State>,
+    /// How long an attempt may take.
+    open_within: Duration,
+}
 
 #[derive(Default)]
 struct State {
@@ -48,6 +61,14 @@ struct State {
     /// The servers that tell this device its own address. None if the server passes no signals on.
     stun: Option<Vec<String>>,
     talks: HashMap<Id, Talk>,
+    /// Devices that aren't tried again for now.
+    rests: HashMap<Id, Rest>,
+}
+
+struct Rest {
+    tries: u32,
+    until: Instant,
+    backoff: Backoff,
 }
 
 /// What's said about one transfer.
@@ -64,14 +85,14 @@ struct Talk {
 struct Waiting {
     session: Id,
     from: Id,
-    since: Instant,
+    until: Instant,
     offer: Option<Signal>,
     candidates: Vec<Signal>,
 }
 
 impl Waiting {
     fn is_fresh(&self) -> bool {
-        self.since.elapsed() < Config::default().open_within
+        self.until > Instant::now()
     }
 }
 
@@ -90,16 +111,61 @@ impl Talk {
 }
 
 impl Direct {
+    pub fn new(open_within: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            open_within,
+        })
+    }
+
     /// What to send to the server, for as long as an event connection lasts.
     pub fn connected(&self) -> UnboundedReceiver<String> {
         let (out, messages) = unbounded_channel();
-        lock(&self.0).out = Some(out);
+        let mut state = lock(&self.state);
+        state.out = Some(out);
+        // This may be another network.
+        state.rests.clear();
         messages
     }
 
     /// Records what the server said about direct connections.
     pub fn is_offered(&self, stun: Option<Vec<String>>) {
-        lock(&self.0).stun = stun;
+        lock(&self.state).stun = stun;
+    }
+
+    /// Whether it failed so lately that it isn't tried again yet.
+    pub fn rests(&self, device: &Id) -> bool {
+        let state = lock(&self.state);
+        let rest = state.rests.get(device);
+        rest.is_some_and(|rest| rest.until > Instant::now())
+    }
+
+    /// A connection to this device couldn't be opened, or broke after it lasted for a while.
+    pub fn failed(&self, timing: &Timing, device: Id, lasted: Duration) {
+        let mut state = lock(&self.state);
+        if lasted >= LASTING {
+            state.rests.remove(&device);
+        }
+        let rest = state.rests.entry(device).or_insert_with(|| Rest {
+            tries: 0,
+            until: Instant::now(),
+            backoff: Backoff::new(timing),
+        });
+        rest.tries += 1;
+        rest.until = Instant::now() + rest.backoff.next() * PATIENCE;
+    }
+
+    /// The server was faster.
+    pub fn was_slow(&self, timing: &Timing, device: Id) {
+        self.failed(timing, device, Duration::ZERO);
+        if let Some(rest) = lock(&self.state).rests.get_mut(&device) {
+            rest.until = Instant::now() + SLOW;
+        }
+    }
+
+    /// Lets a device be tried at once: it connected anew, perhaps from another network.
+    pub fn try_again(&self, device: &Id) {
+        lock(&self.state).rests.remove(device);
     }
 
     /// Takes in a signal from a trusted device.
@@ -110,7 +176,7 @@ impl Direct {
             signal,
             ..
         } = envelope;
-        let mut state = lock(&self.0);
+        let mut state = lock(&self.state);
         state.talks.retain(|_, talk| !talk.is_over());
         let talk = state.talks.entry(transfer_id).or_default();
         if let Some((session, inbox)) = &talk.current
@@ -126,7 +192,7 @@ impl Direct {
                     talk.waiting = Some(Waiting {
                         session,
                         from,
-                        since: Instant::now(),
+                        until: Instant::now() + self.open_within,
                         offer: None,
                         candidates: vec![],
                     });
@@ -144,7 +210,7 @@ impl Direct {
             SignalKind::Answer => {}
         }
         let waits = |talk: &Talk| match &talk.waiting {
-            Some(waiting) if talk.current.is_none() && talk.news.is_none() => Some(waiting.since),
+            Some(waiting) if talk.current.is_none() && talk.news.is_none() => Some(waiting.until),
             _ => None,
         };
         let waiting = state
@@ -161,7 +227,7 @@ impl Direct {
     /// Hears the offers for a transfer that's being received, until this is dropped.
     pub fn listen(self: &Arc<Self>, transfer: Id) -> Offers {
         let news = Arc::new(Notify::new());
-        let mut state = lock(&self.0);
+        let mut state = lock(&self.state);
         state.talks.entry(transfer).or_default().news = Some(news.clone());
         Offers {
             direct: self.clone(),
@@ -173,7 +239,7 @@ impl Direct {
     /// Takes the offer that waits. There's none while a connection lasts: a transfer has one at
     /// most.
     fn take_offer(&self, transfer: &Id) -> Option<Offer> {
-        let mut state = lock(&self.0);
+        let mut state = lock(&self.state);
         let talk = state.talks.get_mut(transfer)?;
         if talk.current.is_some() {
             return None;
@@ -189,7 +255,7 @@ impl Direct {
     /// Passes this session's signals on from now on, those that came early first. None if the
     /// transfer has a connection already.
     fn begin(self: &Arc<Self>, transfer: Id, session: Id, inbox: Inbox) -> Option<Talking> {
-        let mut state = lock(&self.0);
+        let mut state = lock(&self.state);
         let talk = state.talks.entry(transfer).or_default();
         if talk.current.is_some() {
             return None;
@@ -226,7 +292,7 @@ impl Direct {
                     },
                 };
                 let event = serde_json::to_string(&event).expect("a signal can be written");
-                if let Some(out) = &lock(&direct.0).out {
+                if let Some(out) = &lock(&direct.state).out {
                     // It isn't kept for the next event connection either.
                     let _ = out.send(event);
                 }
@@ -262,7 +328,7 @@ impl Offers {
 
 impl Drop for Offers {
     fn drop(&mut self) {
-        let mut state = lock(&self.direct.0);
+        let mut state = lock(&self.direct.state);
         if let Some(talk) = state.talks.get_mut(&self.transfer) {
             talk.news = None;
             if talk.is_over() {
@@ -280,7 +346,7 @@ pub(crate) struct Talking {
 
 impl Drop for Talking {
     fn drop(&mut self) {
-        let mut state = lock(&self.direct.0);
+        let mut state = lock(&self.direct.state);
         if let Some(talk) = state.talks.get_mut(&self.transfer) {
             talk.current = None;
             // An offer may have come meanwhile.
@@ -307,19 +373,31 @@ impl<End> Attempted<End> {
 }
 
 /// Whether bytes may go directly between this device and another in one direction: the person wants
-/// it, their limit allows it, both are trusted and connected, and everyone knows how.
-pub(crate) fn may_connect(core: &Core, session: &Session, other: &Id, way: Direction) -> bool {
+/// it, their limit allows it, and the other one is trusted.
+pub(crate) fn may_go_on(core: &Core, session: &Session, other: &Id, way: Direction) -> bool {
     let settings = core.settings();
     let limit = match way {
         Direction::Outgoing => settings.limits.up,
         Direction::Incoming => settings.limits.down,
     };
-    settings.direct
-        && limit.is_none_or(|limit| limit >= LOWEST_LIMIT)
+    settings.direct && limit.is_none_or(|limit| limit >= LOWEST_LIMIT) && session.trusts(other)
+}
+
+/// Whether a connection may be opened now: both are connected to the server, and everyone knows how.
+pub(crate) fn may_connect(core: &Core, session: &Session, other: &Id, way: Direction) -> bool {
+    may_go_on(core, session, other, way)
         && core.is_online()
-        && session.trusts(other)
-        && lock(&session.direct.0).stun.is_some()
+        && lock(&session.direct.state).stun.is_some()
         && (way == Direction::Incoming || can_answer(session, other))
+}
+
+/// Whether there's hope for a connection to a device, at once or after a rest.
+pub(crate) fn has_hope(core: &Core, session: &Session, other: &Id) -> bool {
+    let tries = {
+        let state = lock(&session.direct.state);
+        state.rests.get(other).map_or(0, |rest| rest.tries)
+    };
+    tries < TRIES && may_connect(core, session, other, Direction::Outgoing)
 }
 
 fn can_answer(session: &Session, other: &Id) -> bool {
@@ -329,15 +407,18 @@ fn can_answer(session: &Session, other: &Id) -> bool {
 }
 
 fn config(session: &Session) -> Config {
+    let open_within = session.direct.open_within;
     if session.api.is_on_this_pc() {
         // Whoever else uses such a server is on this PC too. Nothing leaves it then.
         return Config {
             addresses: Addresses::These(vec![Ipv4Addr::LOCALHOST.into()]),
+            open_within,
             ..Config::default()
         };
     }
     Config {
-        stun: lock(&session.direct.0).stun.clone().unwrap_or_default(),
+        open_within,
+        stun: lock(&session.direct.state).stun.clone().unwrap_or_default(),
         ..Config::default()
     }
 }
@@ -461,7 +542,7 @@ mod tests {
     impl Sender {
         fn new() -> Self {
             Self {
-                direct: Arc::default(),
+                direct: Direct::new(Duration::from_secs(5)),
                 me: Id::random(),
             }
         }
@@ -530,7 +611,7 @@ mod tests {
         for _ in 0..200 {
             sender.offers(Id::random(), "nobody asks for it");
         }
-        assert_eq!(lock(&sender.direct.0).talks.len(), MOST_WAITING + 1);
+        assert_eq!(lock(&sender.direct.state).talks.len(), MOST_WAITING + 1);
         sender.offers(listening, "heard");
         assert_eq!(next(&offers).as_deref(), Some("heard"));
         let transfer = Id::random();
@@ -542,7 +623,7 @@ mod tests {
                 &number.to_string(),
             );
         }
-        let waiting = &lock(&sender.direct.0).talks[&transfer].waiting;
+        let waiting = &lock(&sender.direct.state).talks[&transfer].waiting;
         let kept = &waiting.as_ref().unwrap().candidates;
         assert_eq!(kept.len(), MOST_CANDIDATES);
         assert_eq!(kept[0].data, "0");

@@ -1,10 +1,13 @@
 //! Sending a transfer: from the person's files to the destination's signed receipt.
 
+mod ways;
+
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
 use plop_protocol::limits::DEFAULT_CHUNK_SIZE;
@@ -20,15 +23,17 @@ use crate::account::Session;
 use crate::api::{Code, NewTransfer as ServerTransfer, ServerState, TransferRecord};
 use crate::chunks::ChunkSet;
 use crate::devices;
+use crate::direct;
 use crate::engine::{Backoff, Core};
 use crate::error::{Error, Result};
 use crate::kinds;
 use crate::partial::read_at;
-use crate::progress::{Flow, Live, Meter};
+use crate::progress::{Carried, Flow, Live, Meter};
 use crate::queue::{Class, Lane, Need};
+use crate::routes::Way;
 use crate::store::{Addressed, KnownDevice, NewTransfer, Outgoing, Replacing, StoredTransfer, now};
 use crate::tags;
-use crate::transfers::{Hint, Moving, Redirected, Stop, Transfers};
+use crate::transfers::{Hint, Redirected, Stop, Transfers};
 use crate::view::{Direction, Event, Notice, Stage, TransferState, Trouble, sealed_size};
 
 /// How often one transfer is started before it's given up. Whatever keeps it from finishing would
@@ -38,6 +43,8 @@ const MOST_STARTS: u64 = 5;
 const NEVER_UPLOADED: &str = "never_uploaded";
 /// How long to wait at most before asking again about a transfer nobody signed for yet.
 const SELDOM: Duration = Duration::from_secs(3600);
+/// How long the last chunks that went directly may need until the destination told the server.
+const LAST_REPORT: Duration = Duration::from_secs(4);
 
 /// Checks and records a transfer, ready to be sent.
 pub(crate) fn prepare(
@@ -393,6 +400,13 @@ impl Sending<'_> {
 
     /// Creating it again repeats the same bytes, so an answer that got lost does no harm.
     async fn create(&self, sealed: &Outgoing, manifest: &Manifest) -> Result<TransferRecord, Stop> {
+        let (core, session) = (self.core, self.session);
+        let is_large = Class::of(self.known.view.total_bytes) == Class::Large;
+        // One that ran out of time waiting for room on the server waits for the room first.
+        let may_be_direct = is_large
+            && core.store.starts(&self.id)? <= 1
+            && direct::has_hope(core, session, &self.destination);
+        let direct = core.store.tell_direct(&self.id, may_be_direct)?;
         let new = ServerTransfer {
             id: self.id,
             destination_id: self.destination,
@@ -402,7 +416,7 @@ impl Sending<'_> {
             signature: sealed.signature,
             chunks: manifest.chunks(),
             bytes: sealed_size(manifest.files.iter().map(|f| f.size)),
-            direct: false,
+            direct,
         };
         let created = self.session.api.create_transfer(&new).await;
         created.map_err(|error| match error.code() {
@@ -474,56 +488,12 @@ impl Sending<'_> {
             files[piece.place.file as usize] += piece.size;
         }
         let mut live = Live::new(self.core, self.known, files);
-        let uploaded = self.upload_all(source, &there, &mut live, hint).await;
+        live.meter.found();
+        let uploaded = self.upload_all(source, there, &mut live, hint).await;
         live.record()?;
         uploaded?;
         live.show(Stage::Finishing);
         Ok(())
-    }
-
-    async fn upload_all(
-        &self,
-        source: &Arc<Source>,
-        there: &ChunkSet,
-        live: &mut Live<'_>,
-        hint: &mut watch::Receiver<Hint>,
-    ) -> Result<(), Stop> {
-        let uploading = Arc::new(Uploading {
-            core: self.core.clone(),
-            session: self.session.clone(),
-            source: source.clone(),
-            id: self.id,
-            class: Class::of(self.known.view.total_bytes),
-            meter: live.meter.clone(),
-        });
-        let mut missing = there.missing();
-        let mut moving = Moving::new();
-        let mut ticks = Live::ticks();
-        loop {
-            while moving.has_room()
-                && let Some(chunk) = missing.next()
-            {
-                moving.start(uploading.clone().one(chunk));
-            }
-            tokio::select! {
-                next = moving.next(&live.meter) => match next {
-                    Some(uploaded) => uploaded?,
-                    None => return Ok(()),
-                },
-                news = hint.changed() => {
-                    let state = hint.borrow_and_update().state;
-                    if news.is_err() || state.is_some_and(ServerState::is_final) {
-                        return Err(Stop::Changed);
-                    }
-                    self.check_wishes()?;
-                    self.check_destination()?;
-                }
-                _ = ticks.tick() => {
-                    live.tick();
-                    live.record_sometimes()?;
-                }
-            }
-        }
     }
 
     /// Stops when the person paused it, or wants it to go to another device.
@@ -726,12 +696,23 @@ impl Sending<'_> {
             digests: digests.collect(),
         };
         let sealed = trailer.seal(&source.sealer);
-        let completed = self.session.api.complete(&self.id, sealed).await;
-        completed.map_err(|error| match error.code() {
-            // The next attempt asks which ones.
-            Some(Code::MissingChunks) => Stop::Wait(Trouble::ServerBusy, None),
-            _ => error.into(),
-        })
+        let known = self.core.store.transfer(&self.id)?;
+        let went_directly = known.is_some_and(|known| known.tally.direct_bytes > 0);
+        let until = Instant::now() + LAST_REPORT;
+        loop {
+            let completed = self.session.api.complete(&self.id, sealed.clone()).await;
+            match completed {
+                Err(error) if error.is(Code::MissingChunks) => {
+                    if !went_directly || Instant::now() > until {
+                        // The next attempt asks which ones.
+                        return Err(Stop::Wait(Trouble::ServerBusy, None));
+                    }
+                    tokio::time::sleep(LAST_REPORT / 16).await;
+                    self.check_wishes()?;
+                }
+                completed => return Ok(completed?),
+            }
+        }
     }
 
     /// Nothing is left to do but hear from the destination, so this asks only when there's news.
@@ -954,8 +935,13 @@ struct Uploading {
 }
 
 impl Uploading {
-    /// Uploads one chunk, slowing down when the server asks for it.
-    async fn one(self: Arc<Self>, chunk: u64) -> Result<(), Stop> {
+    /// Uploads one chunk, slowing down when the server asks for it. `begun` is set once it has its
+    /// turn.
+    async fn one(
+        self: Arc<Self>,
+        chunk: u64,
+        begun: Arc<AtomicBool>,
+    ) -> Result<(u64, Arc<Carried>), Stop> {
         let piece = self.source.piece(chunk);
         let traffic = &self.core.traffic;
         let mut backoff = Backoff::new(&self.core.options.timing);
@@ -967,7 +953,8 @@ impl Uploading {
                 bytes: piece.size,
             });
             let turn = turn.await;
-            let carried = Arc::new(self.meter.begin(&piece));
+            begun.store(true, Ordering::Relaxed);
+            let carried = Arc::new(self.meter.begin(&piece, Way::Server));
             let this = self.clone();
             let (sealed, hash) = spawn_blocking(move || {
                 let sealed = this.source.seal(&this.core, &this.id, chunk)?;
@@ -981,10 +968,9 @@ impl Uploading {
             let started = Instant::now();
             match api.put_chunk(&self.id, chunk, sealed, &hash, flow).await {
                 Ok(()) => {
-                    carried.finish();
                     let took = started.elapsed();
                     traffic.queue.arrived(Lane::Upload, piece.size, took);
-                    return Ok(());
+                    return Ok((chunk, carried));
                 }
                 Err(error) => {
                     if matches!(error, Error::Network(_)) {

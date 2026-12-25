@@ -26,7 +26,6 @@ impl Store {
         Ok(added > 0)
     }
 
-    #[allow(dead_code)]
     /// Whether the server is told that a transfer may go directly: what it was told first, or
     /// `now` if it wasn't yet.
     pub fn tell_direct(&self, transfer: &Id, now: bool) -> Result<bool> {

@@ -86,6 +86,8 @@ pub struct Timing {
     pub poll: Duration,
     /// The same once it's sent, then twice as long each time, up to an hour.
     pub ask_again: Duration,
+    /// How long opening a direct connection may take.
+    pub open_direct: Duration,
 }
 
 impl Default for Timing {
@@ -97,6 +99,7 @@ impl Default for Timing {
             pairing: Duration::from_secs(600),
             poll: Duration::from_secs(30),
             ask_again: Duration::from_secs(300),
+            open_direct: Duration::from_secs(5),
         }
     }
 }

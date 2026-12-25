@@ -12,6 +12,7 @@ use crate::engine::{Core, lock};
 use crate::error::Result;
 use crate::pace::{self, Pace};
 use crate::queue::Class;
+use crate::routes::Way;
 use crate::store::{StoredTransfer, Tally};
 use crate::view::{Progress, Stage};
 
@@ -36,12 +37,19 @@ struct Counts {
     moving: HashMap<u64, Part>,
     tries: u64,
     tally: Tally,
-    /// What went over the network since this began.
-    over_network: u64,
-    moved_at: Option<Instant>,
+    server: Moved,
+    direct: Moved,
+}
+
+/// What went over the network one way since this began.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Moved {
+    pub bytes: u64,
+    pub last: Option<Instant>,
 }
 
 struct Part {
+    way: Way,
     file: usize,
     size: u64,
     /// How many bytes of it go over the network. None until that's known.
@@ -50,7 +58,12 @@ struct Part {
 }
 
 impl Part {
+    /// A direct connection that breaks may lose what wasn't confirmed, and progress never goes back,
+    /// so of a direct piece nothing counts before that.
     fn done(&self) -> u64 {
+        if self.way == Way::Direct {
+            return 0;
+        }
         let sealed = self.sealed.filter(|sealed| *sealed > 0);
         sealed.map_or(0, |sealed| self.size * self.moved.min(sealed) / sealed)
     }
@@ -63,14 +76,15 @@ impl Meter {
             moving: HashMap::new(),
             tries: 0,
             tally,
-            over_network: 0,
-            moved_at: None,
+            server: Moved::default(),
+            direct: Moved::default(),
         })))
     }
 
     /// Counts a piece from the moment it has its turn.
-    pub fn begin(self: &Arc<Self>, piece: &Piece) -> Carried {
+    pub fn begin(self: &Arc<Self>, piece: &Piece, way: Way) -> Carried {
         let part = Part {
+            way,
             file: piece.place.file as usize,
             size: piece.size,
             sealed: None,
@@ -83,6 +97,19 @@ impl Meter {
         Carried {
             meter: self.clone(),
             number,
+        }
+    }
+
+    /// Counts what arrived without this device hearing of it. A connection that broke is what mostly
+    /// leaves that behind.
+    pub fn found(&self) {
+        let mut counts = lock(&self.0);
+        let done: u64 = counts.files.iter().sum();
+        let tally = &mut counts.tally;
+        let uncounted = done.saturating_sub(tally.direct_bytes + tally.server_bytes);
+        match tally.direct_bytes {
+            0 => tally.server_bytes += uncounted,
+            _ => tally.direct_bytes += uncounted,
         }
     }
 
@@ -99,9 +126,8 @@ impl Meter {
         lock(&self.0).files.iter().sum()
     }
 
-    /// When something last moved.
-    pub fn moved_at(&self) -> Option<Instant> {
-        lock(&self.0).moved_at
+    pub fn moved(&self, way: Way) -> Moved {
+        *lock(&self.0).way(way)
     }
 }
 
@@ -128,8 +154,9 @@ impl Carried {
     pub fn moved(&self, bytes: usize) {
         self.change(|counts, part| {
             part.moved += bytes as u64;
-            counts.over_network += bytes as u64;
-            counts.moved_at = Some(Instant::now());
+            let way = counts.way(part.way);
+            way.bytes += bytes as u64;
+            way.last = Some(Instant::now());
         });
     }
 
@@ -138,7 +165,10 @@ impl Carried {
         let mut counts = lock(&self.meter.0);
         if let Some(part) = counts.moving.remove(&self.number) {
             counts.files[part.file] += part.size;
-            counts.tally.server_bytes += part.size;
+            match part.way {
+                Way::Server => counts.tally.server_bytes += part.size,
+                Way::Direct => counts.tally.direct_bytes += part.size,
+            }
             let stored = part.size + SEAL_OVERHEAD as u64 + 1;
             counts.tally.saved_bytes += part.sealed.map_or(0, |s| stored.saturating_sub(s));
         }
@@ -193,6 +223,8 @@ pub(crate) struct Live<'a> {
     samples: VecDeque<Sample>,
     recorded_at: Instant,
     recorded: (u64, Tally),
+    /// The most that was shown of each file. A piece that moves again doesn't take it back.
+    shown: Vec<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -209,6 +241,7 @@ impl<'a> Live<'a> {
             core,
             id: known.view.id,
             total: known.view.total_bytes,
+            shown: files.clone(),
             meter: Meter::new(files, known.tally),
             samples: VecDeque::new(),
             recorded_at: Instant::now(),
@@ -227,7 +260,8 @@ impl<'a> Live<'a> {
         let now = Instant::now();
         let (sample, stage) = {
             let counts = lock(&self.meter.0);
-            let moved = counts.moved_at.is_some_and(|at| now - at < STILL);
+            let last = counts.server.last.max(counts.direct.last);
+            let moved = last.is_some_and(|at| now - at < STILL);
             let stage = match counts.moving.is_empty() {
                 _ if moved => Stage::Moving,
                 true => Stage::Waiting,
@@ -248,13 +282,17 @@ impl<'a> Live<'a> {
         self.show_as(stage);
     }
 
-    fn show_as(&self, stage: Stage) {
+    fn show_as(&mut self, stage: Stage) {
         let (bytes_per_second, seconds_left) = self.rate();
         let progress = {
             let counts = lock(&self.meter.0);
             let mut files = counts.files.clone();
             for part in counts.moving.values() {
                 files[part.file] += part.done();
+            }
+            for (file, shown) in files.iter_mut().zip(&mut self.shown) {
+                *shown = (*file).max(*shown);
+                *file = *shown;
             }
             Progress {
                 transfer: self.id,
@@ -298,11 +336,18 @@ impl<'a> Live<'a> {
 }
 
 impl Counts {
+    fn way(&mut self, way: Way) -> &mut Moved {
+        match way {
+            Way::Server => &mut self.server,
+            Way::Direct => &mut self.direct,
+        }
+    }
+
     fn sample(&self, at: Instant) -> Sample {
         let partly: u64 = self.moving.values().map(Part::done).sum();
         Sample {
             at,
-            over_network: self.over_network,
+            over_network: self.server.bytes + self.direct.bytes,
             done: self.files.iter().sum::<u64>() + partly,
         }
     }
@@ -349,14 +394,14 @@ mod tests {
     fn pieces_count_while_they_move_and_for_good_once_they_are_there() {
         let meter = Meter::new(vec![0, 100], Tally::default());
         let done = |meter: &Meter| lock(&meter.0).sample(Instant::now()).done;
-        let one = meter.begin(&piece(0, 1000));
+        let one = meter.begin(&piece(0, 1000), Way::Server);
         assert_eq!(done(&meter), 100);
         one.sealed(500);
         one.moved(250);
         assert_eq!((done(&meter), meter.done()), (600, 100));
         // One that failed moves again from its start, even if its end comes late.
         meter.retry();
-        let again = meter.begin(&piece(0, 1000));
+        let again = meter.begin(&piece(0, 1000), Way::Server);
         again.sealed(500);
         drop(one);
         assert_eq!(done(&meter), 100);
@@ -366,6 +411,26 @@ mod tests {
         let tally = meter.tally();
         assert_eq!((tally.retries, tally.saved_bytes), (1, 529));
         assert_eq!(tally.route(), Some(TransferRoute::Server));
+    }
+
+    #[test]
+    fn a_direct_piece_counts_once_it_is_confirmed() {
+        let meter = Meter::new(vec![0], Tally::default());
+        let done = |meter: &Meter| lock(&meter.0).sample(Instant::now()).done;
+        let lost = meter.begin(&piece(0, 1000), Way::Direct);
+        lost.sealed(1029);
+        lost.moved(1029);
+        assert_eq!((done(&meter), meter.moved(Way::Direct).bytes), (0, 1029));
+        assert_eq!(meter.moved(Way::Server).bytes, 0);
+        drop(lost);
+        meter.begin(&piece(0, 1000), Way::Direct).finish();
+        meter.begin(&piece(0, 500), Way::Server).finish();
+        assert_eq!(done(&meter), 1500);
+        let route = TransferRoute::Both {
+            direct_bytes: 1000,
+            server_bytes: 500,
+        };
+        assert_eq!(meter.tally().route(), Some(route));
     }
 
     #[test]

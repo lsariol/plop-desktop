@@ -2,9 +2,13 @@
 
 mod common;
 
-use common::{Desk, until};
-use plop_core::Command;
-use plop_fake::FakeServer;
+use std::time::{Duration, Instant};
+
+use common::road::Road;
+use common::{Desk, Phone, join_by_link, noise, until};
+use plop_core::{Command, Event, Id, Snapshot, Stage, Transfer, TransferRoute, TransferState};
+use plop_fake::{FakeServer, Policy, Verdict};
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_server_hears_whether_direct_connections_are_wanted() {
@@ -44,4 +48,493 @@ async fn a_server_without_direct_connections_hears_nothing_of_them() {
     let (account, me) = desk.account();
     assert_eq!(server.count("PUT devices/self/capabilities"), 0);
     assert_eq!(server.capabilities(&account, &me)["direct"], true);
+}
+
+const MIB: usize = 1 << 20;
+/// Longer than any test takes.
+const FOREVER: Verdict = Verdict::Delay(Duration::from_secs(3600));
+
+/// Two PCs of one account, whose direct connections go over a road of their own.
+struct Pair {
+    server: FakeServer,
+    road: Road,
+    one: Desk,
+    two: Desk,
+    /// The second one.
+    to: Id,
+    _place: SemaphorePermit<'static>,
+}
+
+impl Pair {
+    async fn new() -> Self {
+        // They move a lot, so only a few at once.
+        static FEW: Semaphore = Semaphore::const_new(4);
+        let place = FEW.acquire().await.unwrap();
+        let server = FakeServer::start().await;
+        let road = Road::of(&server);
+        let (mut one, mut two) = (Desk::new(), Desk::new());
+        one.register(&server).await;
+        join_by_link(&mut one, &mut two).await;
+        let pair = Self {
+            _place: place,
+            to: two.account().1,
+            server,
+            road,
+            one,
+            two,
+        };
+        pair.know_each_other().await;
+        pair
+    }
+
+    async fn know_each_other(&self) {
+        let sees = |desk: &Desk| {
+            let known = desk.snapshot().devices;
+            known.iter().filter(|d| d.online && d.trusted).count() >= 2
+        };
+        until(|| sees(&self.one) && sees(&self.two)).await;
+    }
+
+    /// Lets so many chunks through to the server. The others stay on their way.
+    fn hold_uploads(&self, most: usize) {
+        let mut passed = 0;
+        self.server.judge(move |request| {
+            if !is_upload(request) {
+                return Verdict::Pass;
+            }
+            passed += 1;
+            match passed <= most {
+                true => Verdict::Pass,
+                false => FOREVER,
+            }
+        });
+    }
+
+    async fn send(&self, name: &str, content: &[u8]) -> Id {
+        let file = self.one.file(name, content);
+        self.one.send(self.to, None, vec![file]).await
+    }
+
+    /// Sends something that can only go directly, slowly, and waits until some of it arrived.
+    async fn halfway(&mut self, content: &[u8]) -> Id {
+        self.server.judge(|request| match is_upload(request) {
+            true => Verdict::Refuse(503, "unavailable"),
+            false => Verdict::Pass,
+        });
+        self.road.set_speed(6 * MIB as u64);
+        let id = self.send("a.bin", content).await;
+        let some = |t: &Transfer| t.done_bytes >= 2 * PIECE;
+        self.one.until_transfer(&id, "some of it", some).await;
+        self.two.until_transfer(&id, "some of it", some).await;
+        // It isn't over before anything happens, however long that takes.
+        self.road.set_speed(200_000);
+        id
+    }
+
+    /// Lets everything through again, and checks that it arrives whole.
+    async fn arrives(&mut self, id: &Id, content: &[u8]) -> (Transfer, Transfer) {
+        self.server.stop_judging();
+        self.road.set_speed(0);
+        let got = self.two.until_state(id, TransferState::Delivered).await;
+        let sent = self.one.until_state(id, TransferState::Delivered).await;
+        assert!(content_of(&got) == content);
+        for transfer in [&sent, &got] {
+            let (direct, server) = by_route(transfer);
+            assert_eq!(direct + server, content.len() as u64, "each piece once");
+        }
+        (sent, got)
+    }
+}
+
+const PIECE: u64 = 4 << 20;
+
+fn is_upload(request: &str) -> bool {
+    request.starts_with("PUT") && request.contains("/chunks/")
+}
+
+/// The bytes that went directly, and through the server.
+fn by_route(transfer: &Transfer) -> (u64, u64) {
+    match transfer.route.as_ref().unwrap() {
+        TransferRoute::Direct => (transfer.total_bytes, 0),
+        TransferRoute::Server => (0, transfer.total_bytes),
+        TransferRoute::Both {
+            direct_bytes,
+            server_bytes,
+        } => (*direct_bytes, *server_bytes),
+    }
+}
+
+fn content_of(received: &Transfer) -> Vec<u8> {
+    std::fs::read(received.files[0].path.as_ref().unwrap()).unwrap()
+}
+
+/// How many connections were offered.
+fn offers(server: &FakeServer) -> usize {
+    let signals = server.signals();
+    signals.iter().filter(|s| s["kind"] == "offer").count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_file_begins_through_the_server_and_goes_on_directly() {
+    let mut pair = Pair::new().await;
+    pair.hold_uploads(2);
+    let content = noise(48 * MIB, 1);
+    let id = pair.send("a.bin", &content).await;
+    // The server holds the others back for good, so the rest went directly.
+    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
+    let got = pair.two.until_state(&id, TransferState::Delivered).await;
+    assert!(content_of(&got) == content);
+    let both = TransferRoute::Both {
+        direct_bytes: 40 * MIB as u64,
+        server_bytes: 8 * MIB as u64,
+    };
+    assert_eq!((sent.route, got.route), (Some(both), Some(both)));
+    assert_eq!(pair.server.transfer(&id).unwrap()["direct"], true);
+    assert!(pair.two.has_no_leftovers());
+
+    // Nothing moves, so nothing is asked or offered, and there's no connection.
+    let done = |server: &FakeServer| (server.log().len(), server.signals().len());
+    let before = done(&pair.server);
+    pair.road.until_still().await;
+    assert_eq!(done(&pair.server), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_small_transfer_asks_for_no_connection() {
+    let mut pair = Pair::new().await;
+    let id = pair.send("a.bin", &noise(8 * MIB, 1)).await;
+    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
+    assert_eq!(sent.route, Some(TransferRoute::Server));
+    let message = pair.one.send(pair.two.account().1, Some("hi"), vec![]);
+    let message = message.await;
+    let delivered = TransferState::Delivered;
+    pair.one.until_state(&message, delivered).await;
+    assert!(pair.server.signals().is_empty());
+    assert_eq!(pair.server.transfer(&id).unwrap()["direct"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_the_server_has_no_room_for_goes_directly() {
+    let mut pair = Pair::new().await;
+    // Not for now, and never.
+    for pending_bytes in [30 * MIB as u64, 10 * MIB as u64] {
+        pair.server.set_policy(Policy {
+            pending_bytes,
+            ..Policy::queue()
+        });
+        let file = pair.one.file("waits.bin", &noise(8 * MIB, 9));
+        let away = Phone::new(&pair.server, &mut pair.one).await.id;
+        let waits = pair.one.send(away, None, vec![file]).await;
+        pair.one.until_state(&waits, TransferState::Sent).await;
+        let content = noise(25 * MIB, pending_bytes);
+        let id = pair.send("a.bin", &content).await;
+        let (sent, _) = pair.arrives(&id, &content).await;
+        assert_eq!(sent.route, Some(TransferRoute::Direct));
+        pair.one.run(Command::Cancel { transfer: waits }).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_the_road_breaks_the_rest_goes_through_the_server() {
+    let mut pair = Pair::new().await;
+    let content = noise(40 * MIB, 2);
+    let id = pair.halfway(&content).await;
+    pair.road.cut();
+    let (sent, got) = pair.arrives(&id, &content).await;
+    for transfer in [sent, got] {
+        let (direct, server) = by_route(&transfer);
+        assert!(direct >= 2 * PIECE && server > 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_that_broke_is_made_again() {
+    let mut pair = Pair::new().await;
+    let content = noise(40 * MIB, 3);
+    let id = pair.halfway(&content).await;
+    // The server still takes nothing.
+    pair.road.cut();
+    let before = offers(&pair.server);
+    until(|| offers(&pair.server) > before).await;
+    pair.road.mend();
+    pair.road.set_speed(0);
+    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
+    assert_eq!(sent.route, Some(TransferRoute::Direct));
+    pair.arrives(&id, &content).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_road_slower_than_the_server_is_left() {
+    let mut pair = Pair::new().await;
+    pair.road.set_speed(400_000);
+    // Until some went directly.
+    let road = pair.road.clone();
+    let is_early = move || road.moved() < 1 << 20;
+    pair.server
+        .judge(move |request| match is_upload(request) && is_early() {
+            true => Verdict::Delay(Duration::from_secs(1)),
+            false => Verdict::Pass,
+        });
+    let content = noise(160 * MIB, 4);
+    let id = pair.send("a.bin", &content).await;
+    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
+    let got = pair.two.until_state(&id, TransferState::Delivered).await;
+    assert!(content_of(&got) == content);
+    let (direct, server) = by_route(&sent);
+    assert!(server > 2 * direct, "{direct} and {server}");
+    assert!(pair.road.moved() > 1 << 20);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn progress_never_goes_back() {
+    let mut pair = Pair::new().await;
+    let content = noise(48 * MIB, 5);
+    let (sending, receiving) = (pair.one.engine().events(), pair.two.engine().events());
+    let id = pair.halfway(&content).await;
+    pair.road.cut();
+    pair.arrives(&id, &content).await;
+    for (whose, mut events) in [("the sender's", sending), ("the receiver's", receiving)] {
+        let mut most = 0;
+        while most < content.len() as u64 {
+            let Some(Event::Progress(now)) = events.next().await else {
+                continue;
+            };
+            if now.transfer == id {
+                assert!(now.done_bytes >= most, "{whose} fell to {}", now.done_bytes);
+                most = now.done_bytes;
+            }
+        }
+    }
+}
+
+/// Does something halfway through a direct connection, after which it has to be closed.
+async fn close_by(act: impl AsyncFnOnce(&mut Pair, Id)) -> (Pair, Id, Vec<u8>) {
+    let mut pair = Pair::new().await;
+    let content = noise(40 * MIB, 6);
+    let id = pair.halfway(&content).await;
+    act(&mut pair, id).await;
+    pair.road.until_still().await;
+    (pair, id, content)
+}
+
+/// The same, and then it goes on with what already went directly.
+async fn pause_by(act: impl AsyncFnOnce(&mut Pair, Id), undo: impl AsyncFnOnce(&mut Pair, Id)) {
+    let (mut pair, id, content) = close_by(act).await;
+    undo(&mut pair, id).await;
+    let (sent, got) = pair.arrives(&id, &content).await;
+    for transfer in [sent, got] {
+        assert!(by_route(&transfer).0 >= 2 * PIECE);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pause_on_either_side_closes_it_and_resuming_goes_on() {
+    let pause = |transfer| Command::Pause { transfer };
+    let resume = |transfer| Command::Resume { transfer };
+    tokio::join!(
+        pause_by(
+            async |pair, id| _ = pair.one.run(pause(id)).await,
+            async |pair, id| _ = pair.one.run(resume(id)).await,
+        ),
+        pause_by(
+            async |pair, id| _ = pair.two.run(pause(id)).await,
+            async |pair, id| _ = pair.two.run(resume(id)).await,
+        ),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whoever_ends_a_transfer_closes_its_connection() {
+    close_by(async |pair, transfer| {
+        pair.one.run(Command::Cancel { transfer }).await;
+        let canceled = TransferState::Canceled;
+        pair.two.until_state(&transfer, canceled).await;
+    })
+    .await;
+    close_by(async |pair, transfer| {
+        pair.two.run(Command::Decline { transfer }).await;
+        let declined = TransferState::Declined;
+        pair.one.until_state(&transfer, declined).await;
+    })
+    .await;
+    close_by(async |pair, transfer| {
+        let to = Phone::new(&pair.server, &mut pair.one).await.id;
+        pair.one.run(Command::Redirect { transfer, to }).await;
+        let canceled = TransferState::Canceled;
+        pair.two.until_state(&transfer, canceled).await;
+        pair.server.stop_judging();
+        let is_there = |s: &Snapshot| s.transfers[0].state == TransferState::Sent;
+        pair.one.until("the other one", is_there).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_out_or_removing_a_device_closes_it() {
+    let removes = |device| Command::Revoke {
+        device,
+        keep: vec![],
+        remove: vec![],
+        keep_received: true,
+    };
+    close_by(async |pair, _| _ = pair.one.run(Command::SignOut).await).await;
+    close_by(async |pair, _| _ = pair.two.run(Command::SignOut).await).await;
+    close_by(async |pair, _| {
+        let sender = pair.one.account().1;
+        pair.two.run(removes(sender)).await;
+    })
+    .await;
+    close_by(async |pair, transfer| {
+        pair.one.run(removes(pair.to)).await;
+        pair.one.until_state(&transfer, TransferState::Failed).await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn turning_it_off_closes_it_and_the_server_takes_the_rest() {
+    let off = || Command::SetDirect { on: false };
+    let nothing = async |_: &mut Pair, _| {};
+    tokio::join!(
+        pause_by(async |pair, _| _ = pair.one.run(off()).await, nothing),
+        pause_by(async |pair, _| _ = pair.two.run(off()).await, nothing),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_low_limit_closes_it() {
+    let limit = |up, down| Command::SetLimits { up, down };
+    let low = Some(999_999);
+    tokio::join!(
+        pause_by(
+            async |pair, _| _ = pair.one.run(limit(low, None)).await,
+            async |pair, _| _ = pair.one.run(limit(None, None)).await,
+        ),
+        pause_by(
+            async |pair, _| _ = pair.two.run(limit(None, low)).await,
+            async |pair, _| _ = pair.two.run(limit(None, None)).await,
+        ),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_goes_on_after_either_side_was_closed() {
+    tokio::join!(
+        pause_by(
+            async |pair, _| pair.one.stop(),
+            async |pair, _| pair.one.start(),
+        ),
+        pause_by(
+            async |pair, _| pair.two.stop(),
+            async |pair, _| pair.two.start(),
+        ),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_or_server_that_cannot_works_as_before() {
+    for server_can in [true, false] {
+        let mut pair = Pair::new().await;
+        let (account, two) = pair.two.account();
+        if server_can {
+            // As a phone's app or an earlier Plop.
+            pair.two.stop();
+            let no_direct =
+                |c: &mut serde_json::Value| _ = c.as_object_mut().unwrap().remove("direct");
+            pair.server.change_capabilities(&account, &two, no_direct);
+        } else {
+            pair.server.connect_devices(false);
+            for desk in [&mut pair.one, &mut pair.two] {
+                desk.stop();
+                desk.start();
+                desk.until_online().await;
+            }
+        }
+        let sees = |desk: &Desk| desk.snapshot().devices.len() == 2;
+        until(|| sees(&pair.one)).await;
+        let id = pair.send("a.bin", &noise(20 * MIB, 7)).await;
+        let sent = pair.one.until_state(&id, TransferState::Sent).await;
+        assert_eq!(sent.route, Some(TransferRoute::Server));
+        assert_eq!(pair.server.transfer(&id).unwrap()["direct"], false);
+        assert!(pair.server.signals().is_empty());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offer_played_back_gets_no_answer_even_after_a_restart() {
+    let mut pair = Pair::new().await;
+    let content = noise(40 * MIB, 8);
+    let id = pair.halfway(&content).await;
+    let signals = pair.server.signals();
+    let offer = signals.iter().find(|s| s["kind"] == "offer").unwrap();
+    let answers = |server: &FakeServer, session: &serde_json::Value| {
+        let signals = server.signals();
+        let mut answers = signals.iter().filter(|s| s["kind"] == "answer");
+        answers.any(|s| s["session"] == *session)
+    };
+    assert!(answers(&pair.server, &offer["session"]));
+    pair.one.stop();
+    pair.two.stop();
+    pair.two.start();
+    pair.two.until_online().await;
+    let heard = pair.server.signals().len();
+    let two = pair.two.account().1;
+    let is_waiting = |t: &Transfer| t.stage == Some(Stage::WaitingForDevice);
+    pair.two.until_transfer(&id, "the sender", is_waiting).await;
+    pair.server.tell(&two, offer.clone());
+    // The next one is answered, so it heard this one too.
+    pair.one.start();
+    let is_new = |s: &serde_json::Value| s["kind"] == "offer" && s["session"] != offer["session"];
+    let next = || {
+        pair.server.signals()[heard..]
+            .iter()
+            .find(|s| is_new(s))
+            .cloned()
+    };
+    until(|| next().is_some_and(|next| answers(&pair.server, &next["session"]))).await;
+    let signals = pair.server.signals();
+    let again = signals[heard..].iter();
+    let again = again.filter(|s| s["session"] == offer["session"]);
+    assert_eq!(again.count(), 0);
+    pair.arrives(&id, &content).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_connection_sends_at_a_time() {
+    let mut pair = Pair::new().await;
+    let content = noise(40 * MIB, 10);
+    let first = pair.halfway(&content).await;
+    let second = pair.send("b.bin", &noise(20 * MIB, 11)).await;
+    let waits = |t: &Transfer| t.stage.is_some() && t.trouble.is_some();
+    pair.one.until_transfer(&second, "the server", waits).await;
+    let about = |id: &Id| {
+        let id = serde_json::to_value(id).unwrap();
+        let signals = pair.server.signals();
+        signals.iter().filter(|s| s["transfer_id"] == id).count()
+    };
+    assert!(about(&first) > 0);
+    assert_eq!(about(&second), 0);
+    pair.road.set_speed(0);
+    pair.one.until_state(&first, TransferState::Delivered).await;
+    let sent = pair
+        .one
+        .until_state(&second, TransferState::Delivered)
+        .await;
+    assert_eq!(sent.route, Some(TransferRoute::Direct));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_limit_holds_for_both_ways_together() {
+    let mut pair = Pair::new().await;
+    let limit = 6 * MIB as u64;
+    let (up, down) = (Some(limit), None);
+    pair.one.run(Command::SetLimits { up, down }).await;
+    let content = noise(48 * MIB, 12);
+    let begun = Instant::now();
+    let id = pair.send("a.bin", &content).await;
+    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
+    let took = begun.elapsed().as_secs_f64();
+    let (direct, server) = by_route(&sent);
+    assert!(direct > 0 && server > 0, "{direct} and {server}");
+    assert!(took > 7.5, "it took {took} seconds");
 }
