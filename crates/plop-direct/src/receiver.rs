@@ -23,8 +23,14 @@ pub struct Chunk {
 /// One part of a chunk.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Arrived {
-    /// How many bytes it had. Whoever limits the speed waits for this many before taking the next.
+    pub number: u32,
+    /// How many bytes the whole sealed chunk has.
+    pub total: usize,
+    /// How many of them came now. Whoever limits the speed waits for this many before taking the
+    /// next part.
     pub bytes: usize,
+    /// Whether it's of a chunk that isn't stored yet.
+    pub is_new: bool,
     /// The chunk, if this was its last part. One that's stored already isn't given again: it's
     /// confirmed without asking.
     pub chunk: Option<Chunk>,
@@ -60,7 +66,10 @@ impl Incoming {
             sealed: std::mem::take(&mut self.sealed),
         });
         Ok(Some(Arrived {
+            number: part.chunk,
+            total: part.total,
             bytes: part.bytes.len(),
+            is_new: part.is_new,
             chunk,
         }))
     }

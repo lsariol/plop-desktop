@@ -949,12 +949,21 @@ async fn a_chunk_it_has_is_dropped_and_confirmed_again() {
         (sender.unwrap(), destination.unwrap());
     let part = LONGEST_MESSAGE;
     send(&mut outgoing, 0, 3 * part).await.unwrap();
-    assert_eq!(receive(&mut incoming).await.unwrap().unwrap().number, 0);
+    for part_number in 0..4 {
+        let arrived = incoming.next().await.unwrap().unwrap();
+        assert!(arrived.is_new && (arrived.number, arrived.total) == (0, 3 * part));
+        assert_eq!(arrived.chunk.is_some(), part_number == 3);
+    }
     stored.got(0).await.unwrap();
     assert_eq!(gots.next().await, Ok(0));
     for chunk in [0, 5] {
         send(&mut outgoing, chunk, 3 * part).await.unwrap();
         assert_eq!(gots.next().await, Ok(chunk));
+        for _ in 0..4 {
+            let arrived = incoming.next().await.unwrap().unwrap();
+            let is_dropped = !arrived.is_new && arrived.chunk.is_none();
+            assert!(is_dropped && (arrived.number, arrived.total) == (chunk, 3 * part));
+        }
     }
     send(&mut outgoing, 1, 1000).await.unwrap();
     let chunk = receive(&mut incoming).await.unwrap().unwrap();
