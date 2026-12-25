@@ -746,6 +746,7 @@ impl Details {
             Direction::Incoming => "From",
             Direction::Outgoing => "To",
         };
+        let also = present::also_received(&whole.details.also_received_by);
         let steps = (whole.details.history.len() > 1).then(|| {
             let rows = whole.details.history.iter().map(|step| {
                 h_flex()
@@ -762,7 +763,12 @@ impl Details {
         });
         v_flex()
             .gap(px(14.))
-            .child(fact(from, words(plain(&item.peer_name))))
+            .child(
+                fact(from, words(plain(&item.peer_name))).children(also.map(|words| {
+                    let line = soft(words, cx);
+                    line.debug_selector(|| "also received".into())
+                })),
+            )
             .child(fact("When", words(day_and_time(item.at))))
             .when(item.file_count > 0, |s| {
                 let files = text::count(item.file_count as usize, "file", "files");

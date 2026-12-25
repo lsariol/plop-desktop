@@ -328,6 +328,16 @@ fn a_device_that_was_removed_is_not_chosen_any_more(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn it_shows_who_else_received_something(cx: &mut TestAppContext) {
+    draw("details-went", USUAL, cx, |_, cx| {
+        assert!(cx.debug_bounds("also received").is_some());
+    });
+    draw("details-waiting", USUAL, cx, |_, cx| {
+        assert!(cx.debug_bounds("also received").is_none());
+    });
+}
+
+#[gpui::test]
 fn a_redirect_while_offline_shows_and_can_be_undone(cx: &mut TestAppContext) {
     draw("details-redirected", USUAL, cx, |plop, cx| {
         let before = shown(plop, cx);

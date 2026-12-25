@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use plop_core::{
-    Account, ComparisonEnd, Connection, Device, Direction, Id, Problem, ProblemKind, SignedOut,
-    Snapshot, Transfer, TransferFile, TransferState, Trouble,
+    Account, ComparisonEnd, Connection, Device, Direction, Id, Problem, ProblemKind, Recipient,
+    SignedOut, Snapshot, Transfer, TransferFile, TransferState, Trouble,
 };
 
 use jiff::tz::TimeZone;
@@ -162,6 +162,15 @@ fn goes_elsewhere(transfer: &Transfer, snapshot: &Snapshot) -> Option<String> {
         Connection::Online => format!("Goes to {name} in a moment."),
         _ => format!("Goes to {name} once this PC is connected."),
     })
+}
+
+/// That others have it too, although it was taken back from them. None if nobody does.
+pub fn also_received(by: &[Recipient]) -> Option<String> {
+    let names: Vec<_> = by
+        .iter()
+        .map(|device| shorten(&plain(&device.name), 40))
+        .collect();
+    (!names.is_empty()).then(|| format!("{} received it too.", list(&names)))
 }
 
 /// Whether the other device and everything that was sent are still there, as far as Plop knows.
@@ -1027,6 +1036,20 @@ pub mod tests {
         waiting.state = TransferState::Delivered;
         waiting.stage = None;
         assert!(!shown(&waiting, &snapshot).contains(&Offer::Redirect));
+    }
+
+    #[test]
+    fn it_says_who_else_received_something() {
+        let device = |number, name: &str| Recipient {
+            id: id(number),
+            name: name.into(),
+        };
+        assert_eq!(also_received(&[]), None);
+        let laptop = device(3, "Kitchen laptop");
+        let one = also_received(std::slice::from_ref(&laptop));
+        assert_eq!(one.unwrap(), "Kitchen laptop received it too.");
+        let two = also_received(&[laptop, device(4, "Tablet")]);
+        assert_eq!(two.unwrap(), "Kitchen laptop and Tablet received it too.");
     }
 
     #[test]

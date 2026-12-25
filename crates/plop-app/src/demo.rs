@@ -17,8 +17,8 @@ use library::Library;
 use plop_core::{
     Account, Choices, Command, Comparison, Connection, Cursor, Day, Device, Direction, Event, Id,
     Invite, ItemDetails, LibraryChange, Limits, LostDevice, MissingFile, Notice, Page, Private,
-    Problem, ProblemKind, Query, Reply, Sending, Settings, SignedIn, SignedOut, Snapshot, Stage,
-    Tag, Transfer, TransferFile, TransferRoute, TransferState, Trouble,
+    Problem, ProblemKind, Query, Recipient, Reply, Sending, Settings, SignedIn, SignedOut,
+    Snapshot, Stage, Tag, Transfer, TransferFile, TransferRoute, TransferState, Trouble,
 };
 use plop_os::hotkey::Refused;
 use plop_os::startup::Startup;
@@ -1186,6 +1186,10 @@ fn sent() -> Vec<Transfer> {
     delivered.tags = vec!["recipes".into(), "sunday".into()];
     delivered.route = Some(TransferRoute::Direct);
     delivered.saved_bytes = 31_000;
+    delivered.also_received_by = vec![Recipient {
+        id: id(LAPTOP),
+        name: "Kitchen laptop".into(),
+    }];
     let delivered = showing(delivered, &["pancakes.jpg"]);
     let photo = outgoing(36, 95_000, None, &[("ridge.jpg", 2_700_000)]);
     // Listed by age, so the page has to bring what's under way to the top.
