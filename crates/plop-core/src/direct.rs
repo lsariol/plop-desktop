@@ -497,7 +497,13 @@ pub(crate) async fn answer(
             &config, attempt, &identity, &key, signal, first_use, chunks,
         ))
     });
-    attempted(session, attempt, sender, answered.await)
+    let answered = answered.await;
+    // The sender needn't wait for this device's own failure. Any other is no good offer's.
+    if let Ok(Err(plop_direct::Error::Setup(_))) = &answered {
+        let end = Signal::end(attempt.session);
+        session.direct.say(session.me, sender, transfer, end);
+    }
+    attempted(session, attempt, sender, answered)
 }
 
 /// Tells the sender that it needn't wait for an answer. Only a good offer from a trusted device hears
