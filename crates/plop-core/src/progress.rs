@@ -50,7 +50,9 @@ pub(crate) struct Moved {
 
 struct Part {
     way: Way,
+    chunk: u64,
     file: usize,
+    /// What it's worth: nothing any more once it arrived the other way.
     size: u64,
     /// How many bytes of it go over the network. None until that's known.
     sealed: Option<u64>,
@@ -85,6 +87,7 @@ impl Meter {
     pub fn begin(self: &Arc<Self>, piece: &Piece, way: Way) -> Carried {
         let part = Part {
             way,
+            chunk: piece.place.chunk,
             file: piece.place.file as usize,
             size: piece.size,
             sealed: None,
@@ -171,6 +174,10 @@ impl Carried {
     pub fn finish(&self) {
         let mut counts = lock(&self.meter.0);
         if let Some(part) = counts.moving.remove(&self.number) {
+            let copies = counts.moving.values_mut();
+            copies
+                .filter(|copy| copy.chunk == part.chunk)
+                .for_each(|copy| copy.size = 0);
             counts.files[part.file] += part.size;
             match part.way {
                 Way::Server => counts.tally.server_bytes += part.size,
@@ -454,6 +461,18 @@ mod tests {
             assert_eq!(tally.route(), route);
             assert_eq!(tally.direct_bytes + tally.server_bytes, there);
         }
+    }
+
+    #[test]
+    fn a_piece_that_goes_both_ways_counts_once() {
+        let meter = Meter::new(vec![0], Tally::default());
+        let slower = meter.begin(&piece(0, 1000), Way::Server);
+        slower.sealed(1000);
+        slower.moved(900);
+        meter.begin(&piece(0, 1000), Way::Direct).finish();
+        slower.moved(50);
+        let now = lock(&meter.0).sample(Instant::now());
+        assert_eq!((now.done, now.over_network), (1000, 950));
     }
 
     #[test]
