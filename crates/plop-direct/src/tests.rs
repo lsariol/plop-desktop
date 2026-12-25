@@ -524,6 +524,14 @@ async fn giving_up_while_opening_tells_the_other() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_destination_may_decline() {
+    let pair = Pair::new();
+    let (sender, _signals) = pair.offer();
+    sender.inbox().put(Signal::end(pair.attempt.session));
+    assert_eq!(sender.opened().await.err(), Some(Error::Declined));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transfer_canceled_halfway_ends_for_the_other() {
     let ((mut outgoing, gots), (mut incoming, _stored)) = connect().await;
     let mut parts = outgoing.begin(0, sealed(0, 1 << 20)).await.unwrap();
@@ -572,6 +580,20 @@ async fn the_17th_chunk_waits_for_a_got() {
     assert_eq!(receive(&mut incoming).await.unwrap().unwrap().number, 16);
 }
 
+#[test]
+fn at_most_64_mib_wait_for_a_got_but_always_one_chunk() {
+    for (piece, most) in [(1, 16), (4 << 20, 16), (5 << 20, 12), (16 << 20, 4)] {
+        let (_rules, _, room, _gots) = sender::Rules::new(CHUNKS);
+        let taken = |_: &u32| {
+            let taken = room.try_acquire_many(sender::room_for(piece + OVERHEAD));
+            taken.map(|room| room.forget()).is_ok()
+        };
+        assert_eq!((0..CHUNKS).take_while(taken).count(), most, "{piece}");
+    }
+    let (_rules, _, room, _gots) = sender::Rules::new(1);
+    assert!(room.try_acquire_many(sender::room_for(100 << 20)).is_ok());
+}
+
 /// Neither side may collect more than the limits allow while the destination is slow.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_destination_holds_the_sender_back() {
@@ -603,6 +625,7 @@ async fn a_slow_destination_holds_the_sender_back() {
 async fn say(outgoing: &Outgoing, message: &[u8]) {
     let command = Command::Part {
         chunk: 0,
+        total: message.len(),
         last: false,
         message: BytesMut::from(message),
     };

@@ -19,7 +19,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use plop_protocol::{Attempt, Id, Identity, PublicKey};
+use plop_protocol::{Attempt, Id, Identity, PublicKey, SEAL_OVERHEAD};
 use tokio::sync::{Notify, mpsc, watch};
 
 pub use addresses::Addresses;
@@ -34,8 +34,11 @@ const CHANNEL: &str = "plop/1";
 const LONGEST_MESSAGE: usize = 64 << 10;
 /// What may wait in the channel without having arrived.
 const UNSENT: usize = 8 << 20;
-/// Chunks sent without a `got`.
+/// Chunks sent without a `got`, and the bytes in them.
 const UNCONFIRMED: usize = 16;
+const UNCONFIRMED_BYTES: usize = 64 << 20;
+/// What a sealed chunk has more than its piece: the seal, and the byte that names the compression.
+const OVERHEAD: usize = SEAL_OVERHEAD + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -43,6 +46,8 @@ pub enum Error {
     Setup(String),
     #[error("Direct route: the devices found no way to each other in time")]
     NotOpened,
+    #[error("Direct route: the other device takes no direct connection now")]
+    Declined,
     #[error("Direct route: the connection broke")]
     Broken,
     #[error("Direct route: it was ended")]
@@ -183,10 +188,16 @@ pub struct Chunks {
     pub piece_size: Box<dyn Fn(u32) -> Option<u64> + Send>,
 }
 
+/// Whether an offer is the sender's own, for this attempt. Nothing in it may be used before that's
+/// known.
+pub fn check_offer(attempt: &Attempt, sender: &PublicKey, offer: &Signal) -> Result<(), Error> {
+    driver::check_offer(attempt, sender, offer).map(|_| ())
+}
+
 /// Answers a sender's offer. An answer tells the sender this computer's addresses, so the caller
 /// first makes sure that
 /// - the transfer's own signature is valid and its sender is trusted, and
-/// - no other attempt for this transfer is going on.
+/// - any older attempt for this transfer is ended once this one turns out to be valid.
 ///
 /// `first_use` records the attempt's session with the transfer, where a restart doesn't lose it, and
 /// says whether it's new: the server could otherwise send an old offer again to learn the addresses.

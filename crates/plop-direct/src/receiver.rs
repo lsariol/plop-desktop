@@ -3,15 +3,12 @@
 use std::collections::BTreeSet;
 
 use bytes::Bytes;
-use plop_protocol::SEAL_OVERHEAD;
 use tokio::sync::mpsc;
 
 use crate::message::Message;
 use crate::sender::Command;
-use crate::{Chunks, Error, Line, Range, UNCONFIRMED};
+use crate::{Chunks, Error, Line, OVERHEAD, Range, UNCONFIRMED};
 
-/// What a sealed chunk has more than its piece: the seal, and the byte that names the compression.
-const OVERHEAD: u64 = SEAL_OVERHEAD as u64 + 1;
 
 /// A sealed chunk that's all there. Opening it proves whether it's right.
 #[derive(Clone, PartialEq, Eq)]
@@ -203,7 +200,7 @@ impl Rules {
     fn begin(&self, chunk: u32, total: u32) -> Result<Current, Error> {
         let size = (self.chunks.piece_size)(chunk)
             .ok_or(Error::Violation("a chunk the transfer doesn't have"))?;
-        if u64::from(total) > size + OVERHEAD {
+        if u64::from(total) > size + OVERHEAD as u64 {
             return Err(Error::Violation("a chunk that's too large"));
         }
         if self.unconfirmed.contains(&chunk) {
@@ -350,7 +347,7 @@ mod tests {
             for (chunk, offset, total, size) in parts {
                 let Ok(part) = rules.hear(part(chunk, offset, total, size)) else { break };
                 collected += part.bytes.len();
-                prop_assert!(collected as u64 <= PIECE + OVERHEAD);
+                prop_assert!(collected as u64 <= PIECE + OVERHEAD as u64);
                 prop_assert_eq!(part.last, collected == part.total);
                 if part.last { collected = 0 }
             }

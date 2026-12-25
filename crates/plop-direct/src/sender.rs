@@ -1,6 +1,6 @@
 //! The sender's end.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -8,14 +8,24 @@ use bytes::{Bytes, BytesMut};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::message::{Message, PART_HEADER};
-use crate::{Error, Line, Range, State, UNCONFIRMED};
+use crate::{Error, Line, OVERHEAD, Range, State, UNCONFIRMED, UNCONFIRMED_BYTES};
 
 /// Which chunks the destination has.
 pub(crate) type Have = Arc<Mutex<Vec<bool>>>;
 
+/// How much of the room for unconfirmed bytes a sealed chunk takes. Small ones take more than their
+/// size, so there's never room for more than 16.
+pub(crate) fn room_for(sealed: usize) -> u32 {
+    let piece = sealed.saturating_sub(OVERHEAD);
+    let room = piece.clamp(UNCONFIRMED_BYTES / UNCONFIRMED, UNCONFIRMED_BYTES);
+    u32::try_from(room).expect("64 MiB at most")
+}
+
 pub(crate) enum Command {
     Part {
         chunk: u32,
+        /// The bytes of the whole chunk.
+        total: usize,
         last: bool,
         message: BytesMut,
     },
@@ -39,14 +49,15 @@ impl Outgoing {
         have.get(chunk as usize).copied().unwrap_or(false)
     }
 
-    /// Begins a sealed chunk, once fewer than 16 are waiting to be confirmed. Its parts must all be
+    /// Begins a sealed chunk, once fewer than 16, of 64 MiB together, are waiting to be confirmed. Its parts must all be
     /// sent before the next one: a chunk left halfway ends the connection. A chunk may only be sent
     /// again after its `got`.
     pub async fn begin(&mut self, chunk: u32, sealed: Bytes) -> Result<Parts<'_>, Error> {
         if self.torn {
             return Err(Error::Ended);
         }
-        let room = self.room.acquire().await.map_err(|_| self.line.why())?;
+        let room = self.room.acquire_many(room_for(sealed.len())).await;
+        let room = room.map_err(|_| self.line.why())?;
         let longest = match *self.line.state.borrow() {
             State::Open { longest } => longest,
             _ => return Err(self.line.why()),
@@ -100,6 +111,7 @@ impl Parts<'_> {
         };
         place.send(Command::Part {
             chunk: self.chunk,
+            total: self.total,
             last: self.rest.is_empty(),
             message: message.write(),
         });
@@ -134,8 +146,8 @@ pub(crate) struct Rules {
     ranges: usize,
     pub have_heard: bool,
     any_got: bool,
-    /// Chunks sent whole that aren't confirmed yet.
-    unconfirmed: BTreeSet<u32>,
+    /// Chunks sent whole that aren't confirmed yet, and the room each takes.
+    unconfirmed: BTreeMap<u32, u32>,
     room: Arc<Semaphore>,
     gots: mpsc::UnboundedSender<u32>,
     /// The app still has parts of the chunk it began.
@@ -149,14 +161,14 @@ pub(crate) struct Rules {
 impl Rules {
     pub fn new(chunks: u32) -> (Self, Have, Arc<Semaphore>, mpsc::UnboundedReceiver<u32>) {
         let have = Have::new(Mutex::new(vec![false; chunks as usize]));
-        let room = Arc::new(Semaphore::new(UNCONFIRMED));
+        let room = Arc::new(Semaphore::new(UNCONFIRMED_BYTES));
         let (gots, heard) = mpsc::unbounded_channel();
         let rules = Self {
             have: have.clone(),
             ranges: 0,
             have_heard: false,
             any_got: false,
-            unconfirmed: BTreeSet::new(),
+            unconfirmed: BTreeMap::new(),
             room: room.clone(),
             gots,
             halfway: false,
@@ -167,11 +179,11 @@ impl Rules {
         (rules, have, room, heard)
     }
 
-    pub fn sent(&mut self, chunk: u32, last: bool) {
+    pub fn sent(&mut self, chunk: u32, total: usize, last: bool) {
         self.news = true;
         self.halfway = !last;
         if last {
-            self.unconfirmed.insert(chunk);
+            self.unconfirmed.insert(chunk, room_for(total));
         }
     }
 
@@ -191,15 +203,16 @@ impl Rules {
     pub fn hear(&mut self, message: Message) -> Result<(), Error> {
         match message {
             Message::Have(ranges) => self.hear_have(&ranges),
-            Message::Got(chunk) if self.unconfirmed.remove(&chunk) => {
+            Message::Got(chunk) => {
+                let room = self.unconfirmed.remove(&chunk);
+                let room = room.ok_or(Error::Violation("a got for a chunk that wasn't sent"))?;
                 self.any_got = true;
                 self.news = true;
-                self.room.add_permits(1);
+                self.room.add_permits(room as usize);
                 // Nobody has to listen.
                 let _ = self.gots.send(chunk);
                 Ok(())
             }
-            Message::Got(_) => Err(Error::Violation("a got for a chunk that wasn't sent")),
             Message::End => Err(Error::Ended),
             Message::Part { .. } => Err(Error::Violation("a chunk, though it only receives")),
         }
@@ -268,12 +281,12 @@ mod tests {
     #[test]
     fn only_a_chunk_that_was_sent_can_be_confirmed_and_only_once() {
         let (mut rules, _, room, mut gots) = Rules::new(4);
-        room.try_acquire().unwrap().forget();
+        room.try_acquire_many(room_for(9 << 20)).unwrap().forget();
         assert!(refused(rules.hear(Message::Got(1))));
-        rules.sent(1, true);
+        rules.sent(1, 9 << 20, true);
         rules.hear(Message::Got(1)).unwrap();
         assert_eq!(gots.try_recv(), Ok(1));
-        assert_eq!(room.available_permits(), UNCONFIRMED);
+        assert_eq!(room.available_permits(), UNCONFIRMED_BYTES);
         assert!(refused(rules.hear(Message::Got(1))));
         assert!(refused(rules.hear(Message::Have(vec![]))));
         let part = Message::Part {
@@ -308,19 +321,19 @@ mod tests {
         let at = |seconds| start + std::time::Duration::from_secs(seconds);
         assert_eq!(rules.quiet_since(at(100), 0), None, "nothing was sent");
         // A chunk goes out slowly, since the app holds back its parts.
-        rules.sent(0, false);
+        rules.sent(0, 9, false);
         assert_eq!(rules.quiet_since(at(200), 500), Some(at(200)));
         assert_eq!(rules.quiet_since(at(210), 500), Some(at(200)), "it's stuck");
         assert_eq!(rules.quiet_since(at(220), 400), Some(at(220)), "some left");
         assert_eq!(rules.quiet_since(at(300), 0), None, "all left");
-        rules.sent(0, true);
+        rules.sent(0, 9, true);
         assert_eq!(rules.quiet_since(at(400), 0), Some(at(400)));
         assert_eq!(rules.quiet_since(at(410), 0), Some(at(400)), "no got");
         // The app holds back the next one, halfway.
-        rules.sent(1, false);
+        rules.sent(1, 9, false);
         assert_eq!(rules.quiet_since(at(500), 0), None);
         assert_eq!(rules.quiet_since(at(600), 0), None);
-        rules.sent(1, true);
+        rules.sent(1, 9, true);
         assert_eq!(rules.quiet_since(at(700), 0), Some(at(700)));
         rules.hear(Message::Got(1)).unwrap();
         assert_eq!(rules.quiet_since(at(720), 0), Some(at(720)), "one came");

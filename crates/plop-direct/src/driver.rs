@@ -230,6 +230,23 @@ pub(crate) fn offer(
     Ok((opening, handles.signals))
 }
 
+/// Returns the session description of a sender's offer.
+pub(crate) fn check_offer<'a>(
+    attempt: &Attempt,
+    sender: &PublicKey,
+    offer: &'a Signal,
+) -> Result<&'a str, Error> {
+    let (SignalKind::Offer, Value::String(sdp), Some(sig)) = (offer.kind, &offer.data, &offer.sig)
+    else {
+        return Err(Error::Refused(plop_protocol::Error::Signature));
+    };
+    if offer.session != attempt.session {
+        return Err(Error::Refused(plop_protocol::Error::Signature));
+    }
+    verify_offer(attempt, sender, sdp, sig).map_err(Error::Refused)?;
+    Ok(sdp)
+}
+
 pub(crate) fn answer(
     settings: Settings<'_>,
     attempt: Attempt,
@@ -242,16 +259,7 @@ pub(crate) fn answer(
     if destination.device_id() != attempt.destination {
         return Err(Error::Refused(plop_protocol::Error::WrongDevice));
     }
-    let unsigned = Error::Refused(plop_protocol::Error::Signature);
-    let (SignalKind::Offer, Value::String(offer_sdp), Some(sig)) =
-        (offer.kind, &offer.data, &offer.sig)
-    else {
-        return Err(unsigned);
-    };
-    if offer.session != attempt.session {
-        return Err(unsigned);
-    }
-    verify_offer(&attempt, sender, offer_sdp, sig).map_err(Error::Refused)?;
+    let offer_sdp = check_offer(&attempt, sender, offer)?;
 
     // The offer is the sender's from here on.
     if !first_use(&attempt.session) {
@@ -455,12 +463,7 @@ impl Driver {
         self.state.send_replace(State::Over(why));
         self.commands.close();
         if !opened {
-            self.signal(Signal {
-                session: self.session,
-                kind: SignalKind::End,
-                data: Value::Null,
-                sig: None,
-            });
+            self.signal(Signal::end(self.session));
         }
         // Tells the other side at once, which would otherwise wait for a sign of life.
         if let Err(e) = self.peer.close() {
@@ -602,12 +605,13 @@ impl Driver {
             (
                 Command::Part {
                     chunk,
+                    total,
                     last,
                     message,
                 },
                 Side::Sender { rules, .. },
             ) => {
-                rules.sent(chunk, last);
+                rules.sent(chunk, total, last);
                 self.say(message)
             }
             (Command::Got(chunk), Side::Destination { rules, .. }) => {
@@ -822,6 +826,8 @@ impl Driver {
                 }
                 Ok(())
             }
+            // The other device answers a good offer this way if it wants no connection now.
+            SignalKind::End if !self.described => Err(Error::Declined),
             SignalKind::End => Err(Error::NotOpened),
             // The offer was taken when the connection began.
             SignalKind::Offer => Ok(()),

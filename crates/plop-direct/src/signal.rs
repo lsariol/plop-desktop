@@ -25,6 +25,18 @@ pub struct Signal {
     pub sig: Option<Signature>,
 }
 
+impl Signal {
+    /// Ends an attempt that isn't open, or declines a connection.
+    pub fn end(session: Id) -> Self {
+        Self {
+            session,
+            kind: SignalKind::End,
+            data: Value::Null,
+            sig: None,
+        }
+    }
+}
+
 /// Session descriptions and candidates have a device's addresses, which don't belong in a log.
 impl fmt::Debug for Signal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
