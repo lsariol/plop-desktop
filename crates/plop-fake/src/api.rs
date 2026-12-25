@@ -46,6 +46,7 @@ pub(crate) fn router(fake: Arc<Fake>) -> Router {
         .route("/devices/self", delete(delete_self))
         .route("/devices/{id}", patch(change_device))
         .route("/devices/self/keys", put(put_keys))
+        .route("/devices/self/capabilities", put(put_capabilities))
         .route("/devices/statements", post(post_statements))
         .route("/pairings", post(create_pairing))
         .route("/pairings/{id}", delete(cancel_pairing))
@@ -55,7 +56,7 @@ pub(crate) fn router(fake: Arc<Fake>) -> Router {
         )
         .route("/tags", get(tags).post(change_tags))
         .route("/transfers", get(transfers).post(create_transfer))
-        .route("/transfers/{id}", get(transfer))
+        .route("/transfers/{id}", get(transfer).patch(set_route))
         .route("/transfers/{id}/chunks", get(chunks))
         .route("/transfers/{id}/chunks/{n}", get(get_chunk).put(put_chunk))
         .route("/transfers/{id}/received", post(received))
@@ -377,14 +378,17 @@ async fn change_password(
 
 async fn server(Shared(fake): Shared<Arc<Fake>>) -> Json<Value> {
     let state = fake.state();
-    let mut features = vec!["direct"];
+    let mut features = vec![];
+    if !state.has_no_direct {
+        features.push("direct");
+    }
     if !state.is_older {
         features.extend(["push", "keep_received"]);
     }
     if !state.has_no_tags {
         features.push("tags");
     }
-    Json(json!({ "protocol": 1, "features": features }))
+    Json(json!({ "protocol": 1, "features": features, "stun": state.stun }))
 }
 
 async fn account(Shared(fake): Shared<Arc<Fake>>, who: Trusted) -> Answer {
@@ -660,6 +664,21 @@ async fn put_keys(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn put_capabilities(
+    Shared(fake): Shared<Arc<Fake>>,
+    who: Trusted,
+    Json(capabilities): Json<Value>,
+) -> Answer {
+    if !capabilities.is_object() {
+        return refuse(400, "invalid_request");
+    }
+    let mut state = fake.state();
+    let device = state.account(&who.account).devices.get_mut(&who.device);
+    device.expect("it's asking").capabilities = capabilities;
+    state.tell_trusted(&who.account, &json!({"type": "devices"}));
+    Ok(Json(state.describe_device(&who.account, &who.device)))
+}
+
 #[derive(Deserialize)]
 struct Statements {
     statements: Vec<Statement>,
@@ -834,6 +853,26 @@ async fn create_transfer(
 async fn transfer(Shared(fake): Shared<Arc<Fake>>, who: Trusted, Path(id): Path<String>) -> Answer {
     let mut state = fake.state();
     let found = state.transfer(&who.device, &read_id(&id)?)?;
+    Ok(Json(found.describe(&who.device)))
+}
+
+#[derive(Deserialize)]
+struct Taken {
+    route: Value,
+}
+
+async fn set_route(
+    Shared(fake): Shared<Arc<Fake>>,
+    who: Trusted,
+    Path(id): Path<String>,
+    Json(taken): Json<Taken>,
+) -> Answer {
+    let mut state = fake.state();
+    let found = state.transfer(&who.device, &read_id(&id)?)?;
+    if found.sender != who.device || !taken.route.is_object() {
+        return refuse(400, "invalid_request");
+    }
+    found.route = Some(taken.route);
     Ok(Json(found.describe(&who.device)))
 }
 
@@ -1057,6 +1096,10 @@ async fn talk(fake: Arc<Fake>, who: Registered, mut socket: WebSocket) {
                 Some(Tell::Cut) | None => break,
             },
             heard = socket.recv() => match heard {
+                Some(Ok(Message::Text(message))) => {
+                    fake.pass_on(&who.device, &message);
+                    continue;
+                }
                 Some(Ok(_)) => continue,
                 _ => break,
             },

@@ -120,6 +120,8 @@ pub(crate) struct Transfer {
     pub result: Option<Outcome>,
     pub receipt: Option<Signature>,
     pub trailer: Option<Bytes>,
+    /// Which way its bytes went, as the sender says.
+    pub route: Option<Value>,
     /// What it takes of the account's room.
     pub reserved: u64,
     pub stored: BTreeMap<u64, Arc<Stored>>,
@@ -141,6 +143,17 @@ pub struct NewTransfer {
     pub bytes: u64,
     #[serde(default)]
     pub direct: bool,
+}
+
+/// What two devices tell each other about a direct connection.
+#[derive(Deserialize)]
+pub(crate) struct Signal {
+    pub to: Id,
+    pub from: Option<Id>,
+    pub transfer_id: Id,
+    #[serde(rename = "session")]
+    _session: Id,
+    pub kind: String,
 }
 
 /// What an event connection is told to do.
@@ -232,6 +245,10 @@ pub(crate) struct State {
     /// Answers as a server did before there were default destinations, waking and kept Inboxes.
     pub is_older: bool,
     pub has_no_tags: bool,
+    /// Knows nothing of direct connections.
+    pub has_no_direct: bool,
+    /// The servers that tell a device its own address.
+    pub stun: Vec<String>,
 }
 
 impl Transfer {
@@ -267,7 +284,7 @@ impl Transfer {
             "stored": self.stored.len(),
             "received": self.received.len(),
             "direct": self.new.direct,
-            "route": null,
+            "route": self.route,
             "created_at": self.created_at,
             "ready_at": self.ready_at,
             "expires_at": self.expires_at,
@@ -288,6 +305,20 @@ impl State {
         if let Some((_, socket)) = self.sockets.get(device) {
             let _ = socket.send(Tell::Event(event));
         }
+    }
+
+    /// Whether a signal is between the two ends of an unfinished transfer.
+    pub fn passes_on(&mut self, signal: &Signal, from: &Id) -> bool {
+        let Ok(transfer) = self.transfer(from, &signal.transfer_id) else {
+            return false;
+        };
+        let ends = [transfer.sender, transfer.new.destination_id];
+        let kinds = ["offer", "answer", "candidate", "end"];
+        !transfer.is_final()
+            && signal.to != *from
+            && ends.contains(&signal.to)
+            && signal.from.is_none_or(|said| said == *from)
+            && kinds.contains(&signal.kind.as_str())
     }
 
     /// Changes the tags, and tells every device if that did something.
@@ -521,6 +552,7 @@ impl State {
             result: None,
             receipt: None,
             trailer: None,
+            route: None,
             reserved,
             stored: BTreeMap::new(),
             received: BTreeSet::new(),

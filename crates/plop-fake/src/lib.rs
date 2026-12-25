@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
-use state::{Device, State, Stored, Tell};
+use state::{Device, Signal, State, Stored, Tell};
 pub use state::{DeviceState, NewTransfer, Policy};
 pub use tags::Tag;
 
@@ -46,6 +46,7 @@ pub enum Verdict {
 type Judge = Box<dyn FnMut(&str) -> Verdict + Send>;
 type AlterChunk = Box<dyn FnMut(u64, Vec<u8>) -> Vec<u8> + Send>;
 type AlterAnswer = Box<dyn FnMut(&mut Value) + Send>;
+type JudgeSignal = Box<dyn FnMut(&mut Value) -> bool + Send>;
 
 /// The running server. It stops when dropped.
 pub struct FakeServer {
@@ -61,6 +62,8 @@ pub(crate) struct Fake {
     alter_chunk: Mutex<Option<AlterChunk>>,
     alter_devices: Mutex<Option<AlterAnswer>>,
     alter_steps: Mutex<Option<AlterAnswer>>,
+    signals: Mutex<Vec<Value>>,
+    judge_signal: Mutex<Option<JudgeSignal>>,
     silent: AtomicBool,
     uploads: AtomicUsize,
     number: AtomicU64,
@@ -85,6 +88,8 @@ impl FakeServer {
             alter_chunk: Mutex::default(),
             alter_devices: Mutex::default(),
             alter_steps: Mutex::default(),
+            signals: Mutex::default(),
+            judge_signal: Mutex::default(),
             silent: AtomicBool::new(false),
             uploads: AtomicUsize::new(0),
             number: AtomicU64::new(0),
@@ -125,6 +130,25 @@ impl FakeServer {
     /// Whether it keeps the accounts' tags, as servers do since protocol revision 3.
     pub fn keep_tags(&self, on: bool) {
         self.fake.state().has_no_tags = !on;
+    }
+
+    /// Whether it passes signals on for direct connections.
+    pub fn connect_devices(&self, on: bool) {
+        self.fake.state().has_no_direct = !on;
+    }
+
+    pub fn list_stun(&self, servers: &[&str]) {
+        self.fake.state().stun = servers.iter().map(|&s| s.to_owned()).collect();
+    }
+
+    /// Changes signals on their way, or drops those it answers false for.
+    pub fn judge_signals(&self, judge: impl FnMut(&mut Value) -> bool + Send + 'static) {
+        *self.fake.judge_signal.lock().unwrap() = Some(Box::new(judge));
+    }
+
+    /// Every signal that was passed on so far.
+    pub fn signals(&self) -> Vec<Value> {
+        self.fake.signals.lock().unwrap().clone()
     }
 
     /// Every tag of an account, also those that are gone, in the order of their last change.
@@ -455,6 +479,29 @@ impl Fake {
     fn alter_steps(&self, steps: &mut [Value]) {
         if let Some(alter) = self.alter_steps.lock().unwrap().as_mut() {
             steps.iter_mut().for_each(alter);
+        }
+    }
+
+    /// Passes a signal on to the other end of the transfer it's about.
+    fn pass_on(&self, from: &Id, message: &str) {
+        let Ok(mut signal) = serde_json::from_str::<Value>(message) else {
+            return;
+        };
+        if signal["type"] != "signal" {
+            return;
+        }
+        let Ok(read) = serde_json::from_value::<Signal>(signal.clone()) else {
+            return;
+        };
+        let mut state = self.state();
+        if state.has_no_direct || !state.passes_on(&read, from) {
+            return;
+        }
+        signal["from"] = json!(from);
+        let mut judge = self.judge_signal.lock().unwrap();
+        if judge.as_mut().is_none_or(|judge| judge(&mut signal)) {
+            self.signals.lock().unwrap().push(signal.clone());
+            state.tell(&read.to, signal);
         }
     }
 
