@@ -229,11 +229,12 @@ impl Session {
         true
     }
 
-    pub fn stop(&self) {
-        for task in lock(&self.tasks).drain(..) {
-            task.abort();
-        }
-        self.transfers.stop_all();
+    /// Stops every task, and returns them: one that's in the middle of something still ends that.
+    pub fn stop(&self) -> Vec<JoinHandle<()>> {
+        let mut tasks = std::mem::take(&mut *lock(&self.tasks));
+        tasks.iter().for_each(JoinHandle::abort);
+        tasks.extend(self.transfers.stop_all());
+        tasks
     }
 }
 
@@ -453,7 +454,7 @@ pub(crate) async fn join_by_link(
     {
         // The other device isn't the one whose code was scanned, or the code was used up.
         let _ = session.api.delete_self().await;
-        end(core, None)?;
+        end(core, None).await?;
         return Err(error);
     }
     Ok(())
@@ -617,7 +618,7 @@ pub(crate) async fn sign_out(core: &Arc<Core>) -> Result<()> {
     if !matches!(told, Ok(Ok(()))) {
         tracing::warn!("the server wasn't told about signing out");
     }
-    end(core, None)
+    end(core, None).await
 }
 
 /// The devices that would lose touch with another one if this one left.
@@ -647,9 +648,9 @@ pub(crate) async fn leave(core: &Arc<Core>) -> Result<()> {
         session.api.post_statements(&[revocation], false).await?;
     }
     session.api.delete_self().await?;
-    core.end_session();
+    core.end_session().await;
     forget_keys(core)?;
-    end(core, None)
+    end(core, None).await
 }
 
 /// Ends the session from one of its own tasks.
@@ -666,20 +667,20 @@ pub(crate) fn end_later(core: &Arc<Core>, session: &Arc<Session>, why: SignedOut
             let told = session.api.post_step(&session.me, &Step::Reject);
             let _ = tokio::time::timeout(Duration::from_secs(5), told).await;
         }
-        if let Err(error) = end(&core, Some(why)) {
+        if let Err(error) = end(&core, Some(why)).await {
             tracing::error!(err = %error.for_log(), "couldn't clean up after signing out");
         }
     });
 }
 
-fn end(core: &Arc<Core>, why: Option<SignedOut>) -> Result<()> {
+async fn end(core: &Arc<Core>, why: Option<SignedOut>) -> Result<()> {
     let waiting = core.session().is_ok_and(|s| !s.is_trusted());
     let why = match why {
         // That's all a waiting device hears when it's turned away.
         Some(SignedOut::Expired) if waiting => Some(SignedOut::Removed),
         why => why,
     };
-    core.end_session();
+    core.end_session().await;
     core.vault.forget_sign_in()?;
     // A device nobody trusts has nothing to lose, and as a new one it can be compared again.
     if waiting || matches!(why, Some(SignedOut::Removed | SignedOut::KeysLost)) {
@@ -715,4 +716,43 @@ fn show_transfers(core: &Core) -> Result<()> {
         core.emit(Event::Transfer(Box::new(transfer)));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Options;
+    use crate::secrets::MemorySecrets;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nothing_is_written_for_an_account_once_it_is_forgotten() {
+        let folder = std::env::temp_dir().join(format!("plop-test-left-{:016x}", now()));
+        let secrets = Arc::new(MemorySecrets::default());
+        let core = Core::open(Options::new(folder.clone(), folder.clone(), secrets, "0")).unwrap();
+        let stored = StoredAccount {
+            server: "http://127.0.0.1:9".into(),
+            username: "someone".into(),
+            account: Id::random(),
+            device_name: "Desk".into(),
+            trusted: true,
+        };
+        let keys = core.vault.keys_or_new().unwrap();
+        let session = start_session(&core, stored, keys, Zeroizing::default()).unwrap();
+        let (started, has_started) = tokio::sync::oneshot::channel();
+        let late = core.clone();
+        // Like a task that has just heard the server's answer.
+        let writes = tokio::spawn(async move {
+            started.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            late.store.hear_tags(7, true, &[]).unwrap();
+        });
+        lock(&session.tasks).push(writes);
+        has_started.await.unwrap();
+
+        end(&core, Some(SignedOut::Removed)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(core.store.tags_revision().unwrap(), None);
+        drop((core, session));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

@@ -241,7 +241,9 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.tasks.iter().for_each(JoinHandle::abort);
-        self.core.end_session();
+        if let Some(session) = lock(&self.core.session).take() {
+            session.stop();
+        }
     }
 }
 
@@ -458,7 +460,7 @@ struct View {
 }
 
 impl Core {
-    fn open(options: Options) -> Result<Arc<Self>> {
+    pub fn open(options: Options) -> Result<Arc<Self>> {
         let store = Store::open(&options.data_folder.join(DATABASE), options.free_space)?;
         let receive_folder = store.setting(RECEIVE_FOLDER)?;
         let partials = match store.setting(PARTIALS)? {
@@ -761,10 +763,13 @@ impl Core {
         *lock(&self.session) = Some(session);
     }
 
-    /// Stops everything that uses the sign-in. Transfers stay recorded and can go on later.
-    pub fn end_session(&self) {
-        if let Some(session) = lock(&self.session).take() {
-            session.stop();
+    /// Stops everything that uses the sign-in, and waits until it's gone, so nothing is written for
+    /// an account that's then forgotten. Transfers stay recorded and can go on later.
+    pub async fn end_session(&self) {
+        let session = lock(&self.session).take();
+        for task in session.map(|session| session.stop()).unwrap_or_default() {
+            // It was stopped, so how it ended says nothing.
+            let _ = task.await;
         }
     }
 }
