@@ -588,6 +588,28 @@ impl State {
         Ok(if stays { new.bytes } else { 0 })
     }
 
+    /// Sets the room aside for a direct transfer whose first chunk comes here after all.
+    pub fn reserve_late(&mut self, id: &Id) -> Result<(), Refusal> {
+        let late = |t: &&Transfer| t.new.id == *id && t.new.direct && t.reserved == 0;
+        let Some(found) = self.transfers.iter().find(late) else {
+            return Ok(());
+        };
+        let bytes = found.new.bytes;
+        let others = self.transfers.iter();
+        let others = others.filter(|t| t.account == found.account && !t.is_final());
+        let used: u64 = others.map(|t| t.reserved).sum();
+        if bytes > self.policy.pending_bytes {
+            return refuse(413, "too_large");
+        }
+        if used + bytes > self.policy.pending_bytes {
+            return refuse(429, "quota_full");
+        }
+        let mut all = self.transfers.iter_mut();
+        let found = all.find(|t| t.new.id == *id).expect("it was just there");
+        found.reserved = bytes;
+        Ok(())
+    }
+
     /// Ends what waited too long, as the server's cleanup does.
     pub fn expire_overdue(&mut self) {
         let now = Timestamp::now();

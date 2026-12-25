@@ -925,7 +925,10 @@ async fn put_chunk(
     if chunk >= found.new.chunks || who.device != found.sender {
         return refuse(400, "invalid_request");
     }
-    if !found.received.contains(&chunk) {
+    let is_new = !found.received.contains(&chunk) && !found.stored.contains_key(&chunk);
+    if is_new {
+        state.reserve_late(&id)?;
+        let found = state.transfer(&who.device, &id)?;
         found.stored.entry(chunk).or_insert(Arc::new(kept));
     }
     state.renew(&id);
