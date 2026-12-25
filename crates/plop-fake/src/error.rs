@@ -1,15 +1,17 @@
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// An error as the API answers it.
 #[derive(Clone, Debug)]
 pub(crate) struct Refusal {
     status: u16,
     code: String,
+    message: String,
     retry_after: Option<u64>,
-    keep_received: bool,
+    /// What else the error says.
+    more: Option<(&'static str, Value)>,
 }
 
 impl Refusal {
@@ -17,16 +19,31 @@ impl Refusal {
         Self {
             status,
             code: code.to_owned(),
+            message: format!("The fake server says {code}."),
             retry_after: None,
-            keep_received: false,
+            more: None,
         }
     }
 
     /// What a removed device is told, and whether to keep what it received.
     pub fn revoked(keep_received: bool) -> Self {
         Self {
-            keep_received,
+            more: keep_received.then(|| ("keep_received", true.into())),
             ..Self::new(403, "device_revoked")
+        }
+    }
+
+    pub fn missing_chunks(ranges: &[[u64; 2]]) -> Self {
+        Self {
+            more: Some(("missing", json!(ranges))),
+            ..Self::new(409, "missing_chunks")
+        }
+    }
+
+    pub fn cut_short() -> Self {
+        Self {
+            message: "The chunk's upload was cut short.".into(),
+            ..Self::new(400, "invalid_request")
         }
     }
 
@@ -43,10 +60,9 @@ pub(crate) fn refuse<T>(status: u16, code: &str) -> Result<T, Refusal> {
 impl IntoResponse for Refusal {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).expect("written in this crate");
-        let message = format!("The fake server says {}.", self.code);
-        let mut body = json!({"error": {"code": self.code, "message": message}});
-        if self.keep_received {
-            body["error"]["keep_received"] = true.into();
+        let mut body = json!({"error": {"code": self.code, "message": self.message}});
+        if let Some((name, value)) = self.more {
+            body["error"][name] = value;
         }
         let mut response = (status, Json(body)).into_response();
         if let Some(seconds) = self.retry_after {
