@@ -646,7 +646,7 @@ pub struct Transfer {
     pub seconds_left: Option<u64>,
     /// How much less went over the network because it was compressed.
     pub saved_bytes: u64,
-    /// How often a piece had to be moved again.
+    /// How often a piece had to be moved again because the network failed it.
     pub retries: u32,
     /// None before anything moved. A message alone never does.
     pub route: Option<TransferRoute>,

@@ -10,6 +10,7 @@ mod tags;
 mod upgrade_tests;
 
 use std::io;
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -59,6 +60,24 @@ pub(crate) struct Store {
     file: Option<PathBuf>,
     /// Something was forgotten that copies from before an upgrade still have.
     copies_must_go: AtomicBool,
+}
+
+/// Everything read through one of these is from the same moment, whatever changes meanwhile.
+struct Reading<'a>(MutexGuard<'a, Connection>);
+
+impl Deref for Reading<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        &self.0
+    }
+}
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        // Nothing was changed, so nothing is lost.
+        let _ = self.0.execute_batch("ROLLBACK");
+    }
 }
 
 /// A device as this one knows it.
@@ -251,9 +270,11 @@ impl Store {
         self.db.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn reader(&self) -> MutexGuard<'_, Connection> {
+    fn reader(&self) -> Result<Reading<'_>> {
         let reader = self.reader.as_ref().unwrap_or(&self.db);
-        reader.lock().unwrap_or_else(|e| e.into_inner())
+        let reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+        reader.execute_batch("BEGIN")?;
+        Ok(Reading(reader))
     }
 
     pub fn setting<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
