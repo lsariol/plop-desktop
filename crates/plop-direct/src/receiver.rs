@@ -9,7 +9,6 @@ use crate::message::Message;
 use crate::sender::Command;
 use crate::{Chunks, Error, Line, OVERHEAD, Range, UNCONFIRMED};
 
-
 /// A sealed chunk that's all there. Opening it proves whether it's right.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Chunk {
