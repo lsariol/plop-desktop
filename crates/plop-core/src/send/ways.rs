@@ -12,6 +12,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use super::{Sending, Source, Uploading};
+use crate::account;
 use crate::api::{Code, ServerState};
 use crate::carry::{Carrier, News};
 use crate::chunks::ChunkSet;
@@ -48,6 +49,8 @@ struct Ways<'a> {
     /// Those, and all that are on their way.
     taken: ChunkSet,
     choice: Choice,
+    /// The server can't keep that much, so it's given nothing.
+    only_directly: bool,
     to_server: Moving<(u64, Arc<Carried>)>,
     uploads: BTreeMap<u64, Upload>,
     /// Why the server takes none for now. The direct way still may.
@@ -80,6 +83,9 @@ impl Sending<'_> {
     ) -> Result<(), Stop> {
         let mut ways = Ways::new(self, source, there, &live.meter);
         ways.looks = hint.borrow().looks;
+        if self.only_goes_directly() {
+            ways.leave_server_out();
+        }
         let mut ticks = Live::ticks();
         ways.try_direct();
         while !ways.there.is_full() {
@@ -90,7 +96,7 @@ impl Sending<'_> {
             let has_more = ways.next_direct().is_some();
             tokio::select! {
                 uploaded = ways.to_server.next(&live.meter), if !ways.to_server.is_empty() => {
-                    ways.uploaded(uploaded)?;
+                    ways.uploaded(uploaded).await?;
                 }
                 opened = opened(&mut ways.opening) => ways.opened(opened)?,
                 news = next(&mut ways.carrier, has_more) => ways.heed(news?),
@@ -152,6 +158,7 @@ impl<'a> Ways<'a> {
             taken: there.clone(),
             there,
             choice: Choice::new(),
+            only_directly: false,
             to_server: Moving::new(),
             uploads: BTreeMap::new(),
             refused: None,
@@ -242,7 +249,10 @@ impl<'a> Ways<'a> {
         if self.is_direct()
             || self.uploading.class == Class::Small
             || (self.refused.is_none() && server_is_better())
-            || session.direct.rests(&destination)
+            || session
+                .direct
+                .rests_until(&destination, self.only_directly)
+                .is_some()
             || !direct::may_connect(core, session, &destination, Direction::Outgoing)
         {
             return;
@@ -282,6 +292,8 @@ impl<'a> Ways<'a> {
             }
         };
         self.carrier = Some(carrier);
+        // It may have waited for this.
+        self.sending.core.set_trouble(&self.sending.id, None)?;
         (self.opened_at, self.given_at) = (Instant::now(), Instant::now());
         self.choice.direct_opened();
         let known: Vec<u64> = (0..has.total())
@@ -350,7 +362,7 @@ impl<'a> Ways<'a> {
         Ok(was_read)
     }
 
-    fn uploaded(
+    async fn uploaded(
         &mut self,
         uploaded: Option<Result<(u64, Arc<Carried>), Stop>>,
     ) -> Result<(), Stop> {
@@ -360,7 +372,7 @@ impl<'a> Ways<'a> {
                 self.arrived(chunk, &carried);
             }
             Some(Err(Stop::Error(error))) if error.is(Code::TooLarge) => {
-                self.too_large_for_server()?;
+                self.too_large_for_server().await?;
             }
             Some(Err(stop)) if stop.is_about_server() => self.refuse(stop),
             Some(Err(stop)) => return Err(stop),
@@ -386,23 +398,20 @@ impl<'a> Ways<'a> {
         self.try_direct();
     }
 
-    /// It's more than the account can ever keep on the server, so it goes directly or not at all.
-    fn too_large_for_server(&mut self) -> Result<(), Stop> {
-        self.refuse(Stop::Wait(Trouble::QuotaFull, None));
-        let Sending {
-            core,
-            session,
-            destination,
-            ..
-        } = self.sending;
-        // If some of it went, the rest may too.
-        let has_hope = self.is_direct()
-            || self.meter.tally().direct_bytes > 0
-            || direct::has_hope(core, session, destination);
-        match has_hope {
-            true => Ok(()),
-            false => Err(Stop::Failed("too_large")),
+    /// The account may keep less on the server than this device knew. If that's so, it goes directly
+    /// or not at all.
+    async fn too_large_for_server(&mut self) -> Result<(), Stop> {
+        account::refresh(self.sending.core, self.sending.session).await?;
+        if !self.sending.only_goes_directly() {
+            return Err(Stop::Failed("too_large"));
         }
+        self.leave_server_out();
+        Ok(())
+    }
+
+    fn leave_server_out(&mut self) {
+        self.only_directly = true;
+        self.refuse(Stop::Wait(Trouble::NoDirect, None));
     }
 
     fn heed(&mut self, news: News) {
@@ -486,7 +495,7 @@ impl<'a> Ways<'a> {
     }
 
     fn ask_server_again(&mut self) {
-        if Instant::now() >= self.ask_server_at {
+        if !self.only_directly && Instant::now() >= self.ask_server_at {
             self.refused = None;
             self.choice.server_is_back();
         }

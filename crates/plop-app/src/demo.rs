@@ -266,6 +266,11 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
                 .files
                 .push(attached("holiday, all of it.mov", 9_700_000_000));
         }
+        "send-direct" | "quick-direct" => {
+            page = Open::Send;
+            draft = written();
+            draft.files = vec![attached("holiday, all of it.mov", 9_700_000_000)];
+        }
         "send-gone" | "quick-gone" => {
             page = Open::Send;
             draft = written();
@@ -344,6 +349,18 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             page = Open::Sent;
             redirected_offline(&mut s);
             wanted = Some((Direction::Outgoing, id(62)));
+        }
+        "sent-direct" | "details-direct" | "details-direct-off" => {
+            page = Open::Sent;
+            s.transfers = on_the_way();
+            let waiting = s.transfers.iter_mut().find(|t| t.id == id(64)).unwrap();
+            waiting.trouble = Some(Trouble::NoDirect);
+            waiting.total_bytes = 9_700_000_000;
+            waiting.files[0].size = 9_700_000_000;
+            s.settings.direct = scene != "details-direct-off";
+            if scene != "sent-direct" {
+                wanted = Some((Direction::Outgoing, id(64)));
+            }
         }
         "details-paused" | "details-waiting" | "details-transfer" => {
             page = Open::Sent;
@@ -861,6 +878,7 @@ fn device(number: u8, name: &str, kind: &str, platform: &str) -> Device {
         push: number == TABLET,
         can_receive: true,
         max_file_bytes: None,
+        direct: true,
         keys_refused: false,
         approved_by: match number {
             THIS => vec![],
@@ -1215,7 +1233,11 @@ fn not_delivered() -> Vec<Transfer> {
     let mut removed = ended(35, TransferState::Failed, Some("destination_revoked"));
     removed.peer = id(77);
     removed.peer_name = "Old phone".into();
+    let mut unreached = ended(36, TransferState::Failed, Some("no_direct"));
+    unreached.total_bytes = 9_700_000_000;
+    unreached.files[0].size = 9_700_000_000;
     vec![
+        unreached,
         ended(31, TransferState::Failed, Some("file_changed")),
         ended(32, TransferState::Expired, None),
         ended(33, TransferState::Canceled, None),
@@ -1332,6 +1354,8 @@ fn ready() -> Snapshot {
         sending: Sending {
             has_defaults: true,
             can_keep_received: true,
+            most_bytes: Some(1000 << 20),
+            most_directly: Some(10 << 30),
             default_destination: Some(id(PHONE)),
             ..Sending::default()
         },

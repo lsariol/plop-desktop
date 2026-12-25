@@ -35,7 +35,9 @@ use crate::routes::Way;
 use crate::store::{Addressed, KnownDevice, NewTransfer, Outgoing, Replacing, StoredTransfer, now};
 use crate::tags;
 use crate::transfers::{Hint, Redirected, Stop, Transfers};
-use crate::view::{Direction, Notice, Stage, TransferState, Trouble, sealed_size};
+use crate::view::{
+    Direction, Notice, Passage, Stage, TransferState, Trouble, allowance, sealed_size,
+};
 
 /// How often one transfer is started before it's given up. Whatever keeps it from finishing would
 /// otherwise make it upload the same bytes forever.
@@ -58,8 +60,7 @@ pub(crate) fn prepare(
     files: Vec<PathBuf>,
 ) -> Result<Id> {
     let destination = destination(session, &to)?;
-    let sending = core.sending();
-    if sending.needs_online {
+    if core.sending().needs_online {
         check_reachable(core, session, &destination)?;
     }
     let mut paths = Vec::with_capacity(files.len());
@@ -79,12 +80,10 @@ pub(crate) fn prepare(
         chunk_size: DEFAULT_CHUNK_SIZE,
         files: entries,
     };
-    if let Some(most) = sending.most_bytes
-        && !sending.takes(manifest.files.iter().map(|f| f.size))
-    {
+    if let Passage::TooLarge(most) = passage(core, session, &destination, &manifest) {
         return Err(Error::refused(format!(
             "That's too much for one send: your account allows {}. Send it in parts.",
-            megabytes(most)
+            allowance(most)
         )));
     }
     let id = Id::random();
@@ -100,6 +99,19 @@ pub(crate) fn prepare(
         outgoing: Some((&sealed, &paths)),
     })?;
     Ok(id)
+}
+
+/// How a transfer can get to a device, as things are now.
+fn passage(
+    core: &Core,
+    session: &Session,
+    destination: &KnownDevice,
+    manifest: &Manifest,
+) -> Passage {
+    let directly = destination.capabilities.direct
+        && direct::may_go_on(core, session, &destination.id, Direction::Outgoing);
+    let sizes = manifest.files.iter().map(|file| file.size);
+    core.sending().passage(sizes, directly)
 }
 
 /// The destination, if it may be sent anything.
@@ -138,13 +150,6 @@ fn check_reachable(core: &Core, session: &Session, destination: &KnownDevice) ->
         )));
     }
     Ok(())
-}
-
-fn megabytes(bytes: u64) -> String {
-    match bytes >> 20 {
-        megabytes if megabytes < 10 << 10 => format!("{megabytes} MB"),
-        megabytes => format!("{} GB", megabytes >> 10),
-    }
 }
 
 /// Whether a file may be read, found out by opening it once. One that another program has open
@@ -231,6 +236,13 @@ pub(crate) fn check_redirect(
     };
     let sealer = Sealer::new(known.view.id, &sealed.key);
     let manifest = Manifest::open(&sealer, &sealed.sealed_manifest)?;
+    if let Passage::TooLarge(most) = passage(core, session, &destination, &manifest) {
+        return Err(Error::refused(format!(
+            "That's too much for {}: your account allows {} on the way there.",
+            destination.name,
+            allowance(most)
+        )));
+    }
     for (path, before) in paths(known).iter().zip(&manifest.files) {
         let now = describe(path)?;
         check_size(&destination, &now)?;
@@ -353,6 +365,75 @@ pub(crate) type Confirmed = Mutex<BTreeSet<u64>>;
 
 impl Sending<'_> {
     async fn send(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
+        // From before the try on, so that no chance is missed.
+        let (looks, chances) = (hint.borrow().looks, self.session.direct.chances());
+        match self.try_to_send(hint).await {
+            Err(Stop::Wait(Trouble::NoDirect, _)) => {
+                self.wait_for_direct(hint, looks, chances).await
+            }
+            sent => sent,
+        }
+    }
+
+    /// Whether it's more than the server can keep.
+    fn only_goes_directly(&self) -> bool {
+        let sizes = self.known.view.files.iter().map(|file| file.size);
+        self.core.sending().passage(sizes, true) == Passage::OnlyDirect
+    }
+
+    /// Waits until a connection to the destination is worth another try, for as long as something may
+    /// wait on the server.
+    async fn wait_for_direct(
+        &self,
+        hint: &mut watch::Receiver<Hint>,
+        looks: u32,
+        mut chances: watch::Receiver<()>,
+    ) -> Result<(), Stop> {
+        let Sending { core, session, .. } = *self;
+        let begun_at = core.store.begun_at(&self.id)?;
+        core.set_trouble(&self.id, Some(&Trouble::NoDirect))?;
+        core.end_progress(&self.id);
+        loop {
+            let news = *hint.borrow_and_update();
+            if news.looks != looks || news.state.is_some_and(ServerState::is_final) {
+                return Err(Stop::Asked);
+            }
+            self.check_destination()?;
+            if !direct::takes_direct(session, &self.destination) {
+                return Err(Stop::Failed("direct_off"));
+            }
+            let waited = now().saturating_sub(begun_at).max(0).cast_unsigned();
+            let left = core
+                .sending()
+                .waits_for
+                .map(|most| most.saturating_sub(waited));
+            if left == Some(0) {
+                return Err(Stop::Failed("no_direct"));
+            }
+            let is_possible =
+                direct::may_connect(core, session, &self.destination, Direction::Outgoing);
+            let next_try = async {
+                if !is_possible {
+                    std::future::pending::<()>().await;
+                }
+                if let Some(until) = session.direct.rests_until(&self.destination, true) {
+                    tokio::time::sleep_until(until).await;
+                }
+                // Another transfer may have the only connection.
+                let _ = core.traffic.direct_up.acquire().await;
+            };
+            // Now and then the clock is looked at, which goes on while the computer sleeps.
+            let left = Duration::from_secs(left.unwrap_or(u64::MAX)).min(SELDOM);
+            tokio::select! {
+                () = next_try => return Err(Stop::Asked),
+                news = hint.changed() => news.map_err(|_| Stop::Changed)?,
+                _ = chances.changed() => {}
+                () = tokio::time::sleep(left) => {}
+            }
+        }
+    }
+
+    async fn try_to_send(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
         self.check_destination()?;
         let sealed = self.core.store.outgoing(&self.id)?;
         let sealed = sealed.ok_or(Stop::Failed("signed_out"))?;
@@ -386,7 +467,9 @@ impl Sending<'_> {
         if record.state.is_final() {
             return self.conclude(&record);
         }
-        self.core.set_trouble(&self.id, None)?;
+        if !self.only_goes_directly() {
+            self.core.set_trouble(&self.id, None)?;
+        }
 
         if record.state == ServerState::Open {
             self.upload(&source, hint).await?;
@@ -412,9 +495,10 @@ impl Sending<'_> {
         let (core, session) = (self.core, self.session);
         let is_large = Class::of(self.known.view.total_bytes) == Class::Large;
         // One that ran out of time waiting for room on the server waits for the room first.
-        let may_be_direct = is_large
-            && core.store.starts(&self.id)? <= 1
-            && direct::has_hope(core, session, &self.destination);
+        let may_be_direct = self.only_goes_directly()
+            || is_large
+                && core.store.starts(&self.id)? <= 1
+                && direct::has_hope(core, session, &self.destination);
         let direct = core.store.tell_direct(&self.id, may_be_direct)?;
         let new = ServerTransfer {
             id: self.id,
@@ -456,7 +540,7 @@ impl Sending<'_> {
     /// one's place. A file that can't be read is waited for first, since the new one would end the
     /// same way.
     async fn start_over(&self, source: &Arc<Source>) -> Result<(), Stop> {
-        if self.core.store.starts(&self.id)? >= MOST_STARTS {
+        if !self.only_goes_directly() && self.core.store.starts(&self.id)? >= MOST_STARTS {
             return self.end(TransferState::Expired, Some(NEVER_UPLOADED));
         }
         let total = source.manifest.chunks();

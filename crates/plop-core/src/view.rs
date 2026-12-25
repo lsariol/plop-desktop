@@ -35,6 +35,8 @@ use plop_protocol::{Id, SEAL_OVERHEAD};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+use crate::queue::Class;
+
 pub use library::*;
 
 /// Finished transfers of each direction kept in a snapshot. The database keeps them all.
@@ -532,6 +534,8 @@ pub struct Device {
     pub can_receive: bool,
     /// The largest file it can take, in bytes.
     pub max_file_bytes: Option<u64>,
+    /// It takes direct connections.
+    pub direct: bool,
     /// The server gave keys for it that contradict earlier ones, so nothing is sent to it.
     pub keys_refused: bool,
     pub approved_by: Vec<Id>,
@@ -553,8 +557,15 @@ impl Device {
 pub struct Sending {
     /// Nothing is kept for a device that's offline, so sending to one is refused.
     pub needs_online: bool,
-    /// The largest transfer the server takes, in bytes.
+    /// The largest transfer that can go through the server, in bytes.
     pub most_bytes: Option<u64>,
+    /// The largest one that can go straight from one device to the other. None if the server doesn't
+    /// connect them.
+    #[serde(default)]
+    pub most_directly: Option<u64>,
+    /// How long something may wait, in seconds. None is until it's delivered.
+    #[serde(default)]
+    pub waits_for: Option<u64>,
     /// Whether the server knows default destinations. Older ones don't.
     pub has_defaults: bool,
     /// Where the devices without a default of their own send to.
@@ -563,11 +574,41 @@ pub struct Sending {
     pub can_keep_received: bool,
 }
 
+/// How much something allows, in whole megabytes, as `1000 MB`, or in gigabytes from ten on.
+pub fn allowance(bytes: u64) -> String {
+    match bytes >> 20 {
+        megabytes if megabytes < 10 << 10 => format!("{megabytes} MB"),
+        megabytes => format!("{} GB", megabytes >> 10),
+    }
+}
+
+/// How files can get to a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Passage {
+    /// Through the server, and directly if that's possible.
+    Any,
+    /// The server can't keep that much, so they only go directly.
+    OnlyDirect,
+    /// They're too large for one transfer, which takes so many bytes.
+    TooLarge(u64),
+}
+
 impl Sending {
-    /// Whether the server takes files of these sizes in one transfer.
-    pub fn takes(&self, sizes: impl IntoIterator<Item = u64>) -> bool {
-        self.most_bytes
-            .is_none_or(|most| sealed_size(sizes) <= most)
+    /// How files of these sizes can go in one transfer. `directly` says whether the two devices allow
+    /// a connection.
+    pub fn passage(&self, sizes: impl IntoIterator<Item = u64>, directly: bool) -> Passage {
+        let sizes: Vec<u64> = sizes.into_iter().collect();
+        let bytes = sealed_size(sizes.iter().copied());
+        let total = sizes.iter().copied().fold(0, u64::saturating_add);
+        let is_small = Class::of(total) == Class::Small;
+        let most = self.most_bytes.unwrap_or(u64::MAX);
+        let most_directly = self.most_directly.filter(|_| directly).unwrap_or(0);
+        match () {
+            () if bytes <= most => Passage::Any,
+            () if is_small => Passage::TooLarge(most),
+            () if bytes > most_directly => Passage::TooLarge(most.max(most_directly)),
+            () => Passage::OnlyDirect,
+        }
     }
 }
 
@@ -608,6 +649,17 @@ pub struct Settings {
     pub limits: Limits,
     /// Whether transfers may go straight from one device to the other.
     pub direct: bool,
+}
+
+/// With a lower limit nothing goes directly: one piece could take longer than the other device waits
+/// for a sign of life.
+pub const LOWEST_DIRECT_LIMIT: u64 = 1_000_000;
+
+impl Settings {
+    /// Whether this device sends anything directly.
+    pub fn sends_directly(&self) -> bool {
+        self.direct && self.limits.up.is_none_or(|up| up >= LOWEST_DIRECT_LIMIT)
+    }
 }
 
 /// How fast all transfers together may go, in bytes a second. None is as fast as it can.
@@ -799,6 +851,8 @@ pub enum Trouble {
     ServerBusy,
     /// The account's storage on the server is full.
     QuotaFull,
+    /// It can only go directly, and there's no connection to the other device now.
+    NoDirect,
     DiskFull {
         /// Zero when only writing showed it.
         needed: u64,
@@ -834,6 +888,12 @@ pub enum Trouble {
 }
 
 impl Snapshot {
+    /// How files of these sizes can go to a device in one transfer, or to any if it isn't chosen yet.
+    pub fn passage(&self, sizes: impl IntoIterator<Item = u64>, to: Option<&Device>) -> Passage {
+        let directly = self.settings.sends_directly() && to.is_none_or(|device| device.direct);
+        self.sending.passage(sizes, directly)
+    }
+
     /// Brings the snapshot up to date with an event.
     pub fn apply(&mut self, event: &Event) {
         match event {
@@ -900,6 +960,34 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_server_cant_keep_may_go_directly() {
+        const MB: u64 = 1 << 20;
+        let server = Sending {
+            most_bytes: Some(4 * MB),
+            most_directly: Some(100 * MB),
+            ..Sending::default()
+        };
+        // The sizes are without what sealing adds.
+        for (sizes, directly, passage) in [
+            (&[MB, 2 * MB][..], false, Passage::Any),
+            (&[4 * MB], false, Passage::TooLarge(4 * MB)),
+            // Nothing this small ever goes directly.
+            (&[8 * MB], true, Passage::TooLarge(4 * MB)),
+            (&[8 * MB, 1], true, Passage::OnlyDirect),
+            (&[8 * MB, 1], false, Passage::TooLarge(4 * MB)),
+            (&[100 * MB], true, Passage::TooLarge(100 * MB)),
+        ] {
+            let found = server.passage(sizes.iter().copied(), directly);
+            assert_eq!(found, passage, "{sizes:?}");
+        }
+        let older = Sending {
+            most_directly: None,
+            ..server
+        };
+        assert_eq!(older.passage([20 * MB], true), Passage::TooLarge(4 * MB));
+    }
 
     fn transfer(state: TransferState) -> Transfer {
         Transfer {
@@ -1012,6 +1100,7 @@ mod tests {
             push: false,
             can_receive: true,
             max_file_bytes: None,
+            direct: false,
             keys_refused: false,
             approved_by: vec![],
             default_destination: None,

@@ -12,17 +12,15 @@ use plop_direct::{
 };
 use plop_protocol::{Attempt, Id, PublicKey};
 use serde::{Deserialize, Serialize};
-use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use crate::account::Session;
 use crate::engine::{Backoff, Core, Timing, blocking, lock};
 use crate::error::Result;
-use crate::view::Direction;
+use crate::view::{Direction, LOWEST_DIRECT_LIMIT};
 
-/// With a lower limit one chunk could take longer than the other device waits for a sign of life.
-const LOWEST_LIMIT: u64 = 1_000_000;
 /// Signals that came before their transfer's task asked for them are kept for so many transfers.
 /// Whoever sent an offer stops waiting for the answer about when it's too old here.
 const MOST_WAITING: usize = 16;
@@ -30,11 +28,13 @@ const MOST_CANDIDATES: usize = 32;
 /// After a connection couldn't be opened, or broke soon, the next try waits so many times longer
 /// than one to reach the server: up to ten minutes. Most likely it isn't possible at all.
 const PATIENCE: u32 = 10;
+/// Something that can't go any other way waits no longer than this for its next try.
+const LONGEST_REST: Duration = Duration::from_secs(120);
 /// One that lasted this long shows that it's possible.
 const LASTING: Duration = Duration::from_secs(60);
 /// How long the server is used after it turned out to be faster.
 const SLOW: Duration = Duration::from_secs(600);
-/// After so many failures in a row a transfer that can only go directly is given up.
+/// After so many failures in a row the server isn't told any more that a transfer may go directly.
 const TRIES: u32 = 3;
 
 /// A signal as it goes through the server.
@@ -50,6 +50,8 @@ pub(crate) struct Envelope {
 /// What a session knows of direct connections.
 pub(crate) struct Direct {
     state: Mutex<State>,
+    /// Changes when a connection may be possible that wasn't before, or the other way round.
+    chances: watch::Sender<()>,
     /// How long an attempt may take.
     open_within: Duration,
 }
@@ -69,6 +71,7 @@ struct State {
 
 struct Rest {
     tries: u32,
+    since: Instant,
     until: Instant,
     backoff: Backoff,
 }
@@ -116,8 +119,18 @@ impl Direct {
     pub fn new(open_within: Duration) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::default(),
+            chances: watch::Sender::default(),
             open_within,
         })
+    }
+
+    /// Hears when a connection may be possible that wasn't before, or the other way round.
+    pub fn chances(&self) -> watch::Receiver<()> {
+        self.chances.subscribe()
+    }
+
+    pub fn may_have_changed(&self) {
+        self.chances.send_replace(());
     }
 
     /// What to send to the server, for as long as an event connection lasts.
@@ -134,13 +147,19 @@ impl Direct {
     /// Records what the server said about direct connections.
     pub fn is_offered(&self, stun: Option<Vec<String>>) {
         lock(&self.state).stun = stun;
+        self.may_have_changed();
     }
 
-    /// Whether it failed so lately that it isn't tried again yet.
-    pub fn rests(&self, device: &Id) -> bool {
+    /// Until when a device isn't tried again, because it failed so lately. That's sooner for what can
+    /// `only` go directly.
+    pub fn rests_until(&self, device: &Id, only: bool) -> Option<Instant> {
         let state = lock(&self.state);
-        let rest = state.rests.get(device);
-        rest.is_some_and(|rest| rest.until > Instant::now())
+        let rest = state.rests.get(device)?;
+        let until = match only {
+            true => rest.until.min(rest.since + LONGEST_REST),
+            false => rest.until,
+        };
+        (until > Instant::now()).then_some(until)
     }
 
     /// Whether the server was faster lately.
@@ -166,11 +185,13 @@ impl Direct {
         let mut state = lock(&self.state);
         let rest = state.rests.entry(device).or_insert_with(|| Rest {
             tries: 0,
+            since: Instant::now(),
             until: Instant::now(),
             backoff: Backoff::new(timing),
         });
         rest.tries += tries;
-        rest.until = Instant::now() + rest.backoff.next() * PATIENCE;
+        rest.since = Instant::now();
+        rest.until = rest.since + rest.backoff.next() * PATIENCE;
     }
 
     /// The server was faster.
@@ -181,9 +202,12 @@ impl Direct {
 
     /// Lets a device be tried at once: it connected anew, perhaps from another network.
     pub fn try_again(&self, device: &Id) {
-        let mut state = lock(&self.state);
-        state.rests.remove(device);
-        state.slow.remove(device);
+        {
+            let mut state = lock(&self.state);
+            state.rests.remove(device);
+            state.slow.remove(device);
+        }
+        self.may_have_changed();
     }
 
     /// Takes in a signal from a trusted device.
@@ -397,7 +421,15 @@ pub(crate) fn may_go_on(core: &Core, session: &Session, other: &Id, way: Directi
         Direction::Outgoing => settings.limits.up,
         Direction::Incoming => settings.limits.down,
     };
-    settings.direct && limit.is_none_or(|limit| limit >= LOWEST_LIMIT) && session.trusts(other)
+    settings.direct
+        && limit.is_none_or(|limit| limit >= LOWEST_DIRECT_LIMIT)
+        && session.trusts(other)
+}
+
+/// Whether the other device takes direct connections, as far as this one knows.
+pub(crate) fn takes_direct(session: &Session, other: &Id) -> bool {
+    let device = session.device(other);
+    device.is_some_and(|device| device.capabilities.direct)
 }
 
 /// Whether a connection may be opened now: both are connected to the server, and everyone knows how.
@@ -408,7 +440,7 @@ pub(crate) fn may_connect(core: &Core, session: &Session, other: &Id, way: Direc
         && (way == Direction::Incoming || can_answer(session, other))
 }
 
-/// Whether there's hope for a connection to a device, at once or after a rest.
+/// Whether a device that's there now could be reached so far.
 pub(crate) fn has_hope(core: &Core, session: &Session, other: &Id) -> bool {
     let tries = {
         let state = lock(&session.direct.state);
@@ -593,6 +625,22 @@ mod tests {
             data,
             sig: None,
         }
+    }
+
+    #[test]
+    fn what_can_only_go_directly_rests_less() {
+        let direct = Direct::new(Duration::from_secs(5));
+        let device = Id::random();
+        let begun = Instant::now();
+        assert_eq!(direct.rests_until(&device, true), None);
+        for _ in 0..8 {
+            direct.failed(&Timing::default(), device, Duration::ZERO);
+        }
+        let rests = |only| direct.rests_until(&device, only).unwrap() - begun;
+        assert!(rests(false) >= Duration::from_secs(600));
+        assert!(rests(true) < Duration::from_secs(150));
+        direct.try_again(&device);
+        assert_eq!(direct.rests_until(&device, false), None);
     }
 
     struct Sender {

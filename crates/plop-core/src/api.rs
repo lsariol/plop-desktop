@@ -250,6 +250,8 @@ pub(crate) struct Policy {
     pub max_transfer_bytes: Option<u64>,
     /// The most that may wait on the server at once.
     pub pending_bytes: Option<u64>,
+    /// None is until it's delivered.
+    pub hold_seconds: Option<u64>,
 }
 
 impl Policy {
@@ -258,7 +260,7 @@ impl Policy {
         self.policy == "relay"
     }
 
-    /// The largest transfer the server takes. Unless it only passes things on, a whole one has to
+    /// The largest transfer that can go through the server. Unless it only passes things on, a whole one has to
     /// fit in what may wait there.
     pub fn most_bytes(&self) -> Option<u64> {
         let waiting = self.pending_bytes.filter(|_| !self.is_relay());

@@ -360,7 +360,7 @@ pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
     let _refreshing = session.refreshing_account.lock().await;
     let found = session.api.account().await?;
     let server = session.api.server().await?;
-    let has_tags = server.can("tags");
+    let (has_tags, has_direct) = (server.can("tags"), server.can("direct"));
     session.has_tags.store(has_tags, Ordering::Relaxed);
     if has_tags {
         session.work.tags();
@@ -368,6 +368,8 @@ pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
     let sending = Sending {
         needs_online: found.policy.is_relay(),
         most_bytes: found.policy.most_bytes(),
+        most_directly: has_direct.then_some(found.policy.max_transfer_bytes.unwrap_or(u64::MAX)),
+        waits_for: found.policy.hold_seconds,
         has_defaults: found.default_destination.is_some(),
         default_destination: found.default_destination.flatten(),
         can_keep_received: server.can("keep_received"),
@@ -375,7 +377,6 @@ pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
     core.store.set(SENDING, &sending)?;
     core.emit(Event::Sending(sending));
     check_password(core, session, &found)?;
-    let has_direct = server.can("direct");
     session.direct.is_offered(has_direct.then_some(server.stun));
     if has_direct && session.is_trusted() {
         tell_capabilities(core, session).await?;

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 
 use common::road::Road;
 use common::{Desk, Phone, join_by_link, noise, until};
-use plop_core::{Command, Event, Id, Snapshot, Stage, Transfer, TransferRoute, TransferState};
+use plop_core::{
+    Command, Event, Id, Snapshot, Stage, Transfer, TransferRoute, TransferState, Trouble,
+};
 use plop_fake::{FakeServer, Policy, Verdict};
 use serde_json::json;
 use tokio::sync::{Semaphore, SemaphorePermit};
@@ -132,6 +134,36 @@ impl Pair {
         self.one.until_transfer(&id, "some of it", some).await;
         self.two.until_transfer(&id, "some of it", some).await;
         id
+    }
+
+    /// Leaves room on the server for 10 MiB, so that anything larger can only go directly.
+    async fn keep_little(&self, policy: Policy) {
+        let pending_bytes = 10 * MIB as u64;
+        self.server.set_policy(Policy {
+            pending_bytes,
+            ..policy
+        });
+        let me = self.one.account().1;
+        self.server.tell(&me, json!({"type": "account"}));
+        let knows = |desk: &Desk| {
+            let sending = desk.snapshot().sending;
+            let waits_for = policy.hold_seconds.map(i64::cast_unsigned);
+            (sending.most_bytes, sending.waits_for) == (Some(pending_bytes), waits_for)
+        };
+        until(|| knows(&self.one)).await;
+    }
+
+    async fn until_the_other_is(&mut self, online: bool) {
+        let to = self.to;
+        let is_so = |s: &Snapshot| s.devices.iter().any(|d| d.id == to && d.online == online);
+        self.one.until("the other device", is_so).await;
+    }
+
+    /// The only transfer there is, however often it started over, once it waits for a connection.
+    async fn until_it_waits(&mut self) -> Transfer {
+        let waits = |s: &Snapshot| s.transfers[0].trouble == Some(Trouble::NoDirect);
+        self.one.until("waiting for a connection", waits).await;
+        self.one.snapshot().transfers.remove(0)
     }
 
     /// Lets everything through again, and checks that it arrives whole.
@@ -707,4 +739,119 @@ async fn a_destination_that_pauses_is_still_told_that_something_may_go_directly(
     let next = pair.send("b.bin", &noise(20 * MIB, 19)).await;
     until(|| pair.server.transfer(&next).is_some()).await;
     assert_eq!(pair.server.transfer(&next).unwrap()["direct"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_than_the_server_keeps_goes_once_both_devices_are_there() {
+    let mut pair = Pair::new().await;
+    pair.keep_little(Policy::queue()).await;
+    let content = noise(25 * MIB, 20);
+    let phone = Phone::new(&pair.server, &mut pair.one).await.id;
+    let file = pair.one.file("b.bin", &content);
+    let send = |to| Command::Send {
+        to,
+        text: None,
+        tags: vec![],
+        files: vec![file.clone()],
+    };
+    let refused = pair.one.engine().run(send(phone)).await.unwrap_err();
+    assert!(refused.message.contains("allows 10 MB"), "{refused}");
+
+    pair.two.stop();
+    pair.until_the_other_is(false).await;
+    let id = pair.send("a.bin", &content).await;
+    pair.until_it_waits().await;
+    let to_phone = Command::Redirect {
+        transfer: id,
+        to: phone,
+    };
+    let refused = pair.one.engine().run(to_phone).await.unwrap_err();
+    assert!(refused.message.contains("10 MB"), "{refused}");
+    // It asks for nothing while there's nobody.
+    let asked = |server: &FakeServer| {
+        let log = server.log();
+        log.iter().filter(|r| r.contains("transfers")).count()
+    };
+    let before = asked(&pair.server);
+    pair.road.until_still().await;
+    assert_eq!(asked(&pair.server), before, "{:?}", pair.server.log());
+
+    pair.two.start();
+    let (sent, _) = pair.arrives(&id, &content).await;
+    assert_eq!(sent.route, Some(TransferRoute::Direct));
+    assert_eq!(uploads(&pair.server), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_only_goes_directly_waits_while_the_other_device_wants_no_connection() {
+    let mut pair = Pair::new().await;
+    // The server gives it up again and again, more often than anything else is started over.
+    let impatient = Policy {
+        open_idle: Duration::from_millis(500),
+        ..Policy::queue()
+    };
+    pair.keep_little(impatient).await;
+    let limit = |down| Command::SetLimits { up: None, down };
+    pair.two.run(limit(Some(999_999))).await;
+    let content = noise(25 * MIB, 21);
+    pair.send("a.bin", &content).await;
+    let created = |server: &FakeServer| server.count("POST transfers");
+    until(|| created(&pair.server) > 8).await;
+    pair.keep_little(Policy::queue()).await;
+    pair.until_it_waits().await;
+    pair.two.run(limit(None)).await;
+    let is_over = |s: &Snapshot| s.transfers[0].state == TransferState::Delivered;
+    pair.one.until("its end", is_over).await;
+    let sent = pair.one.snapshot().transfers.remove(0);
+    assert_eq!(sent.route, Some(TransferRoute::Direct));
+    let got = pair.two.until_state(&sent.id, TransferState::Delivered);
+    assert!(content_of(&got.await) == content);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_only_goes_directly_waits_until_its_allowed_here_again() {
+    let mut pair = Pair::new().await;
+    pair.keep_little(Policy::queue()).await;
+    let content = noise(40 * MIB, 22);
+    pair.road.slow_after(10 * MIB as u64);
+    let id = pair.send("a.bin", &content).await;
+    let some = |t: &Transfer| t.done_bytes >= 2 * PIECE;
+    let moving = pair.one.until_transfer(&id, "some of it", some).await;
+    assert_eq!(moving.trouble, None);
+    pair.one.run(Command::SetDirect { on: false }).await;
+    let waiting = pair.until_it_waits().await;
+    assert_eq!(waiting.id, id);
+    pair.one.run(Command::SetDirect { on: true }).await;
+    let (sent, _) = pair.arrives(&id, &content).await;
+    assert_eq!(sent.route, Some(TransferRoute::Direct));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_only_goes_directly_fails_once_that_cant_happen_any_more() {
+    let mut pair = Pair::new().await;
+    let hold = |hold_seconds| Policy {
+        hold_seconds,
+        ..Policy::queue()
+    };
+    // Until it's delivered, however long that takes.
+    pair.keep_little(hold(None)).await;
+    pair.two.stop();
+    pair.until_the_other_is(false).await;
+    let content = noise(12 * MIB, 23);
+    let first = pair.send("a.bin", &content).await;
+    pair.until_it_waits().await;
+    pair.keep_little(hold(Some(1))).await;
+    pair.server.cut_events();
+    let failed = TransferState::Failed;
+    let ended = pair.one.until_state(&first, failed).await;
+    assert_eq!(ended.reason.as_deref(), Some("no_direct"));
+    until(|| pair.server.transfer(&first).unwrap()["state"] == "canceled").await;
+
+    pair.keep_little(hold(None)).await;
+    let second = pair.send("b.bin", &content).await;
+    pair.until_it_waits().await;
+    pair.two.start();
+    pair.two.run(Command::SetDirect { on: false }).await;
+    let ended = pair.one.until_state(&second, failed).await;
+    assert_eq!(ended.reason.as_deref(), Some("direct_off"));
 }

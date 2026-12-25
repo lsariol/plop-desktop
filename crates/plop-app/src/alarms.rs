@@ -140,6 +140,7 @@ fn obstacle(direction: Direction, trouble: &Trouble) -> Option<Kind> {
         Trouble::Offline
         | Trouble::ServerBusy
         | Trouble::QuotaFull
+        | Trouble::NoDirect
         | Trouble::UnverifiedReceipt => None,
     };
     match direction {
@@ -460,7 +461,12 @@ mod tests {
         let missing = || Some(Trouble::FileMissing { path: path.into() });
         let locked = || Some(Trouble::FileLocked { path: path.into() });
         // These solve themselves.
-        for trouble in [Trouble::Offline, Trouble::ServerBusy, Trouble::QuotaFull] {
+        for trouble in [
+            Trouble::Offline,
+            Trouble::ServerBusy,
+            Trouble::QuotaFull,
+            Trouble::NoDirect,
+        ] {
             assert_eq!(one.after(0, Some(trouble)), (vec![], vec![]));
         }
         assert_eq!(one.after(1, locked()), (vec![], vec![]));

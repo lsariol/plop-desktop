@@ -48,6 +48,7 @@ pub(crate) async fn refresh(core: &Arc<Core>, session: &Arc<Session>) -> Result<
     }
     session.is_called(core, my_name)?;
     recompute(core, session)?;
+    session.direct.may_have_changed();
     if my_key_no < session.identity().key_no() {
         // Replacing the key was interrupted before the server had it.
         let keys = session.identity().statement(&session.account);
@@ -176,6 +177,7 @@ pub(crate) fn show(core: &Core, session: &Session, known: &Known) {
             push: d.push,
             can_receive: d.capabilities.receive,
             max_file_bytes: d.capabilities.max_file_bytes,
+            direct: d.capabilities.direct,
             keys_refused: d.keys_refused,
             approved_by: approvers(&known.statements, &known.trust.trusted, &d.id),
             default_destination: d.default_destination,
