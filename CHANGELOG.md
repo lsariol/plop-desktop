@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.5.0 (2026-12-25)
+
+Transfers are faster, can go straight between two devices, and can be paused, resumed and sent to
+another device. Between a PC and a phone, direct connections take a server with Plop v0.9.0.
+There was no v0.4.0.
+
+### Added
+
+- When both devices are online and can reach each other, large files go directly between them, still
+  end-to-end encrypted. If that doesn't work, or is slower, they go through the server. Settings turns
+  it off.
+- Files larger than the server can keep, up to the account's limit, go straight to the other device
+  once both are connected.
+- Transfers can be paused and resumed, also after a restart.
+- Something nobody has received yet can go to another device instead, also while this PC is offline.
+  If the first device turns out to have it already, that's shown.
+- Speed, time left and the progress of each file. "Transfer details" shows the route, what compression
+  saved and what had to be sent again.
+- Limits for the speed of uploads and downloads.
+- The shortcut for Quick Send can be a single F key, up to F24. Settings says when other programs
+  won't get that key any more.
+
+### Changed
+
+- Several transfers move at the same time. Small ones start right away, and big ones go on beside
+  them.
+- Back, the star and the arrows stay in sight while an opened thing is scrolled. The name of the page
+  leads back to its list, and from there to the top.
+- Files that are already compressed aren't compressed again.
+- The list stays quick during large transfers.
+
+### Fixed
+
+- Sends finish on a very slow connection, where they used to start over.
+- Something stays open when its transfer starts over.
+- Leaving an account no longer sometimes keeps its unused tags.
+
 ## v0.3.1 (2026-12-24)
 
 The first version with everything described under v0.3.0, which was never available to download.
