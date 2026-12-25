@@ -8,6 +8,7 @@ use common::road::Road;
 use common::{Desk, Phone, join_by_link, noise, until};
 use plop_core::{Command, Event, Id, Snapshot, Stage, Transfer, TransferRoute, TransferState};
 use plop_fake::{FakeServer, Policy, Verdict};
+use serde_json::json;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -149,6 +150,11 @@ impl Pair {
 }
 
 const PIECE: u64 = 4 << 20;
+
+/// How many chunks were sent to the server, whether or not it took them.
+fn uploads(server: &FakeServer) -> usize {
+    server.log().iter().filter(|r| is_upload(r)).count()
+}
 
 fn is_upload(request: &str) -> bool {
     request.starts_with("PUT") && request.contains("/chunks/")
@@ -623,9 +629,82 @@ async fn it_goes_on_without_the_server_and_nothing_is_sent_twice() {
     let all = |t: &Transfer| t.done_bytes == t.total_bytes;
     pair.one.until_transfer(&id, "all of it", all).await;
     pair.two.until_transfer(&id, "all of it", all).await;
-    let uploads = |server: &FakeServer| server.log().iter().filter(|r| is_upload(r)).count();
     let before = uploads(&pair.server);
     let (sent, _) = pair.arrives(&id, &content).await;
     assert_eq!(sent.route, Some(TransferRoute::Direct));
     assert_eq!(uploads(&pair.server), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_road_holds_up_nothing() {
+    // With the larger one, some is left to begin when the road turns out to be slow.
+    for size in [24, 80] {
+        let mut pair = Pair::new().await;
+        let content = noise(size * MIB, 16);
+        // What the road is given takes it longer than this test may take.
+        pair.road.set_speed(100_000);
+        pair.server.judge(|request| match is_upload(request) {
+            true => Verdict::Delay(Duration::from_secs(4)),
+            false => Verdict::Pass,
+        });
+        let id = pair.send("a.bin", &content).await;
+        let got = pair.two.until_state(&id, TransferState::Delivered).await;
+        assert!(content_of(&got) == content);
+        let sent = pair.one.until_state(&id, TransferState::Delivered).await;
+        let (direct, server) = by_route(&sent);
+        assert_eq!(direct + server, content.len() as u64, "each piece once");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_that_cant_tell_the_server_what_it_has_isnt_the_servers_fault() {
+    let mut pair = Pair::new().await;
+    pair.hold_uploads(0);
+    let content = noise(20 * MIB, 24);
+    let id = pair.send("a.bin", &content).await;
+    pair.server
+        .judge(|request| match request.contains("/received") {
+            true => Verdict::Refuse(503, "unavailable"),
+            false => Verdict::Pass,
+        });
+    let has_all = |t: &Transfer| t.stage == Some(Stage::Finishing);
+    pair.one.until_transfer(&id, "all of it", has_all).await;
+    // After a while the server gets everything too.
+    let is_sent = |t: &Transfer| {
+        assert_eq!(t.trouble, None);
+        t.state == TransferState::Sent
+    };
+    pair.one.until_transfer(&id, "the server", is_sent).await;
+    pair.arrives(&id, &content).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_server_is_left_alone_while_the_road_is_open() {
+    let mut pair = Pair::new().await;
+    let content = noise(120 * MIB, 17);
+    let id = pair.halfway(&content).await;
+    let before = uploads(&pair.server);
+    // Its own news about the transfer is no reason to ask it again.
+    let news = json!({"type": "transfer", "id": id, "state": "open"});
+    pair.server.tell(&pair.one.account().1, news);
+    pair.road.set_speed(4 * MIB as u64);
+    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
+    assert_eq!(sent.route, Some(TransferRoute::Direct));
+    assert_eq!(uploads(&pair.server), before);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_destination_that_pauses_is_still_told_that_something_may_go_directly() {
+    let mut pair = Pair::new().await;
+    let id = pair.halfway(&noise(200 * MIB, 18)).await;
+    for _ in 0..3 {
+        pair.two.run(Command::Pause { transfer: id }).await;
+        pair.road.until_still().await;
+        pair.two.run(Command::Resume { transfer: id }).await;
+        let before = pair.road.moved();
+        until(|| pair.road.moved() > before + MIB as u64).await;
+    }
+    let next = pair.send("b.bin", &noise(20 * MIB, 19)).await;
+    until(|| pair.server.transfer(&next).is_some()).await;
+    assert_eq!(pair.server.transfer(&next).unwrap()["direct"], true);
 }

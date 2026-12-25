@@ -25,6 +25,8 @@ use crate::view::{Direction, Trouble};
 
 /// A destination tells the server at least this often what arrived directly.
 const REPORTS: Duration = Duration::from_secs(3);
+/// How long the last pieces may take directly before they go to the server as well.
+const LAST_PIECES: Duration = Duration::from_secs(5);
 
 /// A chunk on its way to the server.
 struct Upload {
@@ -56,10 +58,14 @@ struct Ways<'a> {
     opening: Option<Opening>,
     carrier: Option<Carrier>,
     opened_at: Instant,
+    /// When the connection was last given something.
+    given_at: Instant,
     /// What was sent over a connection that ended, and may have arrived. The server knows once the
     /// destination told it.
     unsure: BTreeSet<u64>,
     ask_at: Instant,
+    /// How often there was news from this device itself.
+    looks: u32,
 }
 
 impl Sending<'_> {
@@ -73,6 +79,7 @@ impl Sending<'_> {
         hint: &mut watch::Receiver<Hint>,
     ) -> Result<(), Stop> {
         let mut ways = Ways::new(self, source, there, &live.meter);
+        ways.looks = hint.borrow().looks;
         let mut ticks = Live::ticks();
         ways.try_direct();
         while !ways.there.is_full() {
@@ -91,13 +98,13 @@ impl Sending<'_> {
                     ways.ask().await?;
                 }
                 news = hint.changed() => {
-                    let state = hint.borrow_and_update().state;
-                    if news.is_err() || state.is_some_and(ServerState::is_final) {
+                    let heard = *hint.borrow_and_update();
+                    if news.is_err() || heard.state.is_some_and(ServerState::is_final) {
                         return Err(Stop::Changed);
                     }
                     self.check_wishes()?;
                     self.check_destination()?;
-                    ways.look_again();
+                    ways.look_again(heard.looks);
                 }
                 _ = ticks.tick() => {
                     live.tick();
@@ -153,8 +160,10 @@ impl<'a> Ways<'a> {
             opening: None,
             carrier: None,
             opened_at: Instant::now(),
+            given_at: Instant::now(),
             unsure: BTreeSet::new(),
             ask_at: Instant::now(),
+            looks: 0,
         }
     }
 
@@ -163,6 +172,7 @@ impl<'a> Ways<'a> {
         self.opening.is_some() || self.carrier.is_some()
     }
 
+    /// What didn't arrive yet.
     fn left(&self) -> u64 {
         let total = self.sending.known.view.total_bytes;
         total.saturating_sub(self.meter.done())
@@ -172,11 +182,25 @@ impl<'a> Ways<'a> {
         self.taken.missing().next()
     }
 
+    /// The chunk to upload next. When there are no others, that's one the destination didn't confirm
+    /// yet: a slow connection doesn't hold up the end then.
+    fn next_upload(&self) -> Option<u64> {
+        let is_better = self.choice.way() == Way::Server;
+        let next = self.next_chunk();
+        if next.is_some() {
+            return next.filter(|_| is_better);
+        }
+        let waits = |chunk| !self.there.contains(chunk) && !self.uploads.contains_key(&chunk);
+        let carrier = self.carrier.as_ref();
+        carrier
+            .filter(|_| is_better || self.given_at.elapsed() >= LAST_PIECES)?
+            .last_given(waits)
+    }
+
     fn upload_more(&mut self) {
-        while self.choice.way() == Way::Server
-            && self.refused.is_none()
+        while self.refused.is_none()
             && self.to_server.has_room()
-            && let Some(chunk) = self.next_chunk()
+            && let Some(chunk) = self.next_upload()
         {
             let begun = Arc::<AtomicBool>::default();
             let uploading = self.uploading.clone().one(chunk, begun.clone());
@@ -192,8 +216,15 @@ impl<'a> Ways<'a> {
         if self.choice.way() != Way::Direct {
             return None;
         }
-        let last_upload = || self.uploads.last_key_value().map(|(chunk, _)| *chunk);
+        let uploads = || self.uploads.keys().copied();
+        let last_upload = || uploads().rfind(|chunk| !self.goes_directly(*chunk));
         self.next_chunk().or_else(last_upload)
+    }
+
+    fn goes_directly(&self, chunk: u64) -> bool {
+        self.carrier
+            .as_ref()
+            .is_some_and(|carrier| carrier.has(chunk))
     }
 
     /// Offers a connection if there may be one and it's worth it. While the server takes nothing, that's
@@ -242,9 +273,7 @@ impl<'a> Ways<'a> {
         let (carrier, has) = match opened {
             Ok(opened) => opened,
             Err(plop_direct::Error::Declined) => {
-                let Sending { core, session, .. } = self.sending;
-                let timing = &core.options.timing;
-                session.direct.declined(timing, self.sending.destination);
+                self.declined();
                 return Ok(());
             }
             Err(_) => {
@@ -253,7 +282,7 @@ impl<'a> Ways<'a> {
             }
         };
         self.carrier = Some(carrier);
-        self.opened_at = Instant::now();
+        (self.opened_at, self.given_at) = (Instant::now(), Instant::now());
         self.choice.direct_opened();
         let known: Vec<u64> = (0..has.total())
             .filter(|chunk| has.contains(*chunk) && !self.there.contains(*chunk))
@@ -285,11 +314,19 @@ impl<'a> Ways<'a> {
             .failed(timing, self.sending.destination, lasted);
     }
 
+    fn declined(&self) {
+        let Sending { core, session, .. } = self.sending;
+        let timing = &core.options.timing;
+        session.direct.declined(timing, self.sending.destination);
+    }
+
     /// Stops an upload, so that its chunk goes another way.
     fn take_back(&mut self, chunk: u64) {
         if let Some(upload) = self.uploads.remove(&chunk) {
             upload.task.abort();
-            self.taken.remove(chunk);
+            if !self.there.contains(chunk) && !self.goes_directly(chunk) {
+                self.taken.remove(chunk);
+            }
         }
     }
 
@@ -302,15 +339,15 @@ impl<'a> Ways<'a> {
         }
     }
 
-    /// Counts a chunk the destination turns out to have.
-    fn arrived_directly(&mut self, chunk: u64) -> Result<(), Stop> {
+    /// Counts a chunk that's said to be there. False if this device never read it: then it can't be.
+    fn arrived_directly(&mut self, chunk: u64) -> Result<bool, Stop> {
         let Sending { core, id, .. } = self.sending;
-        // One this device never read can't be there, whatever the other one says.
-        if core.store.piece(id, chunk)?.is_some() {
+        let was_read = core.store.piece(id, chunk)?.is_some();
+        if was_read {
             let piece = self.uploading.source.piece(chunk);
             self.arrived(chunk, &self.meter.begin(&piece, Way::Direct));
         }
-        Ok(())
+        Ok(was_read)
     }
 
     fn uploaded(
@@ -378,15 +415,20 @@ impl<'a> Ways<'a> {
                         upload.task.abort();
                     }
                     self.taken.insert(chunk);
+                    self.given_at = Instant::now();
                 }
             }
             News::Got(chunk, carried) => {
                 lock(self.sending.confirmed).insert(chunk);
                 self.arrived(chunk, &carried);
+                self.take_back(chunk);
             }
-            News::Over => {
+            News::Over { broke } => {
                 self.close();
-                self.failed(self.opened_at.elapsed());
+                match broke {
+                    true => self.failed(self.opened_at.elapsed()),
+                    false => self.declined(),
+                }
             }
         }
     }
@@ -396,8 +438,9 @@ impl<'a> Ways<'a> {
         self.opening = None;
         if let Some(carrier) = self.carrier.take() {
             self.choice.direct_closed();
-            let there = &self.there;
-            let unsure = carrier.close().filter(|chunk| !there.contains(*chunk));
+            let (there, uploads) = (&self.there, &self.uploads);
+            let is_unsure = |chunk: &u64| !there.contains(*chunk) && !uploads.contains_key(chunk);
+            let unsure = carrier.close().filter(is_unsure);
             self.unsure.extend(unsure);
             self.ask_at = Instant::now() + REPORTS;
         }
@@ -416,17 +459,17 @@ impl<'a> Ways<'a> {
         let has = [status.stored, status.received].concat();
         let has = ChunkSet::from_ranges(self.there.total(), &has);
         for chunk in std::mem::take(&mut self.unsure) {
-            if has.contains(chunk) {
-                self.arrived_directly(chunk)?;
-            } else if !self.there.contains(chunk) {
+            let is_there = has.contains(chunk) && self.arrived_directly(chunk)?;
+            if !is_there && !self.there.contains(chunk) {
                 self.taken.remove(chunk);
             }
         }
         Ok(())
     }
 
-    /// Something may have changed: what the person wants, or that the server can be reached.
-    fn look_again(&mut self) {
+    /// Something may have changed: what the person wants, or that the server can be reached. It's not
+    /// asked sooner for that, nor because of its own news about the transfer.
+    fn look_again(&mut self, looks: u32) {
         let Sending {
             core,
             session,
@@ -436,8 +479,17 @@ impl<'a> Ways<'a> {
         if !direct::may_go_on(core, session, destination, Direction::Outgoing) {
             self.close();
         }
-        self.refused = None;
-        self.choice.server_is_back();
+        if self.looks != looks {
+            self.looks = looks;
+            self.ask_server_again();
+        }
+    }
+
+    fn ask_server_again(&mut self) {
+        if Instant::now() >= self.ask_server_at {
+            self.refused = None;
+            self.choice.server_is_back();
+        }
     }
 
     /// Compares the two ways, now and then.
@@ -450,19 +502,18 @@ impl<'a> Ways<'a> {
             direct_bytes: self.meter.moved(Way::Direct).bytes,
             server_moves: !self.uploads.is_empty(),
             direct_moves,
-            left: self.left(),
+            left: self.next_chunk().map_or(0, |_| self.left()),
             limit: core.settings().limits.up,
         });
-        // The last few pieces are no reason to wait for the slower way either.
-        let has_nothing_else = || self.next_chunk().is_none() && self.uploads.is_empty();
-        if self.choice.gave_up_direct() && (!direct_moves || has_nothing_else()) {
-            tracing::debug!("the server is faster than the direct connection");
+        if self.choice.gave_up_direct() {
             session.direct.was_slow(self.sending.destination);
-            self.close();
+            if !direct_moves {
+                tracing::debug!("the server is faster than the direct connection");
+                self.close();
+            }
         }
-        if self.carrier.is_none() && Instant::now() >= self.ask_server_at {
-            self.refused = None;
-            self.choice.server_is_back();
+        if self.carrier.is_none() {
+            self.ask_server_again();
         }
         self.try_direct();
     }

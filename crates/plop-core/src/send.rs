@@ -708,10 +708,14 @@ impl Sending<'_> {
             let completed = self.session.api.complete(&self.id, sealed.clone()).await;
             match completed {
                 Err(error) if error.is(Code::MissingChunks) => {
-                    if lock(self.confirmed).is_empty() || Instant::now() > until {
+                    if lock(self.confirmed).is_empty() {
                         // The next attempt asks which ones, and uploads them.
-                        lock(self.confirmed).clear();
                         return Err(Stop::Wait(Trouble::ServerBusy, None));
+                    }
+                    if Instant::now() > until {
+                        // The destination can't tell the server. That's nobody's trouble yet.
+                        lock(self.confirmed).clear();
+                        return Err(Stop::Changed);
                     }
                     tokio::time::sleep(wait).await;
                     wait = (wait * 2).min(LAST_REPORTS / 32);

@@ -41,7 +41,8 @@ pub(crate) enum News {
     HasRoom,
     /// The destination has this one safely.
     Got(u64, Arc<Carried>),
-    Over,
+    /// The connection is over, broken or ended by the other device on purpose.
+    Over { broke: bool },
 }
 
 impl Carrier {
@@ -85,6 +86,16 @@ impl Carrier {
         self.given.is_empty()
     }
 
+    /// Whether it was given this piece, which didn't arrive yet as far as is known.
+    pub fn has(&self, chunk: u64) -> bool {
+        self.given.contains_key(&chunk)
+    }
+
+    /// The last piece it was given among those `which` allows.
+    pub fn last_given(&self, mut which: impl FnMut(u64) -> bool) -> Option<u64> {
+        self.given.keys().copied().rfind(|chunk| which(*chunk))
+    }
+
     /// What happens next. Giving up waiting loses nothing.
     pub async fn next(&mut self, has_more: bool) -> Result<News, Stop> {
         loop {
@@ -102,7 +113,8 @@ impl Carrier {
                 }
                 Err(error) => {
                     tracing::debug!(%error, "a direct connection ended");
-                    return Ok(News::Over);
+                    let broke = error != plop_direct::Error::Ended;
+                    return Ok(News::Over { broke });
                 }
             }
         }

@@ -12,8 +12,8 @@ const WINDOW: Duration = Duration::from_secs(5);
 const FAST: f64 = 10e6;
 /// How much of the server's speed the direct way needs. It spares the server, so a bit less will do.
 const ENOUGH: f64 = 0.7;
-/// Finding out how fast the server is takes about two windows, so there has to be more left.
-const WORTH_IT: Duration = Duration::from_secs(20);
+/// Finding out how fast the server is takes about two windows, so there has to be as much left.
+const WORTH_IT: Duration = Duration::from_secs(10);
 /// How long it's known how fast the server is.
 const TRUE_FOR: Duration = Duration::from_secs(180);
 
@@ -33,7 +33,8 @@ pub(crate) struct Seen {
     /// Whether pieces are still on their way.
     pub server_moves: bool,
     pub direct_moves: bool,
-    /// What still has to go.
+    /// What didn't arrive yet. Nothing once all of it is on its way: the wait for the last
+    /// confirmations says nothing about how fast either way is.
     pub left: u64,
     /// The person's own, which holds for both ways.
     pub limit: Option<u64>,
@@ -92,7 +93,7 @@ impl Choice {
 
     /// Whatever keeps it from working, the direct way can't be slower.
     pub fn server_failed(&mut self) {
-        self.server_speed = Some(0.0);
+        (self.server_speed, self.server_seen) = (Some(0.0), None);
         if self.is_open {
             self.go(Way::Direct);
         }
@@ -110,7 +111,7 @@ impl Choice {
             Way::Server => (seen.server_bytes, seen.direct_moves),
             Way::Direct => (seen.direct_bytes, seen.server_moves),
         };
-        if other_moves {
+        if other_moves || seen.left == 0 {
             self.alone.clear();
             return;
         }
@@ -276,8 +277,18 @@ mod tests {
     #[test]
     fn little_is_left_to_the_direct_connection() {
         let mut line = Line::new(5.0 * MB, 2.0 * MB);
-        line.seen.left = 30_000_000;
+        line.seen.left = 15_000_000;
         line.choice.direct_opened();
+        assert_eq!(line.time_by_server(60), 0);
+    }
+
+    #[test]
+    fn waiting_for_the_last_confirmations_isnt_slowness() {
+        let mut line = Line::new(2.0 * MB, 4.0 * MB);
+        line.run(10);
+        line.choice.direct_opened();
+        line.run(10);
+        (line.direct, line.seen.left) = (0.0, 0);
         assert_eq!(line.time_by_server(60), 0);
     }
 
