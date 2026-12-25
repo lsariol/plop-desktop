@@ -1,10 +1,11 @@
-//! One end of a direct connection over loopback, for measuring and for trying it with a browser.
+//! One end of a direct connection on this computer, for measuring and for trying it with a browser.
 //! It talks to whoever started it in lines of JSON: the signals, both ways, and at last a report.
 //!
 //! peer send|receive <MiB> [seed]
 //!
 //! The seed gives both devices their keys, so two processes know each other. The chunks of 4 MiB
-//! are filled with their own number.
+//! are filled with their own number. It stays at the loopback address, which Firefox doesn't use:
+//! for that one ADDRESS names one of this computer's other addresses.
 
 use std::io::{BufRead, Write, stdin, stdout};
 use std::net::Ipv4Addr;
@@ -57,8 +58,12 @@ async fn main() -> Fallible {
         sender: sender.device_id(),
         destination: destination.device_id(),
     };
+    let address = std::env::var("ADDRESS").map_or(Ok(Ipv4Addr::LOCALHOST), |a| a.parse())?;
+    if address.is_unspecified() {
+        return Err("ADDRESS: that means every address; name a single one".into());
+    }
     let config = Config {
-        addresses: Addresses::These(vec![Ipv4Addr::LOCALHOST.into()]),
+        addresses: Addresses::These(vec![address.into()]),
         open_within: Duration::from_secs(30),
         ..Config::default()
     };
