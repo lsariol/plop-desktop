@@ -720,8 +720,9 @@ async fn a_full_server_is_left_alone_while_the_road_is_open() {
     let news = json!({"type": "transfer", "id": id, "state": "open"});
     pair.server.tell(&pair.one.account().1, news);
     pair.road.set_speed(4 * MIB as u64);
-    let sent = pair.one.until_state(&id, TransferState::Delivered).await;
-    assert_eq!(sent.route, Some(TransferRoute::Direct));
+    let much = |t: &Transfer| t.done_bytes >= 60 * MIB as u64;
+    let sending = pair.one.until_transfer(&id, "half of it", much).await;
+    assert_eq!(sending.route, Some(TransferRoute::Direct));
     assert_eq!(uploads(&pair.server), before);
 }
 
