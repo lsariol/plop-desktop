@@ -165,7 +165,7 @@ async fn work_once(core: &Arc<Core>, session: &Arc<Session>) -> Result<()> {
     }
     let mut changed = std::mem::take(&mut lock(pending).transfers).into_iter();
     while let Some((id, state)) = changed.next() {
-        if let Err(error) = transfers::changed(core, session, id, state) {
+        if let Err(error) = transfers::changed(core, session, id, state).await {
             let left = std::iter::once((id, state)).chain(changed);
             lock(pending).transfers.splice(..0, left);
             result = result.and(Err(error));

@@ -1,7 +1,10 @@
 //! This PC, the account's other devices, and those that want to join.
 
 use gpui::prelude::FluentBuilder as _;
-use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, Styled as _, div, px};
+use gpui::{
+    AnyElement, App, Entity, IntoElement as _, ParentElement as _, ScrollHandle, Styled as _, div,
+    px,
+};
 use gpui_component::{h_flex, v_flex};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
@@ -18,7 +21,7 @@ use crate::present::{self, Tone};
 use crate::text::{plain, when_in_sentence};
 use crate::theme::em;
 
-pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
+pub fn page(plop: &Entity<Plop>, handle: &ScrollHandle, cx: &App) -> AnyElement {
     let Some(snapshot) = &plop.read(cx).snapshot else {
         return div().into_any_element();
     };
@@ -39,6 +42,7 @@ pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
         .then(|| plain_button("add", "Add a phone", cx).on_click(run(plop, Command::Invite)));
     widgets::page(
         "devices",
+        handle,
         v_flex()
             .child(title("Devices", add).pb(px(20.)))
             .when(snapshot.invite.is_some(), |s| {

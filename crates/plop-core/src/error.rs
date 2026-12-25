@@ -40,6 +40,10 @@ pub(crate) enum Error {
     Refused(String),
     #[error("There's a tag called \"{name}\" already. Merge the two instead?")]
     TagExists { name: String, tag: Id },
+    #[error(
+        "It was delivered already, so it wasn't sent to the other device. Send it again if that one should have it too."
+    )]
+    Delivered,
     #[error("Sign in first.")]
     SignedOut,
 }
@@ -115,6 +119,7 @@ impl From<Error> for Problem {
             Error::Api { code, .. } => ProblemKind::Server(code.as_str().to_owned()),
             Error::Network(_) => ProblemKind::Offline,
             Error::SignedOut => ProblemKind::SignedOut,
+            Error::Delivered => ProblemKind::Delivered,
             Error::NewerDatabase { .. } => ProblemKind::TooOld,
             Error::TagExists { tag, .. } => ProblemKind::TagExists(*tag),
             Error::Refused(_) | Error::Protocol(_) | Error::BadAnswer(_) => ProblemKind::Refused,

@@ -3,8 +3,8 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, px,
+    ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 use gpui_component::{h_flex, v_flex};
 use plop_core::{Command, Id, Tag, TagChange, TagColor};
@@ -40,17 +40,25 @@ pub struct Tags {
     /// The one that's being changed.
     open: Option<Id>,
     shown: usize,
+    scroll: ScrollHandle,
     _subscription: Subscription,
 }
 
 impl Tags {
-    pub fn new(plop: Entity<Plop>, cx: &mut Context<Self>) -> Self {
+    pub fn new(plop: Entity<Plop>, scroll: ScrollHandle, cx: &mut Context<Self>) -> Self {
         Self {
             _subscription: cx.observe(&plop, |_, _, cx| cx.notify()),
             plop,
             open: None,
             shown: TAGS_SHOWN,
+            scroll,
         }
+    }
+
+    /// Closes the tag that's being changed, and answers whether there was one.
+    pub fn close(&mut self, cx: &mut Context<Self>) -> bool {
+        cx.notify();
+        self.open.take().is_some()
     }
 
     fn change(&self, tag: Id, change: TagChange, cx: &mut Context<Self>) {
@@ -240,6 +248,6 @@ impl Render for Tags {
                     )
                 }),
         };
-        widgets::page("tags", content)
+        widgets::page("tags", &self.scroll, content)
     }
 }

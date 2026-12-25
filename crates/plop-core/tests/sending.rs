@@ -343,6 +343,30 @@ async fn a_chunk_the_server_claims_to_have_is_sent_unless_it_was_read_here() {
     assert_eq!(server.count(&format!("PUT transfers/{id}/chunks/0")), 1);
 }
 
+/// Five chunks at once would each take longer than the server allows, and start over forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_send_gets_through_on_a_slow_line() {
+    for size in [24 * MIB, 8 * MIB] {
+        let (server, mut desk) = start().await;
+        let phone = Phone::new(&server, &mut desk).await;
+        let content = noise(size, 12);
+        // A second for each chunk that comes alone, of which it has three and a half. Small sends
+        // of the same person share the line.
+        server.slow_down(4 * MIB as u64, Duration::from_millis(3500));
+        let mut ids = vec![];
+        for n in 0..(24 * MIB / size) {
+            let file = desk.file(&format!("{n}.bin"), &content);
+            ids.push(desk.send(phone.id, None, vec![file]).await);
+        }
+        for id in ids {
+            let sent = desk.until_state(&id, TransferState::Sent).await;
+            assert_eq!(phone.unpack(&id).1[0], content);
+            // Those five were all cut off.
+            assert!(size < 24 * MIB || sent.retries > 0);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_destination_revoked_midway_gets_nothing_more() {
     let (server, mut desk) = start().await;

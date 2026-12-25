@@ -9,7 +9,7 @@ use plop_core::{
 };
 
 use crate::notices::Click;
-use crate::present::{database_words, file_name, trouble_words};
+use crate::present::{self, database_words, file_name, trouble_words};
 
 /// Virus scanners use a new file for seconds. After this, someone has to know.
 const LONG_LOCK: Duration = Duration::from_secs(3 * 60);
@@ -260,7 +260,7 @@ impl Alarms {
             .retain(|id, _| unfinished().any(|t| t.id == *id));
         for transfer in unfinished() {
             let known = self.obstacles.get_mut(&transfer.id);
-            let Some(trouble) = &transfer.trouble else {
+            let Some(trouble) = present::trouble(transfer) else {
                 let is_solved = |o: &mut Obstacle| {
                     transfer.done_bytes > o.done_bytes || now - o.seen >= SOLVED_AFTER
                 };

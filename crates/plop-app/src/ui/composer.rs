@@ -4,8 +4,8 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Div, DragMoveEvent, Entity,
     ExternalPaths, FocusHandle, Focusable as _, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Pixels, PlatformInput, Render, SharedString, Styled as _, Subscription,
-    Window, actions, div, px,
+    ParentElement as _, Pixels, PlatformInput, Render, ScrollHandle, SharedString, Styled as _,
+    Subscription, Window, actions, div, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::{FocusableExt as _, h_flex, v_flex};
@@ -46,6 +46,7 @@ pub struct Composer {
     message: Entity<TextareaState>,
     tag: Entity<InputState>,
     files_shown: usize,
+    scroll: ScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -53,6 +54,7 @@ impl Composer {
     pub fn new(
         plop: Entity<Plop>,
         place: Place,
+        scroll: ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -92,6 +94,7 @@ impl Composer {
             message,
             tag,
             files_shown: FILES_SHOWN,
+            scroll,
             _subscriptions: subscriptions,
         }
     }
@@ -396,6 +399,7 @@ impl Composer {
             .child(self.files(None, cx));
         let form = widgets::page(
             "send",
+            &self.scroll,
             v_flex()
                 .gap(px(18.))
                 .child(title("Send", None))

@@ -16,9 +16,9 @@ use gpui::{BackgroundExecutor, Context};
 use library::Library;
 use plop_core::{
     Account, Choices, Command, Comparison, Connection, Cursor, Day, Device, Direction, Event, Id,
-    Invite, ItemDetails, LibraryChange, LostDevice, MissingFile, Notice, Page, Private, Problem,
-    ProblemKind, Query, Reply, Sending, Settings, SignedIn, SignedOut, Snapshot, Tag, Transfer,
-    TransferFile, TransferState, Trouble,
+    Invite, ItemDetails, LibraryChange, Limits, LostDevice, MissingFile, Notice, Page, Private,
+    Problem, ProblemKind, Query, Recipient, Reply, Sending, Settings, SignedIn, SignedOut,
+    Snapshot, Stage, Tag, Transfer, TransferFile, TransferRoute, TransferState, Trouble,
 };
 use plop_os::hotkey::Refused;
 use plop_os::startup::Startup;
@@ -90,6 +90,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     let mut s = ready();
     let mut draft = Draft::default();
     let mut wanted = None;
+    let mut shows_transfer = false;
     let (scene, view) = match scene.strip_suffix("-list") {
         Some(scene) => (scene, View::List),
         None => match scene.strip_suffix("-gallery") {
@@ -214,6 +215,18 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             page = Open::Settings;
             shortcut = Shortcut::Refused(Refused::Taken);
         }
+        "shortcut-f-key" => {
+            page = Open::Settings;
+            shortcut = Shortcut::Works("F9".into());
+        }
+        "limits" => {
+            page = Open::Settings;
+            s.settings.limits = Limits {
+                up: Some(5 << 20),
+                down: None,
+            };
+            s.settings.direct = false;
+        }
         "send" | "quick" => page = Open::Send,
         "send-full" | "quick-full" => {
             page = Open::Send;
@@ -279,6 +292,21 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             page = Open::Sent;
             s.transfers = sent();
         }
+        "on-the-way" => {
+            page = Open::Sent;
+            s.transfers = on_the_way();
+        }
+        "redirect" | "redirect-one" => {
+            page = Open::Sent;
+            s.transfers = sent();
+            let mut to = None;
+            if scene == "redirect-one" {
+                s.devices.retain(|d| d.id != id(TABLET));
+                to = Some(id(PHONE));
+            }
+            let transfer = id(32);
+            asking = Some(Asking::Redirect { transfer, to });
+        }
         "sent-over" => {
             page = Open::Sent;
             s.transfers = not_delivered();
@@ -299,10 +327,33 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
             s.transfers.insert(0, receiving(0.64));
             wanted = Some((Direction::Incoming, id(20)));
         }
-        "details-sent" | "details-stuck" => {
+        "details-sent" | "details-stuck" | "details-went" => {
             page = Open::Sent;
             s.transfers = sent();
-            let number = if scene == "details-sent" { 34 } else { 33 };
+            shows_transfer = scene == "details-went";
+            let number = if scene == "details-stuck" { 33 } else { 34 };
+            wanted = Some((Direction::Outgoing, id(number)));
+        }
+        "redirect-again" => {
+            page = Open::Sent;
+            redirected_offline(&mut s);
+            let (transfer, to) = (id(62), Some(id(TABLET)));
+            asking = Some(Asking::Redirect { transfer, to });
+        }
+        "details-redirected" => {
+            page = Open::Sent;
+            redirected_offline(&mut s);
+            wanted = Some((Direction::Outgoing, id(62)));
+        }
+        "details-paused" | "details-waiting" | "details-transfer" => {
+            page = Open::Sent;
+            s.transfers = on_the_way();
+            shows_transfer = scene == "details-transfer";
+            let number = match scene {
+                "details-paused" => 61,
+                "details-waiting" => 62,
+                _ => 60,
+            };
             wanted = Some((Direction::Outgoing, id(number)));
         }
         _ if scene.starts_with("details-") => {
@@ -389,6 +440,7 @@ pub fn show(scene: &str, plop: &mut Plop, cx: &mut Context<Plop>) -> bool {
     }
     plop.preferences.set_up = set_up;
     plop.preferences.view = view;
+    plop.preferences.shows_transfer = shows_transfer;
     plop.update = update;
     plop.startup = startup;
     plop.broken = broken;
@@ -467,6 +519,46 @@ impl Demo {
         self.executor.spawn(change).detach();
     }
 
+    /// Changes something that's on its way, soon.
+    fn change_transfer(&self, id: Id, change: impl Fn(&mut Transfer) + Send + 'static) {
+        self.change(100, move |s| {
+            s.transfers
+                .iter_mut()
+                .filter(|t| t.id == id)
+                .for_each(change);
+        });
+    }
+
+    /// Puts a new transfer in the place of one that's on its way.
+    fn redirect(&self, old: Id, to: Id) -> Result<Reply, Problem> {
+        let mut state = self.state.lock().unwrap();
+        let (snapshot, library) = &mut *state;
+        let known = snapshot.transfers.iter_mut().find(|t| t.id == old);
+        let Some(known) = known.filter(|t| !t.state.is_finished()) else {
+            return Err(Problem {
+                kind: ProblemKind::Delivered,
+                message: "It was received already.".into(),
+            });
+        };
+        if snapshot.connection != Connection::Online {
+            known.redirect_to = Some(to).filter(|to| *to != known.peer);
+            let changed = Event::Transfer(Box::new(known.clone()));
+            let _ = self.sender.unbounded_send(changed);
+            return Ok(Reply::Done);
+        }
+        let mut new = known.clone();
+        new.id = id(SENT.fetch_add(1, Ordering::Relaxed));
+        (new.peer, new.redirect_to) = (to, None);
+        new.peer_name = crate::present::device_name(snapshot, &to);
+        let reply = Reply::Sending(new.id);
+        let new = Box::new(new);
+        let replaced = Event::Replaced { old, new };
+        snapshot.apply(&replaced);
+        library.follow(snapshot);
+        let _ = self.sender.unbounded_send(replaced);
+        Ok(reply)
+    }
+
     /// Plays a transfer from its start to its delivery.
     fn send(&self, mut new: Transfer, to: Id, tags: Vec<String>, files: Vec<PathBuf>) {
         const STEPS: u64 = 20;
@@ -476,6 +568,7 @@ impl Demo {
             .map(|path| TransferFile {
                 name: crate::present::file_name(&path),
                 size: size(&path),
+                done_bytes: 0,
                 path: Some(path),
             })
             .collect();
@@ -484,6 +577,7 @@ impl Demo {
         new.tags = tags;
         new.peer = to;
         new.state = TransferState::Sending;
+        new.stage = Some(Stage::Preparing);
         new.finished_at = None;
         let transfer = new.id;
         self.change(0, move |s| {
@@ -500,13 +594,26 @@ impl Demo {
             });
         };
         for step in 1..=STEPS {
-            let progress = |t: &mut Transfer, step| t.done_bytes = t.total_bytes / STEPS * step;
+            let progress = |t: &mut Transfer, step| {
+                if t.stage == Some(Stage::Paused) {
+                    return;
+                }
+                t.done_bytes = t.total_bytes / STEPS * step;
+                for file in &mut t.files {
+                    file.done_bytes = file.size / STEPS * step;
+                }
+                t.stage = Some(Stage::Moving);
+                t.route = Some(TransferRoute::Direct);
+                t.bytes_per_second = Some(t.total_bytes / 4);
+                t.seconds_left = Some((STEPS - step) / 5);
+            };
             change(1000 + 200 * step, progress, step);
         }
         let deliver = |t: &mut Transfer, _| {
             t.done_bytes = t.total_bytes;
             t.state = TransferState::Delivered;
             t.finished_at = Some(now());
+            t.stage = None;
         };
         change(1200 + 200 * (STEPS + 1), deliver, 0);
     }
@@ -651,6 +758,17 @@ impl Demo {
                     t.trouble = None;
                 }
             }),
+            Command::Pause { transfer } => {
+                self.change_transfer(transfer, |t| t.stage = Some(Stage::Paused));
+            }
+            Command::Resume { transfer } => {
+                self.change_transfer(transfer, |t| t.stage = Some(Stage::Moving));
+            }
+            Command::Redirect { transfer, to } => return self.redirect(transfer, to),
+            Command::SetLimits { up, down } => {
+                self.change(0, move |s| s.settings.limits = Limits { up, down });
+            }
+            Command::SetDirect { on } => self.change(0, move |s| s.settings.direct = on),
             Command::SetReceiveFolder { folder } => {
                 self.change(0, |s| s.settings.receive_folder = folder);
             }
@@ -785,6 +903,8 @@ fn signed_out(why: Option<SignedOut>) -> Snapshot {
         settings: Settings {
             receive_folder: r"C:\Users\Sam\Documents\Plop".into(),
             library_keeps: None,
+            limits: Default::default(),
+            direct: true,
         },
         database_problem: None,
     }
@@ -848,11 +968,20 @@ fn transfer(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
             .map(|(name, size)| TransferFile {
                 name: (*name).into(),
                 size: *size,
+                done_bytes: *size,
                 path: None,
             })
             .collect(),
         total_bytes: total,
         done_bytes: total,
+        stage: None,
+        bytes_per_second: None,
+        seconds_left: None,
+        saved_bytes: 0,
+        retries: 0,
+        route: None,
+        redirect_to: None,
+        also_received_by: vec![],
         folder: Some(r"C:\Users\Sam\Documents\Plop".into()),
         added_at: arrived(ago),
         finished_at: Some(arrived(ago)),
@@ -903,11 +1032,89 @@ fn many(count: u32) -> Vec<Transfer> {
 }
 
 fn receiving(part: f64) -> Transfer {
-    let mut arriving = transfer(20, 5, None, &[("beach-day.mov", 2_400_000_000)]);
-    arriving.state = TransferState::Receiving;
-    arriving.finished_at = None;
-    arriving.done_bytes = (arriving.total_bytes as f64 * part) as u64;
-    arriving
+    let arriving = transfer(20, 5, None, &[("beach-day.mov", 2_400_000_000)]);
+    moving(arriving, part)
+}
+
+/// A transfer of which this much has moved, one file after the other.
+fn moving(mut transfer: Transfer, part: f64) -> Transfer {
+    const RATE: u64 = 24_800_000;
+    transfer.state = match transfer.direction {
+        Direction::Incoming => TransferState::Receiving,
+        Direction::Outgoing => TransferState::Sending,
+    };
+    transfer.stage = Some(Stage::Moving);
+    transfer.finished_at = None;
+    transfer.done_bytes = (transfer.total_bytes as f64 * part) as u64;
+    let mut left = transfer.done_bytes;
+    for file in &mut transfer.files {
+        file.done_bytes = left.min(file.size);
+        left -= file.done_bytes;
+    }
+    transfer.bytes_per_second = Some(RATE);
+    transfer.seconds_left = Some((transfer.total_bytes - transfer.done_bytes) / RATE);
+    transfer.route = Some(TransferRoute::Direct);
+    transfer
+}
+
+/// The same at a stage where nothing moves.
+fn halted(transfer: Transfer, part: f64, stage: Stage) -> Transfer {
+    Transfer {
+        stage: Some(stage),
+        bytes_per_second: None,
+        seconds_left: None,
+        ..moving(transfer, part)
+    }
+}
+
+/// Every stage a send goes through.
+fn on_the_way() -> Vec<Transfer> {
+    let photos = [
+        ("IMG_2041.HEIC", 2_100_000),
+        ("IMG_2042.HEIC", 2_300_000),
+        ("the whole harbor in the morning.mov", 910_000_000),
+        ("IMG_2043.HEIC", 1_900_000),
+    ];
+    let trip = outgoing(60, 100, Some("All of Saturday"), &photos);
+    let pictures = ["harbor.jpg", "city.jpg", "film.avi", "meadow.jpg"];
+    let mut trip = moving(showing(trip, &pictures), 0.41);
+    trip.saved_bytes = 23_000_000;
+    trip.retries = 3;
+    trip.route = Some(TransferRoute::Both {
+        direct_bytes: 290_000_000,
+        server_bytes: 61_000_000,
+    });
+    let film = |number, ago| {
+        let film = outgoing(number, ago, None, &[("beach-day.mov", 2_400_000_000)]);
+        showing(film, &["film.avi"])
+    };
+    let slides = |number, ago| {
+        let slides = outgoing(number, ago, None, &[("Slides final.pptx", 734_000_000)]);
+        showing(slides, &["Slides final.pptx"])
+    };
+    let mut waiting = halted(slides(62, 900), 1., Stage::WaitingForDevice);
+    waiting.state = TransferState::Sent;
+    waiting.peer = id(LAPTOP);
+    waiting.peer_name = "Kitchen laptop".into();
+    waiting.expires_at = Some(now() + 6 * 86_400);
+    vec![
+        trip,
+        halted(film(61, 200), 0.64, Stage::Paused),
+        halted(slides(63, 300), 0.12, Stage::Connecting),
+        halted(slides(64, 400), 0., Stage::Waiting),
+        halted(film(65, 500), 1., Stage::Finishing),
+        halted(film(66, 600), 0., Stage::Preparing),
+        waiting,
+    ]
+}
+
+/// Something that goes to another device as soon as that's possible.
+fn redirected_offline(s: &mut Snapshot) {
+    s.connection = Connection::Offline;
+    s.transfers = on_the_way();
+    let waiting = s.transfers.iter_mut().find(|t| t.id == id(62)).unwrap();
+    waiting.redirect_to = Some(id(TABLET));
+    waiting.trouble = Some(Trouble::Offline);
 }
 
 fn attached(name: &str, size: u64) -> Attached {
@@ -941,12 +1148,8 @@ fn outgoing(number: u8, ago: i64, text: Option<&str>, files: &[(&str, u64)]) -> 
 }
 
 fn sending(part: f64) -> Transfer {
-    let moving = outgoing(30, 40, None, &[("beach-day.mov", 2_400_000_000)]);
-    let mut moving = showing(moving, &["film.avi"]);
-    moving.state = TransferState::Sending;
-    moving.finished_at = None;
-    moving.done_bytes = (moving.total_bytes as f64 * part) as u64;
-    moving
+    let film = outgoing(30, 40, None, &[("beach-day.mov", 2_400_000_000)]);
+    moving(showing(film, &["film.avi"]), part)
 }
 
 fn sent() -> Vec<Transfer> {
@@ -960,20 +1163,17 @@ fn sent() -> Vec<Transfer> {
             ("IMG_2043.HEIC", 1_900_000),
         ],
     );
-    let mut preparing = showing(preparing, &["harbor.jpg", "city.jpg", "meadow.jpg"]);
-    preparing.state = TransferState::Sending;
-    preparing.finished_at = None;
-    preparing.done_bytes = 0;
+    let preparing = showing(preparing, &["harbor.jpg", "city.jpg", "meadow.jpg"]);
+    let preparing = halted(preparing, 0., Stage::Preparing);
     let mut waiting = outgoing(32, 1500, Some("Bring the big pan on Friday"), &[]);
     waiting.state = TransferState::Sent;
+    waiting.stage = Some(Stage::WaitingForDevice);
     waiting.finished_at = None;
     waiting.peer = id(LAPTOP);
     waiting.peer_name = "Kitchen laptop".into();
     waiting.expires_at = Some(now() + 6 * 86_400);
-    let mut stuck = outgoing(33, 3000, None, &[("budget.xlsx", 88_000)]);
-    stuck.state = TransferState::Sending;
-    stuck.finished_at = None;
-    stuck.done_bytes = 0;
+    let stuck = outgoing(33, 3000, None, &[("budget.xlsx", 88_000)]);
+    let mut stuck = halted(stuck, 0., Stage::Waiting);
     stuck.trouble = Some(Trouble::FileMissing {
         path: r"E:\Papers\budget.xlsx".into(),
     });
@@ -984,6 +1184,12 @@ fn sent() -> Vec<Transfer> {
         &[("pancakes.jpg", 3_250_000), ("recipe.pdf", 246_000)],
     );
     delivered.tags = vec!["recipes".into(), "sunday".into()];
+    delivered.route = Some(TransferRoute::Direct);
+    delivered.saved_bytes = 31_000;
+    delivered.also_received_by = vec![Recipient {
+        id: id(LAPTOP),
+        name: "Kitchen laptop".into(),
+    }];
     let delivered = showing(delivered, &["pancakes.jpg"]);
     let photo = outgoing(36, 95_000, None, &[("ridge.jpg", 2_700_000)]);
     // Listed by age, so the page has to bring what's under way to the top.

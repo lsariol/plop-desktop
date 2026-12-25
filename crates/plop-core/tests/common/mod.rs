@@ -3,6 +3,7 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -68,7 +69,7 @@ impl Desk {
             folder.0.join("data"),
             folder.0.join("received"),
             secrets,
-            "0.0.0",
+            env!("CARGO_PKG_VERSION"),
         );
         options.timing = Timing {
             first_retry: Duration::from_millis(30),
@@ -151,6 +152,18 @@ impl Desk {
         let engine = Engine::start(self.options.clone()).unwrap();
         self.events = engine.events();
         self.engine = Some(engine);
+    }
+
+    /// Stops and starts it as another program would: nothing of the old one is still going on.
+    pub async fn restart(&mut self) {
+        self.stop();
+        let database = self.options.data_folder.join("plop.db");
+        until(|| {
+            let mut alone = std::fs::File::options();
+            alone.read(true).share_mode(0).open(&database).is_ok()
+        })
+        .await;
+        self.start();
     }
 
     pub fn account(&self) -> (Id, Id) {

@@ -163,6 +163,33 @@ pub enum Command {
     Retry {
         transfer: Id,
     },
+    /// Holds a transfer that's being sent or received, until `Resume`, also over a restart. Nothing
+    /// else waits for it.
+    Pause {
+        transfer: Id,
+    },
+    /// Goes on with a paused transfer. A send that ran out of time on the server meanwhile begins
+    /// again as a new transfer, as [`Event::Replaced`] says.
+    Resume {
+        transfer: Id,
+    },
+    /// Sends what nobody received yet to another device instead. The old transfer is canceled
+    /// first, so it never goes to both. Answers with the new transfer, which takes the old one's
+    /// place as [`Event::Replaced`] says, or fails with [`ProblemKind::Delivered`]. While the server
+    /// can't be reached it answers [`Reply::Done`]: it happens once it can.
+    Redirect {
+        transfer: Id,
+        to: Id,
+    },
+    /// Limits how fast all transfers together may go, in bytes a second. None is as fast as it can.
+    SetLimits {
+        up: Option<u64>,
+        down: Option<u64>,
+    },
+    /// Whether transfers may go straight from one device to the other.
+    SetDirect {
+        on: bool,
+    },
 
     /// Chooses where new files go. Those received before stay where they are.
     SetReceiveFolder {
@@ -251,6 +278,8 @@ pub enum ProblemKind {
     TooOld,
     /// The request itself can't be done, as the message says.
     Refused,
+    /// What was to go to another device was received already.
+    Delivered,
     /// Another tag has that name: this one. Offer to merge them.
     TagExists(Id),
     /// Something on this PC failed: the disk, the database or Credential Manager.
@@ -349,11 +378,8 @@ pub enum Event {
         old: Id,
         new: Box<Transfer>,
     },
-    /// How far a transfer is, a few times a second while it moves.
-    Progress {
-        transfer: Id,
-        done_bytes: u64,
-    },
+    /// How far a transfer is, at most twice a second and only while it moves.
+    Progress(Box<Progress>),
     /// Items of the library changed. Those that are gone leave the snapshot's transfers too.
     Library(LibraryChange),
     /// The tags changed, or how many items have them.
@@ -579,7 +605,21 @@ pub struct Settings {
     pub receive_folder: PathBuf,
     /// How many days the library keeps an item. None means forever.
     pub library_keeps: Option<u32>,
+    pub limits: Limits,
+    /// Whether transfers may go straight from one device to the other.
+    pub direct: bool,
 }
+
+/// How fast all transfers together may go, in bytes a second. None is as fast as it can.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    pub up: Option<u64>,
+    pub down: Option<u64>,
+}
+
+/// The slowest limit there is. A slower one couldn't move a piece in the time the server gives it.
+pub const LOWEST_LIMIT: u64 = 32 << 10;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transfer {
@@ -598,6 +638,23 @@ pub struct Transfer {
     pub files: Vec<TransferFile>,
     pub total_bytes: u64,
     pub done_bytes: u64,
+    /// What's happening to it now. None once it's over.
+    pub stage: Option<Stage>,
+    /// What goes over the network, compressed and smoothed. None while that says nothing.
+    pub bytes_per_second: Option<u64>,
+    /// None while nobody can tell.
+    pub seconds_left: Option<u64>,
+    /// How much less went over the network because it was compressed.
+    pub saved_bytes: u64,
+    /// How often a piece had to be moved again because the network failed it.
+    pub retries: u32,
+    /// None before anything moved. A message alone never does.
+    pub route: Option<TransferRoute>,
+    /// The device it goes to instead of `peer`: in a moment, or once this PC is connected again.
+    pub redirect_to: Option<Id>,
+    /// Devices that received it as well, although it was taken back from them to go to `peer`
+    /// instead. They were offline then, and said so only later.
+    pub also_received_by: Vec<Recipient>,
     /// Where a received transfer was saved.
     pub folder: Option<PathBuf>,
     /// Seconds since 1970, like `finished_at`.
@@ -608,12 +665,95 @@ pub struct Transfer {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipient {
+    pub id: Id,
+    /// What it's called now, or was when it was last known.
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferFile {
     /// What it's called on this PC. A received one may have another name than the sender gave it.
     pub name: String,
     pub size: u64,
+    pub done_bytes: u64,
     /// The file on this PC: the original when sending, the saved one after receiving.
     pub path: Option<PathBuf>,
+}
+
+/// What's happening to a transfer that isn't over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    /// Recorded, and its files are being looked at or made.
+    Preparing,
+    /// For what `Transfer::trouble` says, or without one, for its turn.
+    Waiting,
+    /// Reaching the server or the other device.
+    Connecting,
+    Moving,
+    /// Everything moved. It's being checked, confirmed or put in its place.
+    Finishing,
+    /// For the other device: to receive it, or to send the rest.
+    WaitingForDevice,
+    Paused,
+}
+
+/// Which way a transfer's bytes took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferRoute {
+    /// Straight from one device to the other.
+    Direct,
+    Server,
+    Both {
+        direct_bytes: u64,
+        server_bytes: u64,
+    },
+}
+
+/// The parts of a [`Transfer`] that change while it moves.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Progress {
+    pub transfer: Id,
+    pub stage: Option<Stage>,
+    pub done_bytes: u64,
+    /// `TransferFile::done_bytes` of each file, in order.
+    pub files: Vec<u64>,
+    pub bytes_per_second: Option<u64>,
+    pub seconds_left: Option<u64>,
+    pub saved_bytes: u64,
+    pub retries: u32,
+    pub route: Option<TransferRoute>,
+}
+
+impl Transfer {
+    pub(crate) fn progress(&self) -> Progress {
+        Progress {
+            transfer: self.id,
+            stage: self.stage,
+            done_bytes: self.done_bytes,
+            files: self.files.iter().map(|file| file.done_bytes).collect(),
+            bytes_per_second: self.bytes_per_second,
+            seconds_left: self.seconds_left,
+            saved_bytes: self.saved_bytes,
+            retries: self.retries,
+            route: self.route,
+        }
+    }
+
+    pub(crate) fn apply(&mut self, progress: &Progress) {
+        self.stage = progress.stage;
+        self.done_bytes = progress.done_bytes;
+        for (file, done) in self.files.iter_mut().zip(&progress.files) {
+            file.done_bytes = *done;
+        }
+        self.bytes_per_second = progress.bytes_per_second;
+        self.seconds_left = progress.seconds_left;
+        self.saved_bytes = progress.saved_bytes;
+        self.retries = progress.retries;
+        self.route = progress.route;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -713,12 +853,10 @@ impl Snapshot {
                     None => self.apply_transfer(new),
                 }
             }
-            Event::Progress {
-                transfer,
-                done_bytes,
-            } => {
-                if let Some(known) = self.transfers.iter_mut().find(|t| t.id == *transfer) {
-                    known.done_bytes = *done_bytes;
+            Event::Progress(progress) => {
+                let mut transfers = self.transfers.iter_mut();
+                if let Some(known) = transfers.find(|t| t.id == progress.transfer) {
+                    known.apply(progress);
                 }
             }
             Event::Library(change) => self.transfers.retain(|t| !change.gone.contains(&t.id)),
@@ -777,6 +915,14 @@ mod tests {
             files: vec![],
             total_bytes: 10,
             done_bytes: 0,
+            stage: None,
+            bytes_per_second: None,
+            seconds_left: None,
+            saved_bytes: 0,
+            retries: 0,
+            route: None,
+            redirect_to: None,
+            also_received_by: vec![],
             folder: None,
             added_at: 1,
             finished_at: None,
@@ -796,6 +942,8 @@ mod tests {
             settings: Settings {
                 receive_folder: "C:\\Plop".into(),
                 library_keeps: None,
+                limits: Limits::default(),
+                direct: true,
             },
             database_problem: None,
         }
@@ -804,7 +952,13 @@ mod tests {
     #[test]
     fn a_snapshot_keeps_unfinished_and_recent_transfers() {
         let mut snapshot = snapshot();
-        let unfinished = transfer(TransferState::Receiving);
+        let mut unfinished = transfer(TransferState::Receiving);
+        unfinished.files = vec![TransferFile {
+            name: "a.txt".into(),
+            size: 10,
+            done_bytes: 0,
+            path: None,
+        }];
         snapshot.apply(&Event::Transfer(Box::new(unfinished.clone())));
         for _ in 0..RECENT_TRANSFERS + 5 {
             let finished = transfer(TransferState::Delivered);
@@ -813,11 +967,20 @@ mod tests {
         assert_eq!(snapshot.transfers.len(), RECENT_TRANSFERS + 1);
         assert_eq!(snapshot.transfers.last(), Some(&unfinished));
 
-        snapshot.apply(&Event::Progress {
+        snapshot.apply(&Event::Progress(Box::new(Progress {
             transfer: unfinished.id,
+            stage: Some(Stage::Moving),
             done_bytes: 7,
-        });
-        assert_eq!(snapshot.transfers.last().unwrap().done_bytes, 7);
+            files: vec![7],
+            bytes_per_second: Some(5),
+            seconds_left: Some(1),
+            saved_bytes: 2,
+            retries: 1,
+            route: Some(TransferRoute::Server),
+        })));
+        let moving = snapshot.transfers.last().unwrap();
+        assert_eq!((moving.done_bytes, moving.files[0].done_bytes), (7, 7));
+        assert_eq!(moving.stage, Some(Stage::Moving));
 
         let new = transfer(TransferState::Sending);
         snapshot.apply(&Event::Replaced {

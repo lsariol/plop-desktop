@@ -55,6 +55,14 @@ const SOUNDS: &[&str] = &[
     "aac", "aif", "aiff", "amr", "caf", "flac", "m4a", "mid", "midi", "mp3", "oga", "ogg", "opus",
     "wav", "wma",
 ];
+/// Compressed by their own format, so compressing them again only costs time.
+const COMPRESSED: &[&str] = &[
+    "3gp", "7z", "aac", "apk", "avif", "bz2", "cab", "docx", "epub", "flac", "gif", "gz", "heic",
+    "heif", "jar", "jfif", "jpeg", "jpg", "jxl", "lz4", "lzh", "m2ts", "m4a", "m4v", "mkv", "mov",
+    "mp3", "mp4", "mpeg", "mpg", "mts", "odp", "ods", "odt", "oga", "ogg", "ogv", "opus", "png",
+    "pptx", "rar", "svgz", "tbz2", "tgz", "txz", "webm", "webp", "wma", "wmv", "xlsx", "xz", "zip",
+    "zst",
+];
 /// Documents that hold nothing to run.
 const PLAIN_DOCUMENTS: &[&str] = &["log", "md", "pdf", "text", "txt"];
 const DOCUMENTS: &[&str] = &[
@@ -178,6 +186,11 @@ const PROGRAMS: &[&str] = &[
     "xll",
     "xnk",
 ];
+
+/// Whether a file's name says that compressing it would only cost time.
+pub(crate) fn is_compressed(name: &str) -> bool {
+    format(name).is_some_and(|format| COMPRESSED.contains(&&*format))
+}
 
 /// What Windows takes for a name's extension, in lower case. Dots and spaces at the end don't
 /// count, as for Windows, so they can't hide one.
@@ -320,6 +333,16 @@ pub fn links(text: &str, most: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_that_are_compressed_already_are_known_by_name() {
+        for name in ["Trip.MP4", "photo.jpeg", "backup.tar.gz", "Letter.docx"] {
+            assert!(is_compressed(name), "{name}");
+        }
+        for name in ["notes.txt", "disk.iso", "zip", "photo.jpg.bmp"] {
+            assert!(!is_compressed(name), "{name}");
+        }
+    }
 
     #[test]
     fn a_dangerous_end_counts_whatever_comes_before_it() {

@@ -2,18 +2,20 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use axum::body::Bytes as Body;
+use axum::body::{Body, BodyDataStream, Bytes as Part};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, FromRequestParts, Path, Query, Request, State as Shared};
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
+use futures_util::StreamExt;
 use jiff::{SignedDuration, Timestamp};
 use plop_protocol::{
     Bytes, Fixed, Hash, Id, KeyStatement, Outcome, Signature, Statement, device_id, encode_b64,
@@ -24,7 +26,9 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc::unbounded_channel;
 
 use crate::error::{Refusal, refuse};
-use crate::state::{Account, Device, DeviceState, NewTransfer, Pairing, Session, State, Tell};
+use crate::state::{
+    Account, Device, DeviceState, NewTransfer, Pairing, Session, State, Stored, Tell,
+};
 use crate::{Fake, INVITE, Verdict};
 
 type Answer = Result<Json<Value>, Refusal>;
@@ -61,11 +65,14 @@ pub(crate) fn router(fake: Arc<Fake>) -> Router {
         .route("/transfers/{id}/cancel", post(cancel))
         .route("/transfers/{id}/receipt", post(receipt))
         .route("/events", get(events))
-        .layer(DefaultBodyLimit::max((16 << 20) + (64 << 10)))
+        .layer(DefaultBodyLimit::max(MOST_CHUNK))
         .layer(middleware::from_fn_with_state(fake.clone(), interfere))
         .with_state(fake);
     Router::new().nest("/api/v1", api)
 }
+
+/// The most bytes a sealed chunk has.
+const MOST_CHUNK: usize = (16 << 20) + (64 << 10);
 
 /// Uploads of all devices at once. The real server allows this many to each.
 const MOST_UPLOADS: usize = 16;
@@ -98,7 +105,7 @@ async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next
     let _upload = if line.starts_with("PUT transfers/") {
         let upload = Upload::start(&fake);
         if upload.others >= MOST_UPLOADS {
-            return Refusal::new(429, "rate_limited").after(1).into_response();
+            return refused(request, Refusal::new(429, "rate_limited").after(1)).await;
         }
         Some(upload)
     } else {
@@ -107,9 +114,9 @@ async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next
     let date = fake.date();
     let mut response = match verdict {
         Verdict::Pass => next.run(request).await,
-        Verdict::Refuse(status, code) => Refusal::new(status, code).into_response(),
+        Verdict::Refuse(status, code) => refused(request, Refusal::new(status, code)).await,
         Verdict::RefuseFor(status, code, seconds) => {
-            Refusal::new(status, code).after(seconds).into_response()
+            refused(request, Refusal::new(status, code).after(seconds)).await
         }
         Verdict::LoseAnswer => {
             next.run(request).await;
@@ -130,13 +137,32 @@ async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next
     response
 }
 
+/// Refuses a request as Go's server does: what's left of a short one is read first. A long one is
+/// answered at once, and not listened to for a moment. Then its rest is read all the same, since
+/// closing the connection too early would lose the answer.
+async fn refused(request: Request, refusal: Refusal) -> Response {
+    const SHORT: u64 = 256 << 10;
+    let length = request.headers().get("content-length");
+    let length = length.and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    let mut rest = request.into_body().into_data_stream();
+    if length.unwrap_or(0) <= SHORT {
+        while rest.next().await.is_some_and(|part| part.is_ok()) {}
+        return refusal.into_response();
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        while rest.next().await.is_some_and(|part| part.is_ok()) {}
+    });
+    ([("connection", "close")], refusal).into_response()
+}
+
 /// An answer whose connection ends before its body does.
 fn broken(start: &'static [u8]) -> Response {
     let parts = [
-        Ok(Body::from_static(start)),
+        Ok(Part::from_static(start)),
         Err(std::io::Error::other("cut")),
     ];
-    let body = axum::body::Body::from_stream(futures_util::stream::iter(parts));
+    let body = Body::from_stream(futures_util::stream::iter(parts));
     Response::builder()
         .header("content-length", 1 << 20)
         .body(body)
@@ -837,7 +863,7 @@ async fn chunks(Shared(fake): Shared<Arc<Fake>>, who: Trusted, Path(id): Path<St
     })))
 }
 
-fn ranges<'a>(chunks: impl Iterator<Item = &'a u64>) -> Vec<[u64; 2]> {
+pub(crate) fn ranges<'a>(chunks: impl Iterator<Item = &'a u64>) -> Vec<[u64; 2]> {
     let mut ranges: Vec<[u64; 2]> = vec![];
     for chunk in chunks {
         match ranges.last_mut() {
@@ -852,26 +878,87 @@ async fn put_chunk(
     Shared(fake): Shared<Arc<Fake>>,
     who: Trusted,
     Path((id, chunk)): Path<(String, u64)>,
-    headers: HeaderMap,
-    body: Body,
-) -> Result<StatusCode, Refusal> {
-    let expected = headers.get("content-digest").and_then(|v| v.to_str().ok());
-    let hashed = body.clone();
-    let hash = tokio::task::spawn_blocking(move || digest_header(&hashed)).await;
-    if expected != hash.ok().as_deref() {
-        return refuse(422, "digest_mismatch");
+    mut request: Request,
+) -> Result<StatusCode, Response> {
+    let body = std::mem::take(request.body_mut());
+    let known = read_id(&id).and_then(|id| Ok((id, admit(&mut fake.state(), &who, &id, chunk)?)));
+    let (id, is_there) = match known {
+        Ok(known) => known,
+        Err(refusal) => {
+            *request.body_mut() = body;
+            return Err(refused(request, refusal).await);
+        }
+    };
+    let time = *fake.chunk_time.lock().unwrap();
+    let mut rest = body.into_data_stream();
+    let reading = tokio::time::timeout(time, read_chunk(&fake, &mut rest));
+    let body = match reading.await.unwrap_or(Err(Refusal::cut_short())) {
+        Ok(body) => body,
+        Err(refusal) => {
+            *request.body_mut() = Body::from_stream(rest);
+            return Err(refused(request, refusal).await);
+        }
+    };
+    if is_there {
+        return Ok(StatusCode::NO_CONTENT);
     }
-    let id = read_id(&id)?;
-    let mut state = fake.state();
-    let found = state.transfer(&who.device, &id)?;
+    let digest = request.headers().get("content-digest");
+    let kept = keep_chunk(&fake, &who, id, chunk, digest, body).await;
+    kept.map_err(Refusal::into_response)
+}
+
+/// Whether a chunk is there already, or why it isn't taken. The server says so before it reads it.
+fn admit(state: &mut State, who: &Trusted, id: &Id, chunk: u64) -> Result<bool, Refusal> {
+    let found = state.transfer(&who.device, id)?;
     if found.state != "open" {
         return refuse(409, "wrong_state");
     }
     if chunk >= found.new.chunks || who.device != found.sender {
         return refuse(400, "invalid_request");
     }
-    if !found.received.contains(&chunk) {
-        found.stored.entry(chunk).or_insert(body);
+    Ok(found.received.contains(&chunk) || found.stored.contains_key(&chunk))
+}
+
+async fn read_chunk(fake: &Fake, rest: &mut BodyDataStream) -> Result<Part, Refusal> {
+    let mut chunk = Vec::new();
+    while let Some(part) = rest.next().await {
+        let part = part.map_err(|_| Refusal::cut_short())?;
+        if chunk.len() + part.len() > MOST_CHUNK {
+            return refuse(413, "too_large");
+        }
+        chunk.extend_from_slice(&part);
+        fake.come_in(part.len()).await;
+    }
+    Ok(chunk.into())
+}
+
+async fn keep_chunk(
+    fake: &Fake,
+    who: &Trusted,
+    id: Id,
+    chunk: u64,
+    digest: Option<&HeaderValue>,
+    body: Part,
+) -> Result<StatusCode, Refusal> {
+    let expected = digest.and_then(|v| v.to_str().ok());
+    let hashed = body.clone();
+    let hash = tokio::task::spawn_blocking(move || digest_header(&hashed)).await;
+    if expected != hash.ok().as_deref() {
+        return refuse(422, "digest_mismatch");
+    }
+    let folder = fake.state().folder.clone();
+    let keep = move || Stored::keep(body, folder.as_deref());
+    let kept = tokio::task::spawn_blocking(keep).await;
+    let kept = kept.expect("keeping a chunk doesn't panic");
+    let Ok(kept) = kept else {
+        return refuse(503, "unavailable");
+    };
+    // It may have ended meanwhile.
+    let mut state = fake.state();
+    let is_there = admit(&mut state, who, &id, chunk)?;
+    let found = state.transfer(&who.device, &id)?;
+    if !is_there {
+        found.stored.entry(chunk).or_insert(Arc::new(kept));
     }
     state.renew(&id);
     state.changed(&id);
@@ -895,10 +982,12 @@ async fn get_chunk(
         // Without a time to come back, it was reported received and is gone.
         return Err(if gone { missing } else { missing.after(1) });
     };
-    let sealed = fake.alter_chunk(chunk, stored);
-    let hashed = sealed.clone();
-    let digest = tokio::task::spawn_blocking(move || digest_header(&hashed)).await;
-    let digest = digest.expect("hashing doesn't panic");
+    let read = move || {
+        let sealed = fake.alter_chunk(chunk, stored.read());
+        (digest_header(&sealed), sealed)
+    };
+    let read = tokio::task::spawn_blocking(read).await;
+    let (digest, sealed) = read.expect("reading a chunk doesn't panic");
     Ok(([("content-digest", digest)], sealed).into_response())
 }
 
@@ -916,13 +1005,17 @@ async fn received(
     who: Trusted,
     Path(id): Path<String>,
     Json(report): Json<Ranges>,
-) -> Result<StatusCode, Refusal> {
+) -> Answer {
     let id = read_id(&id)?;
     let mut state = fake.state();
     let relay = state.policy.is_relay();
     let found = state.transfer(&who.device, &id)?;
     if found.is_final() {
-        return refuse(409, "wrong_state");
+        // Its receipt overtook what was reported before.
+        return match found.state {
+            "delivered" => Ok(Json(found.describe(&who.device))),
+            _ => refuse(409, "wrong_state"),
+        };
     }
     for [first, last] in report.ranges {
         for chunk in first..=last.min(found.new.chunks - 1) {
@@ -932,9 +1025,10 @@ async fn received(
             }
         }
     }
+    let answer = found.describe(&who.device);
     state.renew(&id);
     state.changed(&id);
-    Ok(StatusCode::NO_CONTENT)
+    Ok(Json(answer))
 }
 
 #[derive(Deserialize)]

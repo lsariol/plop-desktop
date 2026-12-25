@@ -1,6 +1,8 @@
 //! What the server knows, and the protocol's rules about changing it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes as Body;
@@ -13,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::api::ranges;
 use crate::error::{Refusal, refuse};
 use crate::tags::Tags;
 
@@ -66,6 +69,49 @@ pub(crate) struct Pairing {
     pub used: bool,
 }
 
+/// A sealed chunk, in memory or in a file that goes with it.
+pub(crate) enum Stored {
+    Here(Body),
+    InFile { path: PathBuf, size: u64 },
+}
+
+impl Stored {
+    /// Keeps a chunk in a folder if there's one, under a name nothing else has.
+    pub fn keep(sealed: Body, folder: Option<&Path>) -> std::io::Result<Self> {
+        let Some(folder) = folder else {
+            return Ok(Self::Here(sealed));
+        };
+        let path = folder.join(format!("{:032x}", u128::from_be_bytes(Id::random().0)));
+        std::fs::write(&path, &sealed)?;
+        let size = sealed.len() as u64;
+        Ok(Self::InFile { path, size })
+    }
+
+    pub fn size(&self) -> u64 {
+        match self {
+            Self::Here(sealed) => sealed.len() as u64,
+            Self::InFile { size, .. } => *size,
+        }
+    }
+
+    pub fn read(&self) -> Body {
+        match self {
+            Self::Here(sealed) => sealed.clone(),
+            Self::InFile { path, .. } => {
+                std::fs::read(path).expect("nobody else touches it").into()
+            }
+        }
+    }
+}
+
+impl Drop for Stored {
+    fn drop(&mut self) {
+        if let Self::InFile { path, .. } = self {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub(crate) struct Transfer {
     pub new: NewTransfer,
     pub account: Id,
@@ -77,7 +123,7 @@ pub(crate) struct Transfer {
     pub trailer: Option<Bytes>,
     /// What it takes of the account's room.
     pub reserved: u64,
-    pub stored: BTreeMap<u64, Body>,
+    pub stored: BTreeMap<u64, Arc<Stored>>,
     pub received: BTreeSet<u64>,
     pub created_at: Timestamp,
     pub ready_at: Option<Timestamp>,
@@ -182,6 +228,8 @@ pub(crate) struct State {
     pub transfers: Vec<Transfer>,
     pub sockets: HashMap<Id, (u64, UnboundedSender<Tell>)>,
     pub policy: Policy,
+    /// Where chunks are kept, instead of in memory.
+    pub folder: Option<PathBuf>,
     /// Answers as a server did before there were default destinations, waking and kept Inboxes.
     pub is_older: bool,
     pub has_no_tags: bool,
@@ -541,15 +589,16 @@ impl State {
         let hold = self.policy.hold_seconds.map(SignedDuration::from_secs);
         let transfer = self.transfer(sender, id)?;
         if transfer.state == "open" {
-            if !transfer.missing().is_empty() {
-                return refuse(409, "missing_chunks");
+            let missing = transfer.missing();
+            if !missing.is_empty() {
+                return Err(Refusal::missing_chunks(&ranges(missing.iter())));
             }
             transfer.trailer = Some(trailer);
             transfer.state = "ready";
             transfer.ready_at = Some(Timestamp::now());
-            transfer.reserved = transfer.stored.values().map(|c| c.len() as u64).sum();
+            transfer.reserved = transfer.stored.values().map(|c| c.size()).sum();
             transfer.expires_at = hold.map(|hold| Timestamp::now() + hold);
-        } else if transfer.trailer.is_none() {
+        } else if !matches!(transfer.state, "ready" | "delivered") {
             return refuse(409, "wrong_state");
         }
         let answer = transfer.describe(sender);

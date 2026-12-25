@@ -9,7 +9,7 @@ use plop_protocol::{
     Bytes, Fixed, Id, Identity, PairingLink, Statement, StatementKind, Trust, prove_registration,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -37,11 +37,6 @@ pub(crate) const SENDING: &str = "sending";
 /// Set while a reset code is being used. If the answer is lost, the next sign-in still knows that
 /// the account started over.
 const RESETTING: &str = "resetting";
-/// Chunks in flight at once, all transfers together, counted in KiB: eight of the usual size.
-const CHUNK_BUDGET: usize = 32 << 10;
-/// Uploads at once, all transfers together. The server allows 16 and may count ones whose
-/// connection died for minutes, so this leaves room for two rounds of those.
-const UPLOADS: usize = 5;
 /// How often a request whose answer was lost is repeated before giving up.
 const TRIES: u32 = 3;
 
@@ -72,8 +67,6 @@ pub(crate) struct Session {
     pub reconnect: Notify,
     pub pairing: tokio::sync::Mutex<pairing::Pairing>,
     pub transfers: Transfers,
-    pub chunk_budget: Arc<Semaphore>,
-    pub upload_slots: Arc<Semaphore>,
     /// Held while asking for the device list, so an older answer never follows a newer one.
     pub refreshing: tokio::sync::Mutex<()>,
     /// The same for what the server says about the account.
@@ -283,8 +276,6 @@ fn start_session(
         reconnect: Notify::new(),
         pairing: tokio::sync::Mutex::default(),
         transfers: Transfers::default(),
-        chunk_budget: Arc::new(Semaphore::new(CHUNK_BUDGET)),
-        upload_slots: Arc::new(Semaphore::new(UPLOADS)),
         refreshing: tokio::sync::Mutex::default(),
         refreshing_account: tokio::sync::Mutex::default(),
         has_tags: AtomicBool::new(false),
