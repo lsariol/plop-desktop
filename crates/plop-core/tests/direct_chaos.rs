@@ -25,8 +25,7 @@ impl Chance {
     }
 }
 
-/// Returns how much went directly.
-async fn round(seed: u64) -> u64 {
+async fn round(seed: u64) {
     let mut chance = Chance(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let server = FakeServer::start().await;
     let road = Road::of(&server);
@@ -100,7 +99,6 @@ async fn round(seed: u64) -> u64 {
             let _ = desk.engine().run(resume).await;
         }
     }
-    let mut directly = 0;
     for (id, from, content) in sent.values() {
         let what = format!("the end of seed {seed}");
         let is_over = |t: &plop_core::Transfer| t.finished_at.is_some();
@@ -129,11 +127,6 @@ async fn round(seed: u64) -> u64 {
                 assert!(both <= transfer.total_bytes, "seed {seed}: {both} counted");
             }
         }
-        directly += match got.route {
-            Some(TransferRoute::Direct) => got.total_bytes,
-            Some(TransferRoute::Both { direct_bytes, .. }) => direct_bytes,
-            _ => 0,
-        };
     }
     until(|| desks.iter().all(Desk::has_no_leftovers)).await;
     for desk in &desks {
@@ -146,25 +139,31 @@ async fn round(seed: u64) -> u64 {
         });
         assert_eq!(count.count(), on_server.count(), "seed {seed}");
     }
-    directly
+
+    // After all that they still connect.
+    server.judge(|request| match request.starts_with("PUT") {
+        true => Verdict::Refuse(503, "unavailable"),
+        false => Verdict::Pass,
+    });
+    let file = desks[0].file("last.bin", &noise(20 * MIB, seed));
+    let to = desks[1].account().1;
+    let id = desks[0].send(to, None, vec![file]).await;
+    let last = desks[0].until_state(&id, TransferState::Delivered).await;
+    assert_eq!(last.route, Some(TransferRoute::Direct), "seed {seed}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn whatever_breaks_everything_arrives_whole_and_once() {
     let seeds = std::env::var("SEEDS").unwrap_or("1..3".into());
     let (from, to) = seeds.split_once("..").unwrap();
-    let (mut failed, mut directly) = (vec![], 0);
+    let mut failed = vec![];
     for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
-        match tokio::spawn(round(seed)).await {
-            Ok(bytes) => directly += bytes,
-            Err(error) => {
-                let why = error.into_panic();
-                let why = why.downcast_ref::<String>().cloned().unwrap_or_default();
-                failed.push(format!("seed {seed}: {}", &why[..why.len().min(3000)]));
-            }
+        if let Err(error) = tokio::spawn(round(seed)).await {
+            let why = error.into_panic();
+            let why = why.downcast_ref::<String>().cloned().unwrap_or_default();
+            failed.push(format!("seed {seed}: {}", &why[..why.len().min(3000)]));
         }
     }
     let count = failed.len();
     assert!(failed.is_empty(), "{count} failed:\n{}", failed.join("\n"));
-    assert!(directly > 0, "nothing went directly");
 }
