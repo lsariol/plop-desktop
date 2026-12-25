@@ -190,14 +190,15 @@ impl Transfers {
         }
     }
 
-    pub fn stop_all(&self) {
+    /// Stops every transfer's task, and returns them.
+    pub fn stop_all(&self) -> Vec<JoinHandle<()>> {
         let mut running = lock(&self.running);
         self.is_over.store(true, Ordering::Relaxed);
-        for (_, running) in running.drain() {
-            running.task.abort();
-        }
+        let tasks: Vec<_> = running.drain().map(|(_, running)| running.task).collect();
         drop(running);
+        tasks.iter().for_each(JoinHandle::abort);
         lock(&self.redirects).clear();
+        tasks
     }
 
     /// Hears what comes of sending a transfer to another device. Nothing does once the session is
