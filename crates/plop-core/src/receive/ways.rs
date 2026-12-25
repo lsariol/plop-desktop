@@ -257,7 +257,8 @@ impl<'a, 'b> Ways<'a, 'b> {
                 let timing = &self.receiving.core.options.timing;
                 self.look_at = Instant::now()
                     + match self.taker {
-                        Some(_) => timing.poll,
+                        // Often enough that the sender hears in time what came directly.
+                        Some(_) => timing.poll / 3,
                         None => timing.first_retry,
                     };
                 Ok(None)
