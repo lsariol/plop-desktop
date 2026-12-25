@@ -306,6 +306,7 @@ impl Store {
             route: tally.route(),
             saved_bytes: tally.saved_bytes,
             retries: tally.retries,
+            also_received_by: moves::also_received_by(&db, id)?,
         }))
     }
 
@@ -443,6 +444,8 @@ impl Store {
                     "DELETE FROM history WHERE transfer = ?1",
                     "DELETE FROM files WHERE transfer = ?1",
                     "DELETE FROM moves WHERE transfer = ?1",
+                    "DELETE FROM taken_back WHERE item = ?1",
+                    "DELETE FROM also_received WHERE item = ?1",
                     "DELETE FROM transfers WHERE id = ?1",
                 ] {
                     change.prepare_cached(sql)?.execute([blob(id)])?;

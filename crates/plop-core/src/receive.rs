@@ -111,8 +111,12 @@ async fn rest(
     hint: &mut watch::Receiver<Hint>,
 ) -> Result<(), Stop> {
     let mut looks = None;
-    while core.store.is_asked(&known.view.id)? {
+    loop {
+        // First, so that whatever is asked for after the check wakes this again.
         let news = *hint.borrow_and_update();
+        if !core.store.is_asked(&known.view.id)? {
+            break;
+        }
         if looks != Some(news.looks) || news.state.is_some_and(ServerState::is_final) {
             looks = Some(news.looks);
             match session.api.transfer(&known.view.id).await {

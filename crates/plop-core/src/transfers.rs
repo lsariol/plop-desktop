@@ -405,14 +405,18 @@ pub(crate) async fn catch_up(core: &Arc<Core>, session: &Arc<Session>) -> Result
     }
     // Oldest first, as they were sent.
     for transfer in listed.iter().rev() {
-        changed(core, session, transfer.id, transfer.state)?;
+        changed(core, session, transfer.id, transfer.state).await?;
     }
     let used = listed.iter().filter(|t| t.destination_id == session.me);
-    retire_keys(core, session, published, used.map(|t| t.key_no)).await
+    retire_keys(core, session, published, used.map(|t| t.key_no)).await?;
+    for id in core.store.all_taken_back()? {
+        send::check_taken_back(core, session, &id).await?;
+    }
+    Ok(())
 }
 
 /// Starts work on a transfer the server says is new or changed, if there's any to do.
-pub(crate) fn changed(
+pub(crate) async fn changed(
     core: &Arc<Core>,
     session: &Arc<Session>,
     id: Id,
@@ -420,6 +424,12 @@ pub(crate) fn changed(
 ) -> Result<()> {
     if session.transfers.is_running(&id) || core.store.is_damaged(&id)? {
         return Ok(());
+    }
+    if core.store.taken_back(&id)?.is_some() {
+        return match state {
+            ServerState::Delivered => send::check_taken_back(core, session, &id).await,
+            _ => Ok(()),
+        };
     }
     let direction = match core.store.transfer(&id)? {
         None => match core.store.forgotten(&id)? {
@@ -567,7 +577,11 @@ pub(crate) async fn redirect(core: &Arc<Core>, transfer: Id, to: Id) -> Result<O
     lock(&session.transfers.redirects).insert(transfer, waits);
     if !core.store.redirect(&transfer, &to)? {
         lock(&session.transfers.redirects).remove(&transfer);
-        return Err(too_late());
+        // It ended since it was looked at just now.
+        return Err(match find_any(core, &transfer)?.view.state {
+            TransferState::Delivered => Error::Delivered,
+            _ => too_late(),
+        });
     }
     core.show(&transfer)?;
     if !session.transfers.hint(&transfer, None) {

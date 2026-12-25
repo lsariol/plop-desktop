@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use common::{CHUNK, Desk, Phone, noise, until};
 use plop_core::{
-    Command, Connection, Id, ProblemKind, Reply, Stage, TransferRoute, TransferState, Trouble,
+    Command, Connection, Event, Id, ProblemKind, Reply, Stage, TransferRoute, TransferState,
+    Trouble,
 };
 use plop_fake::{FakeServer, Verdict};
 use plop_protocol::Outcome;
@@ -298,7 +299,187 @@ async fn a_send_goes_to_another_device_and_keeps_its_place() {
         second.sign_for(&new, Outcome::Delivered);
         desk.until_state(&new, TransferState::Delivered).await;
         desk.until_state(&later, TransferState::Sent).await;
+        desk.stop();
+        desk.start();
+        assert_eq!(places(&desk), wanted, "also after a restart");
     }
+}
+
+/// Lets the desk believe that a phone is connected.
+async fn come_online(server: &FakeServer, desk: &mut Desk, phone: &Phone<'_>) {
+    let presence = json!({"type": "presence", "device_id": phone.id, "online": true});
+    server.tell(&phone.desk, presence);
+    let id = phone.id;
+    desk.until("the phone's connection", |s| {
+        s.devices.iter().any(|d| d.id == id && d.online)
+    })
+    .await;
+}
+
+/// The names of the devices that received an item besides the one it went to last, as the snapshot
+/// and the library have them.
+async fn also_received_by(desk: &Desk, item: Id) -> Vec<String> {
+    let snapshot = desk.snapshot();
+    let shown = snapshot.transfers.iter().find(|t| t.id == item).unwrap();
+    let details = desk.engine().item(item).await.unwrap().unwrap();
+    assert_eq!(shown.also_received_by, details.also_received_by);
+    let names = shown.also_received_by.iter().map(|d| d.name.clone());
+    names.collect()
+}
+
+/// A device that was offline when it was taken back from it may have received it before that, and
+/// says so once it's connected again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_receipt_that_comes_after_a_redirect_is_shown_on_the_item() {
+    let (server, mut desk) = start().await;
+    let first = Phone::new(&server, &mut desk).await;
+    let second = Phone::new(&server, &mut desk).await;
+    let third = Phone::new(&server, &mut desk).await;
+    let old = desk.send(first.id, Some("hello"), vec![]).await;
+    let mut item = old;
+    let mut taken_back = vec![];
+    for phone in [&second, &third] {
+        desk.until_state(&item, TransferState::Sent).await;
+        taken_back.push(item);
+        let answer = redirect(&desk, item, phone.id).await;
+        let Ok(Reply::Sending(new)) = answer else {
+            panic!("{answer:?}");
+        };
+        item = new;
+    }
+    desk.until_state(&item, TransferState::Sent).await;
+    third.sign_for(&item, Outcome::Delivered);
+    desk.until_state(&item, TransferState::Delivered).await;
+    assert!(also_received_by(&desk, item).await.is_empty());
+
+    // The first one's comes while this PC listens.
+    let mut events = desk.engine().events();
+    first.sign_for(&taken_back[0], Outcome::Delivered);
+    let received = |t: &plop_core::Transfer| t.also_received_by.iter().any(|d| d.id == first.id);
+    desk.until_transfer(&item, "the late receipt", received)
+        .await;
+    loop {
+        match events.next().await.expect("the engine runs") {
+            Event::Library(change) if change.changed == [item] => break,
+            _ => {}
+        }
+    }
+    // The second one's while Plop is closed.
+    desk.stop();
+    second.sign_for(&taken_back[1], Outcome::Delivered);
+    desk.start();
+    assert_eq!(also_received_by(&desk, item).await.len(), 1);
+    desk.until_transfer(&item, "both", |t| t.also_received_by.len() == 2)
+        .await;
+    desk.stop();
+    desk.start();
+    assert_eq!(also_received_by(&desk, item).await.len(), 2);
+    let shown = desk.snapshot().transfers;
+    assert_eq!(shown.len(), 1);
+    assert_eq!((shown[0].id, shown[0].peer), (item, third.id));
+}
+
+/// The server's word alone isn't enough: only the device's signature is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_delivery_without_a_valid_receipt_isnt_shown() {
+    let (server, mut desk) = start().await;
+    let first = Phone::new(&server, &mut desk).await;
+    let second = Phone::new(&server, &mut desk).await;
+    let old = desk.send(first.id, Some("hello"), vec![]).await;
+    desk.until_state(&old, TransferState::Sent).await;
+    let answer = redirect(&desk, old, second.id).await;
+    let Ok(Reply::Sending(new)) = answer else {
+        panic!("{answer:?}");
+    };
+    let forged = second.receipt_by(&second.identity, &old, Outcome::Delivered);
+    server.claim_delivery(&old, forged);
+    let looks = asked(&server, &old);
+    server.cut_events();
+    until(|| asked(&server, &old) > looks).await;
+    desk.until_state(&new, TransferState::Sent).await;
+    second.sign_for(&new, Outcome::Delivered);
+    desk.until_state(&new, TransferState::Delivered).await;
+    assert!(also_received_by(&desk, new).await.is_empty());
+    assert_eq!(desk.snapshot().transfers.len(), 1);
+}
+
+/// The server had everything, but its answer got lost. So this PC calls it "sending" while the
+/// first device puts it in its place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_answer_doesnt_make_a_redirect_send_it_twice() {
+    let server = FakeServer::start().await;
+    // So there's time for a receipt that's on its way.
+    let mut desk = Desk::with(|o| o.timing.first_retry = Duration::from_secs(20));
+    desk.register(&server).await;
+    let first = Phone::new(&server, &mut desk).await;
+    let second = Phone::new(&server, &mut desk).await;
+    come_online(&server, &mut desk, &first).await;
+    server.judge(|request| match request.ends_with("/complete") {
+        true => Verdict::LoseAnswer,
+        false => Verdict::Pass,
+    });
+    let id = desk.send(first.id, Some("hello"), vec![]).await;
+    desk.until_transfer(&id, "trouble", |t| t.trouble.is_some())
+        .await;
+    assert_eq!(state_on(&server, &id), "ready");
+    let known = desk.until_transfer(&id, "it", |_| true).await;
+    assert_eq!(known.state, TransferState::Sending);
+    let signing = async {
+        until(|| state_on(&server, &id) == "canceled").await;
+        first.sign_for(&id, Outcome::Delivered);
+    };
+    let (answer, ()) = tokio::join!(redirect(&desk, id, second.id), signing);
+    assert_eq!(answer, Err(ProblemKind::Delivered));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn whats_declined_meanwhile_isnt_sent_there_again() {
+    let (server, mut desk) = start().await;
+    let first = Phone::new(&server, &mut desk).await;
+    let second = Phone::new(&server, &mut desk).await;
+    let id = desk.send(first.id, Some("hello"), vec![]).await;
+    desk.until_state(&id, TransferState::Sent).await;
+    cut_off(&server);
+    desk.until("being offline", |s| s.connection != Connection::Online)
+        .await;
+    for to in [second.id, first.id] {
+        assert_eq!(redirect(&desk, id, to).await, Ok(Reply::Done));
+    }
+    first.sign_for(&id, Outcome::Declined);
+    server.stop_judging();
+    desk.until_state(&id, TransferState::Declined).await;
+    assert_eq!(desk.snapshot().transfers.len(), 1);
+}
+
+/// Its new device was removed before it could go there. Then it's over, under that device's name.
+#[tokio::test(flavor = "multi_thread")]
+async fn whats_meant_for_a_device_that_was_removed_goes_nowhere() {
+    let (server, mut desk) = start().await;
+    let first = Phone::new(&server, &mut desk).await;
+    let second = Phone::new(&server, &mut desk).await;
+    let id = desk.send(first.id, Some("hello"), vec![]).await;
+    desk.until_state(&id, TransferState::Sent).await;
+    // This PC can't take anything back yet, but hears of the removal.
+    server.judge(|request| match request.contains("transfers/") {
+        true => Verdict::Refuse(503, "unavailable"),
+        false => Verdict::Pass,
+    });
+    assert_eq!(redirect(&desk, id, second.id).await, Ok(Reply::Done));
+    desk.run(Command::Revoke {
+        device: second.id,
+        keep: vec![],
+        remove: vec![],
+        keep_received: false,
+    })
+    .await;
+    server.stop_judging();
+    let failed = desk.until_state(&id, TransferState::Failed).await;
+    assert_eq!(failed.reason.as_deref(), Some("destination_revoked"));
+    assert_eq!(failed.peer, second.id);
+    first.sign_for(&id, Outcome::Delivered);
+    let received = |t: &plop_core::Transfer| t.also_received_by.iter().any(|d| d.id == first.id);
+    let known = desk.until_transfer(&id, "the late receipt", received).await;
+    assert_eq!(known.state, TransferState::Failed);
 }
 
 #[tokio::test(flavor = "multi_thread")]

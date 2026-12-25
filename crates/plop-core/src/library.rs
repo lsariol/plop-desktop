@@ -119,6 +119,7 @@ pub(crate) fn change(before: Option<&Transfer>, now: &StoredTransfer) -> Option<
             t.files.clone(),
             t.tags.clone(),
             t.folder.clone(),
+            t.also_received_by.clone(),
         )
     };
     let is_same = before.is_some_and(|before| shown(before) == shown(&now.view));

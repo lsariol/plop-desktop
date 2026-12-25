@@ -10,7 +10,7 @@ use jiff::civil::Date;
 use plop_protocol::Id;
 use serde::{Deserialize, Serialize};
 
-use super::{Direction, TransferRoute, TransferState};
+use super::{Direction, Recipient, TransferRoute, TransferState};
 pub use crate::kinds::Kind;
 
 /// How many characters of a message an [`Item`] has.
@@ -85,6 +85,8 @@ pub struct ItemDetails {
     pub route: Option<TransferRoute>,
     pub saved_bytes: u64,
     pub retries: u32,
+    /// As in [`Transfer::also_received_by`](crate::Transfer::also_received_by).
+    pub also_received_by: Vec<Recipient>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
