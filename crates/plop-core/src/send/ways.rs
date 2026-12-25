@@ -263,6 +263,12 @@ impl<'a> Ways<'a> {
             // It arrived over an earlier connection.
             self.arrived_directly(chunk)?;
         }
+        // What it doesn't have goes again, without asking the server.
+        for chunk in std::mem::take(&mut self.unsure) {
+            if !self.there.contains(chunk) {
+                self.taken.remove(chunk);
+            }
+        }
         let waiting = self.uploads.iter();
         let waiting = waiting.filter(|(_, upload)| !upload.begun.load(Ordering::Relaxed));
         for chunk in waiting.map(|(chunk, _)| *chunk).collect::<Vec<_>>() {
@@ -400,7 +406,13 @@ impl<'a> Ways<'a> {
     /// Asks which chunks arrived before a connection ended. The others go again.
     async fn ask(&mut self) -> Result<(), Stop> {
         let Sending { session, id, .. } = self.sending;
-        let status = session.api.chunks(id).await?;
+        let status = match session.api.chunks(id).await.map_err(Stop::from) {
+            Err(stop) if stop.is_about_server() && self.is_direct() => {
+                self.ask_at = Instant::now() + REPORTS;
+                return Ok(());
+            }
+            status => status?,
+        };
         let has = [status.stored, status.received].concat();
         let has = ChunkSet::from_ranges(self.there.total(), &has);
         for chunk in std::mem::take(&mut self.unsure) {
