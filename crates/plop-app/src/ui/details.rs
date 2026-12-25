@@ -15,18 +15,19 @@ use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 use plop_core::{Command, Direction, Id, ItemDetails, ItemFile, Kind, Transfer, TransferState};
 
-use super::items::menu::{offer_words, take};
-use super::items::{card_of, number};
+use super::items::card_of;
+use super::items::menu::{offer_name, offer_words, take};
 use super::scroll::{reach, scroll};
 use super::shelf::MARGIN;
 use super::tagging::{Tagging, worn_by};
 use super::widgets::{
-    self, big, icon, main_button, plain_button, soft, state, strong, symbol_and_words,
-    symbol_button, symbol_switch, text_button,
+    self, big, icon, main_button, plain_button, soft, state, steady_digits, strong,
+    symbol_and_words, symbol_button, symbol_switch, text_button,
 };
-use crate::app::{Asking, News, Plop};
+use crate::app::{Asking, InSight, News, Plop};
 use crate::dates;
 use crate::library::{self, Face, details_of, transfer_of};
+use crate::pace;
 use crate::present::{self, Card, Offer, Part, Tone};
 use crate::removing::{self, DELETE, FORGET, Question};
 use crate::text::{self, plain};
@@ -132,9 +133,21 @@ impl Details {
                     }
                 }
                 News::Everything => this.read(cx),
+                News::Replaced { old, new } if *old == this.id => {
+                    this.id = *new;
+                    this.follow(cx);
+                }
+                News::Replaced { .. } => {}
                 News::Tags => {}
             }),
             cx.observe(&thumbnails, |_, _, cx| cx.notify()),
+            // What had the keyboard is gone, such as "Cancel" once it's over.
+            cx.on_focus_lost(window, |this, window, cx| {
+                let plop = this.plop.read(cx);
+                if plop.asking.is_none() && plop.in_sight == InSight::Thing(this.id) {
+                    this.focus.focus(window, cx);
+                }
+            }),
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.look_for_files(cx);
@@ -228,8 +241,14 @@ impl Details {
         self.tagging.update(cx, |tagging, cx| {
             tagging.show([details.item.id].into(), &worn, cx)
         });
+        let transfer = Transfer {
+            route: details.route,
+            saved_bytes: details.saved_bytes,
+            retries: details.retries,
+            ..transfer_of(&details.item, details.text.as_ref(), &details.files)
+        };
         self.whole = Some(Whole {
-            transfer: transfer_of(&details.item, details.text.as_ref(), &details.files),
+            transfer,
             details,
             is_over: true,
         });
@@ -304,7 +323,8 @@ impl Details {
 
     // Drawing
 
-    fn top(&self, cx: &mut Context<Self>) -> Div {
+    /// What can always be pressed, however far the rest is scrolled.
+    fn bar(&self, cx: &mut Context<Self>) -> Div {
         let go = |to: fn() -> Went, cx: &Context<Self>| {
             let this = cx.entity();
             move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
@@ -333,8 +353,19 @@ impl Details {
                     },
                 ))
             });
+        let is_scrolled = self.scroll.offset().y < px(0.);
         h_flex()
+            .debug_selector(|| "bar".into())
+            .flex_none()
+            .px(px(MARGIN))
+            .pt(px(20.))
+            .pb(px(12.))
             .gap(px(8.))
+            .border_b_1()
+            .border_color(match is_scrolled {
+                true => color(cx.colors().border),
+                false => gpui::transparent_black(),
+            })
             .child(plain_button("back", "Back", cx).on_click(go(|| Went::Back, cx)))
             .child(div().flex_1())
             .children(favorite)
@@ -472,24 +503,37 @@ impl Details {
             [file] if is_one => self.file_buttons(file, true, cx),
             _ => vec![],
         };
-        let offers = card.offers.iter().enumerate();
-        let offers = offers.filter(|(_, offer)| match offer {
+        let offers = card.offers.iter().filter(|offer| match offer {
             // A single file's own buttons know whether it's still there.
             Offer::ShowInFolder => !is_one,
             Offer::Copy(Part::Photos) => self.missing.is_empty(),
             _ => true,
         });
         let copied = self.plop.read(cx).copied;
-        buttons.extend(offers.map(|(n, offer)| {
+        buttons.extend(offers.map(|offer| {
             let words = match offer {
                 Offer::Copy(part) if copied == Some((id, *part)) => "Copied",
                 offer => offer_words(offer, card, files.len()),
             };
             let offer = offer.clone();
-            plain_button(("offer", n), words, cx)
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.plop.update(cx, |plop, cx| take(plop, id, &offer, cx));
-                }))
+            let name = offer_name(&offer);
+            let why_not = card.why_not_pause.filter(|_| offer == Offer::Pause);
+            let button = plain_button(name, words, cx).unless(why_not, words);
+            // Room for "Resume" too, so what's next to it stays where it is.
+            let button = match name {
+                "pause" => button.min_width(em(100.)),
+                _ => button,
+            };
+            let button = button.on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
+                // Pausing and going on share a button, so a double-click would do both.
+                if click.click_count() > 1 && matches!(offer, Offer::Pause | Offer::Resume) {
+                    return;
+                }
+                this.plop.update(cx, |plop, cx| take(plop, id, &offer, cx));
+            }));
+            div()
+                .debug_selector(|| name.into())
+                .child(button)
                 .into_any_element()
         }));
         let row = h_flex().flex_wrap().gap(px(8.)).children(buttons);
@@ -502,6 +546,7 @@ impl Details {
         at: usize,
         file: &ItemFile,
         look: Option<&Look>,
+        moved: Option<u64>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = cx.colors();
@@ -535,7 +580,7 @@ impl Details {
         };
         let detail = match is_missing {
             true => "Moved or deleted".to_owned(),
-            false => text::size(file.size),
+            false => file_words(file.size, moved),
         };
         let words = if is_chosen { p.on_selected } else { p.text };
         let choose = div()
@@ -559,7 +604,11 @@ impl Details {
                         .min_w_0()
                         .text_color(color(words))
                         .child(super::tile::name(&name))
-                        .child(soft(detail, cx).when(is_chosen, |s| s.text_color(color(words)))),
+                        .child(
+                            soft(detail, cx)
+                                .font_features(steady_digits())
+                                .when(is_chosen, |s| s.text_color(color(words))),
+                        ),
                 ),
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
@@ -641,9 +690,49 @@ impl Details {
         )
     }
 
-    /// Who, when, how much and how it went.
-    fn facts(&self, whole: &Whole, card: &Card, cx: &App) -> Div {
-        let p = cx.colors();
+    /// How it's going or how it went. None for what simply arrived.
+    fn standing(&self, whole: &Whole, card: &Card, cx: &App) -> Option<Div> {
+        let direction = whole.details.item.direction;
+        let (tone, how) = card.state.clone();
+        if tone == Tone::Good && direction == Direction::Incoming {
+            return None;
+        }
+        let shown = state(tone, how, cx)
+            .font_features(steady_digits())
+            .when(tone == Tone::Calm, |s| {
+                s.text_color(color(cx.colors().text))
+            });
+        let progress = card.progress.map(|done| progress(direction, done, cx));
+        // Its place is there all the while something moves, so nothing jumps when it's known.
+        let pace = card.progress.filter(|_| card.why.is_none()).map(|_| {
+            let words = match card.is_paused {
+                true => present::percent(&whole.transfer),
+                false => {
+                    let known = [&card.rate, &card.time_left].into_iter().flatten();
+                    known.cloned().collect::<Vec<_>>().join(", ")
+                }
+            };
+            soft(words, cx)
+                .debug_selector(|| "pace".into())
+                .font_features(steady_digits())
+                .line_height(em(20.))
+                .min_h(em(20.))
+        });
+        let why = card.why.clone();
+        let why = why.map(|why| soft(why, cx).line_height(em(20.)));
+        Some(
+            v_flex()
+                .debug_selector(|| "standing".into())
+                .gap(px(6.))
+                .child(shown)
+                .children(progress)
+                .children(pace)
+                .children(why),
+        )
+    }
+
+    /// Who, when, how much and what happened.
+    fn facts(&self, whole: &Whole, cx: &App) -> Div {
         let item = &whole.details.item;
         let direction = item.direction;
         let fact = |name: &'static str, what: AnyElement| {
@@ -653,13 +742,11 @@ impl Details {
                 .child(what)
         };
         let words = |words: String| div().min_w_0().child(words).into_any_element();
-        let (tone, how) = card.state.clone();
-        let is_plain = tone == Tone::Good && direction == Direction::Incoming;
-        let progress = card.progress.map(|done| progress(direction, done, cx));
         let from = match direction {
             Direction::Incoming => "From",
             Direction::Outgoing => "To",
         };
+        let also = present::also_received(&whole.details.also_received_by);
         let steps = (whole.details.history.len() > 1).then(|| {
             let rows = whole.details.history.iter().map(|step| {
                 h_flex()
@@ -676,22 +763,12 @@ impl Details {
         });
         v_flex()
             .gap(px(14.))
-            .when(!is_plain, |s| {
-                let shown =
-                    state(tone, how, cx).when(tone == Tone::Calm, |s| s.text_color(color(p.text)));
-                s.child(
-                    v_flex()
-                        .gap(px(6.))
-                        .child(shown)
-                        .children(progress)
-                        .children(
-                            card.why
-                                .clone()
-                                .map(|why| soft(why, cx).line_height(em(20.))),
-                        ),
-                )
-            })
-            .child(fact(from, words(plain(&item.peer_name))))
+            .child(
+                fact(from, words(plain(&item.peer_name))).children(also.map(|words| {
+                    let line = soft(words, cx);
+                    line.debug_selector(|| "also received".into())
+                })),
+            )
             .child(fact("When", words(day_and_time(item.at))))
             .when(item.file_count > 0, |s| {
                 let files = text::count(item.file_count as usize, "file", "files");
@@ -703,6 +780,52 @@ impl Details {
                 place.debug_selector(|| "saved in".into())
             }))
             .children(steps)
+    }
+
+    /// How it goes or went in full, for someone who asks. None when nothing is known of it.
+    fn transfer(&self, whole: &Whole, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let facts = pace::facts(&whole.transfer);
+        if facts.is_empty() {
+            return None;
+        }
+        let is_open = self.plop.read(cx).preferences.shows_transfer;
+        let (symbol, spoken) = match is_open {
+            true => ("chevron-up", "Hide the transfer details"),
+            false => ("chevron-down", "Show the transfer details"),
+        };
+        let button = symbol_and_words("transfer", symbol, "Transfer details", cx)
+            .accessibility_label(spoken)
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.plop.update(cx, |plop, cx| {
+                    plop.change(cx, |p| p.shows_transfer = !is_open);
+                });
+            }));
+        let rows = facts.into_iter().map(|(name, words)| {
+            h_flex()
+                .items_start()
+                .gap(px(12.))
+                .text_size(em(14.))
+                .line_height(em(20.))
+                .child(soft(name, cx).flex_none().w(em(124.)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_features(steady_digits())
+                        .child(words),
+                )
+        });
+        let list = is_open.then(|| {
+            v_flex()
+                .debug_selector(|| "transfer details".into())
+                .gap(px(4.))
+                .children(rows)
+        });
+        let content = v_flex()
+            .gap(px(12.))
+            .child(h_flex().child(button))
+            .children(list);
+        Some(reach("transfer", content).into_any_element())
     }
 
     fn removing(&self, whole: &Whole, cx: &mut Context<Self>) -> AnyElement {
@@ -763,7 +886,11 @@ impl Details {
         let preview = chosen.map(|file| self.preview(file, large.as_ref(), height, cx));
         let rows: Vec<_> = shown
             .zip(&small)
-            .map(|((at, file), look)| self.file_row(at, file, look.as_ref(), cx))
+            .map(|((at, file), look)| {
+                let moving = whole.transfer.files.get(at).filter(|_| !whole.is_over);
+                let moved = moving.map(|file| file.done_bytes);
+                self.file_row(at, file, look.as_ref(), moved, cx)
+            })
             .collect();
         let hidden = files.len().saturating_sub(self.files_shown);
         let more = (hidden > 0).then(|| {
@@ -795,16 +922,28 @@ impl Details {
                 .child(strong("Tags"))
                 .child(self.tagging.clone())
         });
+        // What's still on its way is looked at for how it goes, so that never needs scrolling.
+        let is_above = !has_columns && !whole.is_over;
+        let (above, beside) = match self.standing(whole, &card, cx) {
+            standing if is_above => (standing, None),
+            standing => (None, standing),
+        };
+        let facts = v_flex()
+            .gap(px(14.))
+            .children(beside)
+            .child(self.facts(whole, cx));
         let right = v_flex()
             .min_w_0()
             .gap(px(24.))
-            .child(self.facts(whole, &card, cx))
+            .child(facts)
+            .children(self.transfer(whole, cx))
             .children(tags)
             .when(whole.is_over, |s| s.child(self.removing(whole, cx)));
         let title = v_flex()
             .gap(px(14.))
             .child(big(title, 22.).line_clamp(2).text_ellipsis())
-            .children(self.actions(whole, &card, cx));
+            .children(self.actions(whole, &card, cx))
+            .children(above);
         let content = v_flex().gap(px(20.)).child(title);
         match has_columns {
             true => content.child(
@@ -815,6 +954,19 @@ impl Details {
                     .child(right.flex_none().w(em(290.))),
             ),
             false => content.child(left).child(right.pt(px(8.))),
+        }
+    }
+}
+
+/// A file's size, and while it's on its way how much of it has moved.
+fn file_words(size: u64, moved: Option<u64>) -> String {
+    let words = text::size(size);
+    match moved {
+        None | Some(0) => words,
+        Some(moved) if moved >= size => format!("{words}, done"),
+        Some(moved) => {
+            let part = u128::from(moved) * 100 / u128::from(size);
+            format!("{words}, {part}%")
         }
     }
 }
@@ -852,21 +1004,18 @@ fn progress(direction: Direction, done: f32, cx: &App) -> impl IntoElement + use
 impl Render for Details {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
-        let id = number(&self.id);
         let content = container_query(move |room, window, cx| {
             this.update(cx, |this, cx| {
                 let width = f32::from(room.width) - 2. * MARGIN;
                 let content = v_flex()
                     .px(px(MARGIN))
-                    .pt(px(24.))
+                    .pt(px(8.))
                     .pb(px(32.))
-                    .gap(px(20.))
-                    .child(reach("top row", this.top(cx)))
                     .child(this.content(width, window, cx));
-                scroll(("details", id), content).handle(this.scroll.clone())
+                scroll("all of it", content).handle(this.scroll.clone())
             })
         });
-        div()
+        v_flex()
             .id("details")
             .debug_selector(|| "details".into())
             .size_full()
@@ -874,6 +1023,22 @@ impl Render for Details {
             .aria_label("Details")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::press))
-            .child(content)
+            .child(self.bar(cx))
+            .child(div().flex_1().min_h_0().child(content))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_words;
+
+    #[test]
+    fn a_file_says_how_much_of_it_has_moved() {
+        assert_eq!(file_words(2048, None), "2.0 KB");
+        assert_eq!(file_words(2048, Some(0)), "2.0 KB");
+        assert_eq!(file_words(2048, Some(2047)), "2.0 KB, 99%");
+        assert_eq!(file_words(2048, Some(2048)), "2.0 KB, done");
+        assert_eq!(file_words(u64::MAX, Some(u64::MAX / 2)), "16777216 TB, 49%");
+        assert_eq!(file_words(0, Some(0)), "0 bytes");
     }
 }

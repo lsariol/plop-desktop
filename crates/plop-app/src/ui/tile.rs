@@ -8,7 +8,7 @@ use gpui::{
 use gpui_component::{h_flex, v_flex};
 
 use super::shelf::picture_height;
-use super::widgets::{icon, soft, tag_dot, tone_look};
+use super::widgets::{icon, soft, steady_digits, tag_dot, tone_look};
 use plop_core::Kind;
 
 use crate::library::{Face, Shot, TagLook, Thing, split_ending};
@@ -25,6 +25,8 @@ const SMALL_PICTURE: f32 = 48.;
 const SEAM: f32 = 2.;
 /// Tags shown as dots before "and more" is meant by the last one.
 const MOST_DOTS: usize = 4;
+/// Room for how fast something moves and how much of it has, whatever the numbers are.
+const ROOM_FOR_RATE: f32 = 76.;
 /// A line with less room leaves the names of tags out.
 const ROOM_FOR_TAGS: f32 = 700.;
 
@@ -151,7 +153,7 @@ pub fn tile(thing: &Thing, width: f32, looks: &[Option<Look>], marks: Marks, cx:
                     let tint = if marks.is_selected { detail } else { p.success };
                     s.child(icon("check", tint, 14.))
                 })
-                .child(div().flex_none().child(thing.time.clone())),
+                .child(time_or_rate(thing).flex_none()),
         );
     div()
         .relative()
@@ -178,6 +180,12 @@ pub fn tile(thing: &Thing, width: f32, looks: &[Option<Look>], marks: Marks, cx:
         .when(marks.has_focus, |s| {
             s.child(outline(-5., 2., ROUND + 4., p.accent))
         })
+}
+
+/// While something moves, how fast it does says more than when it began.
+fn time_or_rate(thing: &Thing) -> Div {
+    let words = thing.rate.as_ref().unwrap_or(&thing.time);
+    div().font_features(steady_digits()).child(words.clone())
 }
 
 /// Says that something is selected, whatever the colors are.
@@ -344,13 +352,20 @@ fn marking(thing: &Thing, marks: Marks, cx: &App) -> Vec<AnyElement> {
         Some((tone, words)) => {
             let (symbol, tint) = tone_look(*tone, cx);
             let tint = if *tone == Tone::Calm { p.text } else { tint };
-            Some((symbol, tint, words.clone()))
+            let symbol = if thing.is_paused { "pause" } else { symbol };
+            let words = match &thing.time_left {
+                Some(left) => format!("{words}, {left}"),
+                None => words.clone(),
+            };
+            Some((symbol, tint, words))
         }
     };
     let badge = state.map(|(symbol, tint, words)| {
         h_flex()
             .absolute()
             .left(px(8.))
+            .max_w(relative(0.94))
+            .font_features(steady_digits())
             .bottom(px(if thing.progress.is_some() { 14. } else { 8. }))
             .px(px(9.))
             .py(px(3.))
@@ -364,7 +379,7 @@ fn marking(thing: &Thing, marks: Marks, cx: &App) -> Vec<AnyElement> {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(color(tint))
             .child(icon(symbol, tint, 14.))
-            .child(words)
+            .child(div().min_w_0().truncate().child(words))
             .into_any_element()
     });
     let progress = thing.progress.map(|done| {
@@ -683,9 +698,10 @@ pub fn line(thing: &Thing, width: f32, look: Option<&Look>, marks: Marks, cx: &A
                 .into_any_element(),
         },
     };
-    let about = match (&thing.why, &thing.size) {
+    // While something moves, how long it takes matters more than how large it is.
+    let about = match (&thing.why, thing.time_left.as_ref().or(thing.size.as_ref())) {
         (Some(why), _) => format!("{}. {why}", thing.peer),
-        (None, Some(size)) => format!("{}, {size}", thing.peer),
+        (None, Some(more)) => format!("{}, {more}", thing.peer),
         (None, None) => thing.peer.clone(),
     };
     let state = match &thing.state {
@@ -714,6 +730,7 @@ pub fn line(thing: &Thing, width: f32, look: Option<&Look>, marks: Marks, cx: &A
                 )
                 .child(
                     soft(about, cx)
+                        .font_features(steady_digits())
                         .line_height(em(19.))
                         .truncate()
                         .text_color(color(detail)),
@@ -730,10 +747,12 @@ pub fn line(thing: &Thing, width: f32, look: Option<&Look>, marks: Marks, cx: &A
             v_flex()
                 .flex_none()
                 .items_end()
+                .when(thing.progress.is_some(), |s| s.min_w(em(ROOM_FOR_RATE)))
+                .font_features(steady_digits())
                 .text_size(em(13.))
                 .line_height(em(19.))
                 .text_color(color(detail))
-                .child(thing.time.clone())
+                .child(time_or_rate(thing))
                 .children(state.map(|(tint, state)| {
                     let tint = if marks.is_selected {
                         p.on_selected

@@ -25,11 +25,11 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, AssetSource, Context, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    InteractiveElement as _, IntoElement, ParentElement as _, Point, Render, ScrollHandle,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use gpui_component::{WindowExt as _, h_flex, v_flex};
-use plop_core::Direction;
+use plop_core::{Command, Direction};
 
 use crate::app::{Page, Plop, window_number};
 use crate::dates;
@@ -93,6 +93,8 @@ pub struct Shell {
     thumbnails: Entity<Thumbnails>,
     asks: bool,
     page: Page,
+    /// Of the page that's open, unless it's Received or Sent, which keep their place.
+    scroll: ScrollHandle,
     first_click: FirstClick,
     was_signed_in: bool,
     /// The window is open long enough to say what it's waiting for. Usually it never waits.
@@ -125,6 +127,7 @@ impl Shell {
                 let page = this.plop.read(cx).page;
                 if std::mem::replace(&mut this.page, page) != page {
                     this.first_click.wait();
+                    this.scroll.set_offset(Point::default());
                 }
                 cx.notify();
             }),
@@ -142,6 +145,7 @@ impl Shell {
             }),
         ];
         let thumbnails = Thumbnails::new(cx);
+        let scroll = ScrollHandle::new();
         let page = |direction, window: &mut Window, cx: &mut Context<Self>| {
             let (plop, thumbnails) = (plop.clone(), thumbnails.clone());
             cx.new(|cx| Items::new(plop, thumbnails, direction, window, cx))
@@ -150,12 +154,14 @@ impl Shell {
             welcome: cx.new(|cx| Welcome::new(plop.clone(), window, cx)),
             received: page(Direction::Incoming, window, cx),
             sent: page(Direction::Outgoing, window, cx),
-            composer: cx.new(|cx| Composer::new(plop.clone(), Place::Page, window, cx)),
-            tags: cx.new(|cx| Tags::new(plop.clone(), cx)),
+            composer: cx
+                .new(|cx| Composer::new(plop.clone(), Place::Page, scroll.clone(), window, cx)),
+            tags: cx.new(|cx| Tags::new(plop.clone(), scroll.clone(), cx)),
             thumbnails,
             plop,
             asks: false,
             page: Page::default(),
+            scroll,
             first_click: FirstClick::default(),
             was_signed_in: false,
             has_waited: false,
@@ -207,8 +213,8 @@ impl Shell {
             Page::Send => self.composer.clone().into_any_element(),
             Page::Sent => self.sent.clone().into_any_element(),
             Page::Tags => self.tags.clone().into_any_element(),
-            Page::Devices => devices::page(&self.plop, cx),
-            Page::Settings => settings::page(&self.plop, cx),
+            Page::Devices => devices::page(&self.plop, &self.scroll, cx),
+            Page::Settings => settings::page(&self.plop, &self.scroll, cx),
         };
         let plop = self.plop.read(cx);
         let problem = plop
@@ -240,6 +246,36 @@ impl Shell {
                     .child(div().flex_1().min_h_0().child(content)),
             );
         drop_area("window", content, add, cx).into_any_element()
+    }
+
+    /// Closes what's open on the page. If nothing is, goes to the top of it. What was written
+    /// stays, and the keyboard is still at the page's name for the next time.
+    fn lead_back(&mut self, cx: &mut Context<Self>) {
+        let page = self.plop.read(cx).page;
+        let has_closed = match page {
+            Page::Received => self.received.update(cx, Items::close),
+            Page::Sent => self.sent.update(cx, Items::close),
+            Page::Tags => self.tags.update(cx, Tags::close),
+            Page::Devices => self.plop.update(cx, |plop, cx| {
+                let shows_code = plop.snapshot.as_ref().is_some_and(|s| s.invite.is_some());
+                if shows_code {
+                    plop.run_and_tell(Command::CancelInvite, cx);
+                }
+                shows_code
+            }),
+            Page::Send | Page::Settings => false,
+        };
+        if has_closed {
+            // The second click of a double-click would lose the place in the list.
+            self.first_click.wait();
+            return;
+        }
+        match page {
+            Page::Received => self.received.update(cx, Items::go_to_top),
+            Page::Sent => self.sent.update(cx, Items::go_to_top),
+            _ => self.scroll.set_offset(Point::default()),
+        }
+        cx.notify();
     }
 
     fn side(
@@ -275,6 +311,7 @@ impl Shell {
             };
             div()
                 .id(name)
+                .debug_selector(|| name.into())
                 .role(gpui::Role::Tab)
                 .aria_label(label)
                 .aria_selected(is_open)
@@ -308,8 +345,9 @@ impl Shell {
                                 .text_color(color(detail))
                         }))),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.plop.update(cx, |plop, cx| plop.go_to(to, cx));
+                .on_click(cx.listener(move |this, _, _, cx| match is_open {
+                    true => this.lead_back(cx),
+                    false => this.plop.update(cx, |plop, cx| plop.go_to(to, cx)),
                 }))
         };
         let items = v_flex()

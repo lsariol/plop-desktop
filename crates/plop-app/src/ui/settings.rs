@@ -3,12 +3,12 @@
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::radio::RadioGroup;
 use gpui_component::switch::Switch;
 use gpui_component::{FocusableExt as _, h_flex, v_flex};
-use plop_core::{Account, Command, Device, Id};
+use plop_core::{Account, Command, Device, Id, Limits};
 use plop_os::hotkey::Refused;
 use plop_os::startup::Startup;
 
@@ -19,16 +19,21 @@ use super::widgets::{
 };
 use crate::app::{Asking, Plop};
 use crate::outbox;
-use crate::preferences::{OnClose, SHORTCUTS};
+use crate::pace;
+use crate::preferences::{OnClose, SHORTCUTS, is_missed_elsewhere};
 use crate::present::{self, Tone};
 use crate::quick::{Recording, Shortcut};
 use crate::text::{keeps_words, plain};
 use crate::theme::{Colors as _, color, em};
 use crate::updates::Update;
 
-pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
+/// Megabytes a second.
+const LIMITS: [u64; 6] = [1, 2, 5, 10, 25, 50];
+
+pub fn page(plop: &Entity<Plop>, handle: &ScrollHandle, cx: &App) -> AnyElement {
     widgets::page(
         "settings",
+        handle,
         v_flex()
             .child(title("Settings", None).pb(px(20.)))
             .children(
@@ -39,6 +44,7 @@ pub fn page(plop: &Entity<Plop>, cx: &App) -> AnyElement {
                     ("quick_send", quick_send(plop, cx)),
                     ("receive_folder", receive_folder(plop, cx)),
                     ("library", library(plop, cx)),
+                    ("transfers", transfers(plop, cx)),
                     ("startup", startup(plop, cx)),
                     ("closing", closing(plop, cx)),
                     ("notifications", notifications(plop, cx)),
@@ -197,6 +203,8 @@ fn quick_send(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
         ),
         Shortcut::Off | Shortcut::Works(_) => None,
     };
+    let missed = (works && is_missed_elsewhere(shortcut))
+        .then(|| format!("Other programs don't get {shortcut} while Plop runs."));
     let change = match &this.recording {
         Some(recording) => record(plop, recording, cx).into_any_element(),
         None => h_flex()
@@ -219,6 +227,7 @@ fn quick_send(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
             cx,
         ))
         .children(refused.map(|words| status_line(Tone::Warning, words, cx)))
+        .children(missed.map(|words| status_line(Tone::Calm, words, cx)))
         .when(on, |s| s.child(change))
 }
 
@@ -322,6 +331,78 @@ fn library(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
             "A copy of the list",
             "Everything you received and sent, as a JSON file. Your files aren't in it.",
             export,
+            cx,
+        ))
+}
+
+/// How fast transfers may go, and which way.
+fn transfers(plop: &Entity<Plop>, cx: &App) -> gpui::Div {
+    let settings = plop.read(cx).snapshot.as_ref().map(|s| &s.settings);
+    let limits = settings.map(|s| s.limits).unwrap_or_default();
+    let is_direct = settings.is_some_and(|s| s.direct);
+    let limit = |id, label, chosen: Option<u64>, change: fn(&mut Limits, Option<u64>)| {
+        let words = |limit: Option<u64>| limit.map_or("No limit".to_owned(), pace::limit);
+        let mut speeds = vec![None];
+        speeds.extend(LIMITS.map(|megabytes| Some(megabytes << 20)));
+        if !speeds.contains(&chosen) {
+            speeds.push(chosen);
+        }
+        let choices = speeds.into_iter().map(|speed| Choice {
+            value: speed,
+            words: words(speed),
+            is_chosen: speed == chosen,
+        });
+        let plop = plop.clone();
+        let choose = move |speed, cx: &mut App| {
+            plop.update(cx, |plop, cx| {
+                let now = plop.snapshot.as_ref().map(|s| s.settings.limits);
+                let mut limits = now.unwrap_or_default();
+                change(&mut limits, speed);
+                let Limits { up, down } = limits;
+                plop.run_and_tell(Command::SetLimits { up, down }, cx);
+            });
+        };
+        picker(id, label, words(chosen), choices.collect(), choose, cx)
+    };
+    let up = limit("limit-up", "Speed limit for sending", limits.up, |l, up| {
+        l.up = up;
+    });
+    let down = limit(
+        "limit-down",
+        "Speed limit for receiving",
+        limits.down,
+        |l, down| l.down = down,
+    );
+    let direct = Switch::new("direct")
+        .focus_ring(false)
+        .checked(is_direct)
+        .color(color(cx.colors().accent))
+        .accessibility_label("Allow direct connections")
+        .on_change({
+            let plop = plop.clone();
+            move |on, _, cx| {
+                let command = Command::SetDirect { on: *on };
+                plop.update(cx, |plop, cx| plop.run_and_tell(command, cx));
+            }
+        });
+    v_flex()
+        .gap(px(16.))
+        .child(setting(
+            "Speed limit for sending",
+            "For everything this PC sends, all together.",
+            up,
+            cx,
+        ))
+        .child(setting(
+            "Speed limit for receiving",
+            "For everything that arrives here, all together.",
+            down,
+            cx,
+        ))
+        .child(setting(
+            "Allow direct connections",
+            "Files go straight between your devices when they can, not through your server.",
+            ringed("direct", 10., direct),
             cx,
         ))
 }

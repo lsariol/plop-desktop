@@ -74,6 +74,18 @@ impl Selection {
         self.things.remove(id).is_some()
     }
 
+    /// Something started over with another ID.
+    pub fn replace(&mut self, old: &Id, new: Cursor) {
+        if let Some(chosen) = self.things.remove(old) {
+            let chosen = Chosen {
+                at: new.at,
+                ..chosen
+            };
+            self.things.insert(new.id, chosen);
+            self.sum.take();
+        }
+    }
+
     /// Adds what was found, except for what was taken out meanwhile.
     pub fn take_in(&mut self, found: Self, without: &HashSet<Id>) {
         let wanted = found.things.into_iter();

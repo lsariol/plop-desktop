@@ -2,7 +2,7 @@
 
 use gpui::{
     App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyBinding,
-    ParentElement as _, Render, Styled as _, Subscription, Window, actions, div,
+    ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, Window, actions, div,
 };
 
 use super::composer::{Composer, drop_area};
@@ -37,7 +37,8 @@ impl QuickSend {
             }
         });
         look_like_plop(window, cx);
-        let composer = cx.new(|cx| Composer::new(plop.clone(), Place::Quick, window, cx));
+        let scroll = ScrollHandle::new();
+        let composer = cx.new(|cx| Composer::new(plop.clone(), Place::Quick, scroll, window, cx));
         composer.read(cx).message_focus(cx).focus(window, cx);
         let subscriptions = vec![
             cx.on_focus_lost(window, |this, window, cx| {
