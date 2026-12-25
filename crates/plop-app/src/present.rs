@@ -819,6 +819,7 @@ pub mod tests {
             retries: 0,
             route: None,
             redirect_to: None,
+            also_received_by: vec![],
             folder: Some(r"C:\Plop\1".into()),
             added_at: 1,
             finished_at: Some(2),

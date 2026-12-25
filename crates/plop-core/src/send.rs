@@ -14,6 +14,7 @@ use plop_protocol::{
 };
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
+use tokio::time::Instant;
 
 use crate::account::Session;
 use crate::api::{Code, NewTransfer as ServerTransfer, ServerState, TransferRecord};
@@ -25,10 +26,10 @@ use crate::kinds;
 use crate::partial::read_at;
 use crate::progress::{Flow, Live, Meter};
 use crate::queue::{Class, Lane, Need};
-use crate::store::{KnownDevice, NewTransfer, Outgoing, Replacing, StoredTransfer, now};
+use crate::store::{Addressed, KnownDevice, NewTransfer, Outgoing, Replacing, StoredTransfer, now};
 use crate::tags;
 use crate::transfers::{Hint, Moving, Redirected, Stop, Transfers};
-use crate::view::{Direction, Event, Notice, Stage, TransferState, Trouble, sealed_size};
+use crate::view::{Direction, Notice, Stage, TransferState, Trouble, sealed_size};
 
 /// How often one transfer is started before it's given up. Whatever keeps it from finishing would
 /// otherwise make it upload the same bytes forever.
@@ -538,8 +539,9 @@ impl Sending<'_> {
     async fn rest(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
         let mut looks = None;
         loop {
-            self.check_paused()?;
+            // First, so that whatever is asked for after the check wakes this again.
             let news = *hint.borrow_and_update();
+            self.check_paused()?;
             if looks != Some(news.looks) || news.state.is_some_and(ServerState::is_final) {
                 looks = Some(news.looks);
                 match self.session.api.transfer(&self.id).await {
@@ -582,17 +584,34 @@ impl Sending<'_> {
             // It's tried all the same, but nobody should have to wait for that.
             self.tell(Redirected::Later);
         }
-        if to == self.destination && self.is_still_there(to).await? {
-            return Err(Stop::Asked);
+        // What this PC knows may be out of date: an answer or an event may have been lost.
+        let found = match self.session.api.transfer(&self.id).await {
+            Ok(record) => Some(record),
+            Err(error) if error.is(Code::NotFound) => None,
+            Err(error) => {
+                self.tell(Redirected::Later);
+                return Err(error.into());
+            }
+        };
+        if to == self.destination {
+            let ended = found.as_ref().filter(|r| r.state == ServerState::Canceled);
+            let declined = ended.filter(|r| self.has_receipt(r, Outcome::Declined));
+            if ended.is_none() || declined.is_some() {
+                // Nothing was taken back yet, or the device doesn't want it, so it isn't sent there
+                // again. However else it ended is found out as usual.
+                self.core.store.forget_redirect(&self.id, &to)?;
+                self.tell(Redirected::Kept);
+                return declined.map_or(Err(Stop::Asked), |record| self.conclude(record));
+            }
         }
+        let is_ready = found.is_some_and(|r| r.state == ServerState::Ready);
         let sealed = self.core.store.outgoing(&self.id)?;
         let sealed = sealed.ok_or(Stop::Failed("signed_out"))?;
         let sealer = Sealer::new(self.id, &sealed.key);
         let manifest = Manifest::open(&sealer, &sealed.sealed_manifest).map_err(Error::from)?;
         let taken_back = async {
             // It may be putting everything in its place just now, and then signs for it.
-            let may_be_done = self.known.view.state == TransferState::Sent
-                && self.has_all(manifest.chunks()).await?;
+            let may_be_done = is_ready && self.has_all(manifest.chunks()).await?;
             let record = self.take_back().await?;
             if !may_be_done || record.state != ServerState::Canceled {
                 return Ok(record);
@@ -623,13 +642,9 @@ impl Sending<'_> {
             }
         }
         let Ok(destination) = destination(self.session, &to) else {
-            if self
-                .core
-                .store
-                .transfer(&self.id)?
-                .and_then(|t| t.redirect_to)
-                != Some(to)
-            {
+            let name = self.session.device(&to).map(|device| device.name);
+            let name = name.as_ref().unwrap_or(&self.known.view.peer_name);
+            if !self.core.store.address_anew(&self.id, &to, name)? {
                 return Err(Stop::Changed);
             }
             // It must not go to the first one instead.
@@ -638,24 +653,6 @@ impl Sending<'_> {
         let new = self.replace(&destination, &manifest, Replacing::Redirected)?;
         self.tell(Redirected::To(new));
         Ok(())
-    }
-
-    /// Whether nothing was taken back yet, after the person changed their mind about another
-    /// device. Then it just goes on.
-    async fn is_still_there(&self, to: Id) -> Result<bool, Stop> {
-        match self.session.api.transfer(&self.id).await {
-            Ok(record) if record.state == ServerState::Canceled => return Ok(false),
-            // However else it ended, that's found out as usual.
-            Ok(_) => {}
-            Err(error) if error.is(Code::NotFound) => {}
-            Err(error) => {
-                self.tell(Redirected::Later);
-                return Err(error.into());
-            }
-        }
-        self.core.store.forget_redirect(&self.id, &to)?;
-        self.tell(Redirected::Kept);
-        Ok(true)
     }
 
     fn tell(&self, how: Redirected) {
@@ -700,12 +697,8 @@ impl Sending<'_> {
             manifest_hash: sha256(&sealed.sealed_manifest),
             outgoing: Some((&sealed, &paths(self.known))),
         };
-        if !self.core.store.replace_transfer(&self.id, &new, why)? {
+        if !self.core.replace_transfer(self.id, &new, why)? {
             return Err(Stop::Changed);
-        }
-        if let Some(new) = self.core.store.transfer(&id)? {
-            let new = Box::new(new.view);
-            self.core.emit(Event::Replaced { old: self.id, new });
         }
         Transfers::start(self.core, self.session, id, Direction::Outgoing);
         Ok(id)
@@ -831,24 +824,57 @@ impl Sending<'_> {
         Ok(())
     }
 
-    /// Whether the destination itself signed this outcome.
     fn has_receipt(&self, record: &TransferRecord, outcome: Outcome) -> bool {
-        let Some(receipt) = &record.receipt else {
-            return false;
-        };
-        let Some(destination) = self.session.device(&self.destination) else {
-            return false;
-        };
-        let route = Route {
-            account: self.known.account,
-            transfer: self.id,
-            sender: self.session.me,
-            destination: self.destination,
-            key_no: self.known.key_no,
-        };
-        let (key, manifest) = (&destination.keys.sign_pub, &self.known.manifest_hash);
-        verify_receipt(&route, key, manifest, outcome, receipt).is_ok()
+        has_receipt(self.session, &self.known.addressed(), record, outcome)
     }
+}
+
+/// Whether the destination itself signed this outcome.
+fn has_receipt(
+    session: &Session,
+    sent: &Addressed,
+    record: &TransferRecord,
+    outcome: Outcome,
+) -> bool {
+    let Some(receipt) = &record.receipt else {
+        return false;
+    };
+    let Some(destination) = session.device(&sent.peer) else {
+        return false;
+    };
+    let route = Route {
+        account: sent.account,
+        transfer: sent.id,
+        sender: session.me,
+        destination: sent.peer,
+        key_no: sent.key_no,
+    };
+    let key = &destination.keys.sign_pub;
+    verify_receipt(&route, key, &sent.manifest_hash, outcome, receipt).is_ok()
+}
+
+/// Asks whether the device a transfer was taken back from had received it before that, and shows it
+/// on the one in its place. The server knows for a few days after it ended.
+pub(crate) async fn check_taken_back(core: &Core, session: &Session, id: &Id) -> Result<()> {
+    let Some(sent) = core.store.taken_back(id)? else {
+        return Ok(());
+    };
+    let had_received = match session.api.transfer(id).await {
+        Ok(record) if record.state == ServerState::Delivered => {
+            let is_signed = has_receipt(session, &sent, &record, Outcome::Delivered);
+            if !is_signed {
+                tracing::warn!(transfer = %id, "a delivery without a valid receipt");
+            }
+            is_signed
+        }
+        // It may still say so.
+        Ok(_) => return Ok(()),
+        Err(error) if error.is(Code::NotFound) => false,
+        Err(error) => return Err(error),
+    };
+    let item = core.store.end_taken_back(id, had_received)?;
+    item.filter(|_| had_received)
+        .map_or(Ok(()), |item| core.show(&item))
 }
 
 /// The files being sent.
@@ -937,7 +963,7 @@ impl Uploading {
                 bytes: piece.size,
             });
             let turn = turn.await;
-            let carried = Arc::new(self.meter.begin(chunk, &piece));
+            let carried = Arc::new(self.meter.begin(&piece));
             let this = self.clone();
             let (sealed, hash) = spawn_blocking(move || {
                 let sealed = this.source.seal(&this.core, &this.id, chunk)?;
@@ -948,20 +974,24 @@ impl Uploading {
             .expect("sealing doesn't panic")?;
             let flow = Flow::new(&traffic.up, self.class, &carried);
             let api = &self.session.api;
+            let started = Instant::now();
             match api.put_chunk(&self.id, chunk, sealed, &hash, flow).await {
                 Ok(()) => {
                     carried.finish();
-                    traffic.queue.learn(Lane::Upload, true);
+                    let took = started.elapsed();
+                    traffic.queue.arrived(Lane::Upload, piece.size, took);
                     return Ok(());
                 }
                 Err(error) => {
-                    self.meter.retry();
+                    if matches!(error, Error::Network(_)) {
+                        self.meter.retry();
+                    }
                     let wait = traffic.retry_in(Lane::Upload, &error, &mut backoff);
                     let Some(wait) = wait else {
                         return Err(error.into());
                     };
                     drop((carried, turn));
-                    tokio::time::sleep(wait).await;
+                    traffic.queue.rest(wait).await;
                 }
             }
         }

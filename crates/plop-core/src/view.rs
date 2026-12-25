@@ -646,12 +646,15 @@ pub struct Transfer {
     pub seconds_left: Option<u64>,
     /// How much less went over the network because it was compressed.
     pub saved_bytes: u64,
-    /// How often a piece had to be moved again.
+    /// How often a piece had to be moved again because the network failed it.
     pub retries: u32,
     /// None before anything moved. A message alone never does.
     pub route: Option<TransferRoute>,
     /// The device it goes to instead of `peer`: in a moment, or once this PC is connected again.
     pub redirect_to: Option<Id>,
+    /// Devices that received it as well, although it was taken back from them to go to `peer`
+    /// instead. They were offline then, and said so only later.
+    pub also_received_by: Vec<Recipient>,
     /// Where a received transfer was saved.
     pub folder: Option<PathBuf>,
     /// Seconds since 1970, like `finished_at`.
@@ -659,6 +662,13 @@ pub struct Transfer {
     pub finished_at: Option<i64>,
     /// Until when the server keeps a `Sent` one. None when it's kept until it's delivered.
     pub expires_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Recipient {
+    pub id: Id,
+    /// What it's called now, or was when it was last known.
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -912,6 +922,7 @@ mod tests {
             retries: 0,
             route: None,
             redirect_to: None,
+            also_received_by: vec![],
             folder: None,
             added_at: 1,
             finished_at: None,

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -114,6 +115,8 @@ struct Running {
 #[derive(Default)]
 pub(crate) struct Transfers {
     running: Mutex<HashMap<Id, Running>>,
+    /// The session is over. A command that was still being carried out starts nothing any more.
+    is_over: AtomicBool,
     /// Who waits to hear what came of sending one to another device.
     redirects: Mutex<HashMap<Id, oneshot::Sender<Redirected>>>,
 }
@@ -158,7 +161,7 @@ impl Transfers {
 
     pub fn start(core: &Arc<Core>, session: &Arc<Session>, id: Id, direction: Direction) {
         let mut running = lock(&session.transfers.running);
-        if running.contains_key(&id) {
+        if running.contains_key(&id) || session.transfers.is_over.load(Ordering::Relaxed) {
             return;
         }
         let (hint, heard) = watch::channel(Hint::default());
@@ -178,10 +181,24 @@ impl Transfers {
     }
 
     pub fn stop_all(&self) {
-        for (_, running) in lock(&self.running).drain() {
+        let mut running = lock(&self.running);
+        self.is_over.store(true, Ordering::Relaxed);
+        for (_, running) in running.drain() {
             running.task.abort();
         }
+        drop(running);
         lock(&self.redirects).clear();
+    }
+
+    /// Hears what comes of sending a transfer to another device. Nothing does once the session is
+    /// over.
+    fn wait_for_redirect(&self, id: Id) -> oneshot::Receiver<Redirected> {
+        let (waits, answer) = oneshot::channel();
+        let mut redirects = lock(&self.redirects);
+        if !self.is_over.load(Ordering::Relaxed) {
+            redirects.insert(id, waits);
+        }
+        answer
     }
 
     /// Tells who waits for it what came of sending a transfer to another device.
@@ -397,6 +414,8 @@ impl<T: Send + 'static> Moving<T> {
 pub(crate) async fn catch_up(core: &Arc<Core>, session: &Arc<Session>) -> Result<()> {
     let published = session.device(&session.me).map(|d| d.keys.key_no);
     let listed = session.api.unfinished_transfers().await?;
+    // The server answers again, so what it asked to wait for may be over.
+    core.traffic.queue.try_again();
     // Unfinished ones go first, in the order they began; news about them is in the API.
     for (id, direction) in core.store.unsettled_transfers()? {
         if !session.transfers.hint(&id, None) {
@@ -405,14 +424,18 @@ pub(crate) async fn catch_up(core: &Arc<Core>, session: &Arc<Session>) -> Result
     }
     // Oldest first, as they were sent.
     for transfer in listed.iter().rev() {
-        changed(core, session, transfer.id, transfer.state)?;
+        changed(core, session, transfer.id, transfer.state).await?;
     }
     let used = listed.iter().filter(|t| t.destination_id == session.me);
-    retire_keys(core, session, published, used.map(|t| t.key_no)).await
+    retire_keys(core, session, published, used.map(|t| t.key_no)).await?;
+    for id in core.store.all_taken_back()? {
+        send::check_taken_back(core, session, &id).await?;
+    }
+    Ok(())
 }
 
 /// Starts work on a transfer the server says is new or changed, if there's any to do.
-pub(crate) fn changed(
+pub(crate) async fn changed(
     core: &Arc<Core>,
     session: &Arc<Session>,
     id: Id,
@@ -420,6 +443,12 @@ pub(crate) fn changed(
 ) -> Result<()> {
     if session.transfers.is_running(&id) || core.store.is_damaged(&id)? {
         return Ok(());
+    }
+    if core.store.taken_back(&id)?.is_some() {
+        return match state {
+            ServerState::Delivered => send::check_taken_back(core, session, &id).await,
+            _ => Ok(()),
+        };
     }
     let direction = match core.store.transfer(&id)? {
         None => match core.store.forgotten(&id)? {
@@ -531,6 +560,9 @@ async fn end_by_person(
 pub(crate) fn pause(core: &Arc<Core>, transfer: Id) -> Result<()> {
     find_any(core, &transfer)?;
     if !core.store.pause(&transfer)? {
+        if find_any(core, &transfer)?.view.state.is_finished() {
+            return Err(too_late());
+        }
         return Err(Error::refused(
             "It's too late to pause it: everything has arrived already.",
         ));
@@ -563,11 +595,14 @@ pub(crate) async fn redirect(core: &Arc<Core>, transfer: Id, to: Id) -> Result<O
     let checked = tokio::task::spawn_blocking(check).await;
     checked.expect("checking files doesn't panic")?;
 
-    let (waits, answer) = oneshot::channel();
-    lock(&session.transfers.redirects).insert(transfer, waits);
+    let answer = session.transfers.wait_for_redirect(transfer);
     if !core.store.redirect(&transfer, &to)? {
         lock(&session.transfers.redirects).remove(&transfer);
-        return Err(too_late());
+        // It ended since it was looked at just now.
+        return Err(match find_any(core, &transfer)?.view.state {
+            TransferState::Delivered => Error::Delivered,
+            _ => too_late(),
+        });
     }
     core.show(&transfer)?;
     if !session.transfers.hint(&transfer, None) {
@@ -584,6 +619,7 @@ pub(crate) async fn redirect(core: &Arc<Core>, transfer: Id, to: Id) -> Result<O
 
 pub(crate) fn retry(core: &Arc<Core>, transfer: Id) -> Result<()> {
     let session = core.session()?;
+    core.traffic.queue.try_again();
     session.transfers.hint(&transfer, None);
     Ok(())
 }
@@ -606,4 +642,19 @@ fn find_any(core: &Core, id: &Id) -> Result<StoredTransfer> {
 
 fn no_such_transfer() -> Error {
     Error::refused("There's no such transfer.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command goes on when Plop closes or the person signs out, and mustn't wait forever.
+    #[tokio::test]
+    async fn nobody_waits_for_a_redirect_once_the_session_is_over() {
+        let transfers = Transfers::default();
+        let before = transfers.wait_for_redirect(Id::random());
+        transfers.stop_all();
+        assert!(before.await.is_err());
+        assert!(transfers.wait_for_redirect(Id::random()).await.is_err());
+    }
 }

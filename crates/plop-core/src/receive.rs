@@ -111,8 +111,12 @@ async fn rest(
     hint: &mut watch::Receiver<Hint>,
 ) -> Result<(), Stop> {
     let mut looks = None;
-    while core.store.is_asked(&known.view.id)? {
+    loop {
+        // First, so that whatever is asked for after the check wakes this again.
         let news = *hint.borrow_and_update();
+        if !core.store.is_asked(&known.view.id)? {
+            break;
+        }
         if looks != Some(news.looks) || news.state.is_some_and(ServerState::is_final) {
             looks = Some(news.looks);
             match session.api.transfer(&known.view.id).await {
@@ -565,28 +569,32 @@ impl Fetching {
                 bytes: piece.size,
             });
             let turn = turn.await;
-            let carried = Arc::new(self.meter.begin(chunk, &piece));
+            let carried = Arc::new(self.meter.begin(&piece));
             let flow = Flow::new(&traffic.down, self.class, &carried);
+            let started = Instant::now();
             let sealed = match self.session.api.get_chunk(&self.id, chunk, &flow).await {
                 Ok(Chunk::Here(sealed)) => sealed,
                 Ok(Chunk::NotYet(wait)) => {
                     drop((flow, carried, turn));
-                    tokio::time::sleep(wait).await;
+                    traffic.queue.rest(wait).await;
                     return Ok((chunk, None));
                 }
                 Err(error) => {
-                    self.meter.retry();
+                    if matches!(error, Error::Network(_)) {
+                        self.meter.retry();
+                    }
                     let wait = traffic.retry_in(Lane::Download, &error, &mut backoff);
                     let Some(wait) = wait else {
                         return Err(error.into());
                     };
                     drop((flow, carried, turn));
-                    tokio::time::sleep(wait).await;
+                    traffic.queue.rest(wait).await;
                     continue;
                 }
             };
             drop(flow);
-            traffic.queue.learn(Lane::Download, true);
+            let took = started.elapsed();
+            traffic.queue.arrived(Lane::Download, piece.size, took);
             let partial = self.partial.clone();
             let hash = blocking(move || partial.write(chunk, sealed)).await?;
             carried.finish();

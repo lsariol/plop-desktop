@@ -1,6 +1,6 @@
 //! The server's HTTP API.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -26,6 +26,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a transfer may go without a byte before it's tried again.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// A server that fails an upload after this long is behind something that gave up on it.
+const LONG_UPLOAD: Duration = Duration::from_secs(60);
 /// The largest answer that isn't a chunk.
 const MAX_ANSWER: usize = 32 << 20;
 
@@ -712,7 +714,9 @@ impl Api {
         hash: &Hash,
         flow: Flow,
     ) -> Result<()> {
-        let (body, signs) = Upload::new(sealed, flow);
+        // Until the answer is here, or nobody waits for it any more.
+        let (body, signs, _cut) = Upload::new(sealed, flow);
+        let started = Instant::now();
         let request = self
             .request(Method::PUT, &format!("transfers/{id}/chunks/{chunk}"))
             .header("content-type", "application/octet-stream")
@@ -722,8 +726,10 @@ impl Api {
             response = request.send() => response.map_err(network)?,
             () = signs.stall(STALL_TIMEOUT) => return Err(stalled()),
         };
-        checked(response).await?;
-        Ok(())
+        match checked(response).await {
+            Ok(_) => Ok(()),
+            Err(error) => Err(failed_upload(error, started.elapsed())),
+        }
     }
 
     /// Fetches a sealed chunk and checks that it arrived as the server has it.
@@ -753,7 +759,7 @@ impl Api {
                     .await
                     .expect("hashing doesn't panic");
             if hash != expected {
-                return Err(Error::Network("a chunk was damaged on the way".into()));
+                return Err(damaged());
             }
             return Ok(Chunk::Here(back));
         }
@@ -920,6 +926,31 @@ fn network(error: reqwest::Error) -> Error {
     Error::Network(cause.to_string())
 }
 
+/// The server gives a chunk five minutes, and calls the request invalid when that's over. That and
+/// whatever else ends a long upload is the network's doing, and passes.
+fn failed_upload(error: Error, took: Duration) -> Error {
+    let Error::Api { code, .. } = &error else {
+        return error;
+    };
+    match code {
+        Code::Other(code) if code == "digest_mismatch" => damaged(),
+        Code::Other(code) if code == "invalid_request" => too_slow(took),
+        Code::Internal | Code::Unavailable if took >= LONG_UPLOAD => too_slow(took),
+        _ => error,
+    }
+}
+
+fn too_slow(took: Duration) -> Error {
+    let took = took.as_secs();
+    Error::Network(format!(
+        "a chunk wasn't uploaded completely within {took} s"
+    ))
+}
+
+fn damaged() -> Error {
+    Error::Network("a chunk was damaged on the way".into())
+}
+
 fn stalled() -> Error {
     Error::Network(format!("nothing arrived for {} s", STALL_TIMEOUT.as_secs()))
 }
@@ -1031,8 +1062,8 @@ mod tests {
         );
     }
 
-    /// Refuses every request before it read more than its start, as the server does: it stops
-    /// sending, and goes on listening for a moment.
+    /// Refuses every request before it read more than its start, as the server does. It never
+    /// closes the connection, so whoever waits for that waits forever.
     async fn refusing_server() -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1050,7 +1081,7 @@ mod tests {
                     );
                     let _ = socket.write_all(answer.as_bytes()).await;
                     let _ = socket.shutdown().await;
-                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    std::future::pending::<()>().await;
                 });
             }
         });
@@ -1058,7 +1089,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_refusal_in_the_middle_of_a_chunk_is_heard() {
+    async fn a_refusal_in_the_middle_of_a_chunk_is_heard_and_ends_it() {
         use plop_protocol::{Piece, Place};
 
         use crate::pace::Pace;
@@ -1079,7 +1110,7 @@ mod tests {
                 size: 4 << 20,
             };
             let meter = Meter::new(vec![0], crate::store::Tally::default());
-            let carried = std::sync::Arc::new(meter.begin(0, &piece));
+            let carried = std::sync::Arc::new(meter.begin(&piece));
             let pace = std::sync::Arc::new(Pace::new(None));
             let flow = Flow::new(&pace, Class::Large, &carried);
             let (id, sealed) = (Id::random(), vec![7; 4 << 20]);
@@ -1087,7 +1118,29 @@ mod tests {
             let refused = api.put_chunk(&id, 0, sealed, &hash, flow).await;
             let refused = refused.unwrap_err();
             assert!(refused.is(Code::BufferFull), "{refused}");
+            // Its memory is free before anything takes its turn.
+            assert_eq!(std::sync::Arc::strong_count(&carried), 1);
         }
+    }
+
+    #[test]
+    fn an_upload_that_took_too_long_is_the_networks_doing() {
+        let error = |code| Error::Api {
+            code,
+            message: "The chunk's upload was cut short.".into(),
+            retry_after: None,
+        };
+        let is_network = |code, seconds| {
+            let error = failed_upload(error(code), Duration::from_secs(seconds));
+            // The server's own words are no use to anyone.
+            matches!(&error, Error::Network(words) if !words.contains("cut short"))
+        };
+        assert!(is_network(Code::from_text("invalid_request"), 300));
+        assert!(is_network(Code::from_text("digest_mismatch"), 1));
+        assert!(is_network(Code::Unavailable, 100));
+        assert!(!is_network(Code::Unavailable, 1));
+        assert!(!is_network(Code::BufferFull, 300));
+        assert!(!is_network(Code::WrongState, 300));
     }
 
     #[test]

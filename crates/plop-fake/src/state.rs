@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc::UnboundedSender;
 
+use crate::api::ranges;
 use crate::error::{Refusal, refuse};
 use crate::tags::Tags;
 
@@ -588,15 +589,16 @@ impl State {
         let hold = self.policy.hold_seconds.map(SignedDuration::from_secs);
         let transfer = self.transfer(sender, id)?;
         if transfer.state == "open" {
-            if !transfer.missing().is_empty() {
-                return refuse(409, "missing_chunks");
+            let missing = transfer.missing();
+            if !missing.is_empty() {
+                return Err(Refusal::missing_chunks(&ranges(missing.iter())));
             }
             transfer.trailer = Some(trailer);
             transfer.state = "ready";
             transfer.ready_at = Some(Timestamp::now());
             transfer.reserved = transfer.stored.values().map(|c| c.size()).sum();
             transfer.expires_at = hold.map(|hold| Timestamp::now() + hold);
-        } else if transfer.trailer.is_none() {
+        } else if !matches!(transfer.state, "ready" | "delivered") {
             return refuse(409, "wrong_state");
         }
         let answer = transfer.describe(sender);

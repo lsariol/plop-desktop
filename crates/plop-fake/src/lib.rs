@@ -19,6 +19,7 @@ use plop_protocol::{Bytes, Id, Identity, KeyStatement, Signature, Statement, Sta
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use state::{Device, State, Stored, Tell};
 pub use state::{DeviceState, NewTransfer, Policy};
@@ -66,6 +67,10 @@ pub(crate) struct Fake {
     number: AtomicU64,
     heartbeat: Duration,
     clock: Mutex<Option<i64>>,
+    /// How long a chunk's upload may take.
+    chunk_time: Mutex<Duration>,
+    /// How many bytes a second uploads bring, all together, and when the next ones may come.
+    line: Mutex<Option<(u64, Instant)>>,
 }
 
 impl FakeServer {
@@ -90,6 +95,8 @@ impl FakeServer {
             number: AtomicU64::new(0),
             heartbeat: Duration::from_secs(30),
             clock: Mutex::new(Some(0)),
+            chunk_time: Mutex::new(Duration::from_secs(300)),
+            line: Mutex::default(),
         });
         let router = api::router(fake.clone());
         let task = tokio::spawn(async move {
@@ -114,6 +121,12 @@ impl FakeServer {
     /// Keeps chunks in a folder from now on, since large transfers don't fit in memory.
     pub fn keep_chunks_in(&self, folder: PathBuf) {
         self.fake.state().folder = Some(folder);
+    }
+
+    /// Makes all uploads share a slow line, and cuts off a chunk that takes longer than it may.
+    pub fn slow_down(&self, bytes_a_second: u64, chunk_time: Duration) {
+        *self.fake.line.lock().unwrap() = Some((bytes_a_second, Instant::now()));
+        *self.fake.chunk_time.lock().unwrap() = chunk_time;
     }
 
     /// Answers as a server did before there were default destinations, waking and kept Inboxes.
@@ -437,6 +450,18 @@ impl Fake {
         self.log.lock().unwrap().push(request.to_owned());
         let mut judge = self.judge.lock().unwrap();
         judge.as_mut().map_or(Verdict::Pass, |judge| judge(request))
+    }
+
+    /// Waits as long as so many bytes take on a slow line.
+    async fn come_in(&self, bytes: usize) {
+        let until = self.line.lock().unwrap().as_mut().map(|(speed, free_at)| {
+            let took = Duration::from_secs_f64(bytes as f64 / *speed as f64);
+            *free_at = (*free_at).max(Instant::now()) + took;
+            *free_at
+        });
+        if let Some(until) = until {
+            tokio::time::sleep_until(until).await;
+        }
     }
 
     fn alter_chunk(&self, chunk: u64, sealed: Body) -> Body {
