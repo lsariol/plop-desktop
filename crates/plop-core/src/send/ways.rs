@@ -16,7 +16,7 @@ use crate::api::{Code, ServerState};
 use crate::carry::{Carrier, News};
 use crate::chunks::ChunkSet;
 use crate::direct;
-use crate::engine::Backoff;
+use crate::engine::{Backoff, lock};
 use crate::progress::{Carried, Live, Meter};
 use crate::queue::{Class, SMALL_TRANSFER};
 use crate::routes::{Choice, Seen, Way};
@@ -363,7 +363,10 @@ impl<'a> Ways<'a> {
                     self.taken.insert(chunk);
                 }
             }
-            News::Got(chunk, carried) => self.arrived(chunk, &carried),
+            News::Got(chunk, carried) => {
+                lock(self.sending.confirmed).insert(chunk);
+                self.arrived(chunk, &carried);
+            }
             News::Over => {
                 self.close();
                 self.failed(self.opened_at.elapsed());

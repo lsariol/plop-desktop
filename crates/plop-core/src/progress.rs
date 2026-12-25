@@ -100,17 +100,22 @@ impl Meter {
         }
     }
 
-    /// Counts what arrived without this device hearing of it. A connection that broke is what mostly
-    /// leaves that behind.
-    pub fn found(&self) {
+    /// Counts what arrived without this device hearing of it, and forgets what has to move again. A
+    /// connection that broke is what mostly leaves either behind.
+    pub fn correct(&self) {
         let mut counts = lock(&self.0);
         let done: u64 = counts.files.iter().sum();
         let tally = &mut counts.tally;
-        let uncounted = done.saturating_sub(tally.direct_bytes + tally.server_bytes);
+        let counted = tally.direct_bytes + tally.server_bytes;
+        let uncounted = done.saturating_sub(counted);
         match tally.direct_bytes {
             0 => tally.server_bytes += uncounted,
             _ => tally.direct_bytes += uncounted,
         }
+        let lost = counted.saturating_sub(done);
+        let lost_directly = lost.min(tally.direct_bytes);
+        tally.direct_bytes -= lost_directly;
+        tally.server_bytes -= lost - lost_directly;
     }
 
     pub fn retry(&self) {
@@ -426,11 +431,27 @@ mod tests {
         meter.begin(&piece(0, 1000), Way::Direct).finish();
         meter.begin(&piece(0, 500), Way::Server).finish();
         assert_eq!(done(&meter), 1500);
-        let route = TransferRoute::Both {
-            direct_bytes: 1000,
-            server_bytes: 500,
+        let both = |direct_bytes, server_bytes| {
+            Some(TransferRoute::Both {
+                direct_bytes,
+                server_bytes,
+            })
         };
-        assert_eq!(meter.tally().route(), Some(route));
+        assert_eq!(meter.tally().route(), both(1000, 500));
+
+        // What another attempt finds.
+        for (there, route) in [
+            (1500, both(1000, 500)),
+            (1900, both(1400, 500)),
+            (700, both(200, 500)),
+            (300, Some(TransferRoute::Server)),
+        ] {
+            let again = Meter::new(vec![there], meter.tally());
+            again.correct();
+            let tally = again.tally();
+            assert_eq!(tally.route(), route);
+            assert_eq!(tally.direct_bytes + tally.server_bytes, there);
+        }
     }
 
     #[test]

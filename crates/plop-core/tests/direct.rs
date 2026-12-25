@@ -538,3 +538,21 @@ async fn a_limit_holds_for_both_ways_together() {
     assert!(direct > 0 && server > 0, "{direct} and {server}");
     assert!(took > 7.5, "it took {took} seconds");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn it_goes_on_without_the_server_and_nothing_is_sent_twice() {
+    let mut pair = Pair::new().await;
+    let content = noise(40 * MIB, 13);
+    let id = pair.halfway(&content).await;
+    pair.server.judge(|_| Verdict::Cut);
+    pair.server.cut_events();
+    pair.road.set_speed(0);
+    let all = |t: &Transfer| t.done_bytes == t.total_bytes;
+    pair.one.until_transfer(&id, "all of it", all).await;
+    pair.two.until_transfer(&id, "all of it", all).await;
+    let uploads = |server: &FakeServer| server.log().iter().filter(|r| is_upload(r)).count();
+    let before = uploads(&pair.server);
+    let (sent, _) = pair.arrives(&id, &content).await;
+    assert_eq!(sent.route, Some(TransferRoute::Direct));
+    assert_eq!(uploads(&pair.server), before);
+}

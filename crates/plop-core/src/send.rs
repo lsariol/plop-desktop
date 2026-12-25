@@ -2,12 +2,13 @@
 
 mod ways;
 
+use std::collections::BTreeSet;
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use plop_protocol::limits::DEFAULT_CHUNK_SIZE;
@@ -24,7 +25,7 @@ use crate::api::{Code, NewTransfer as ServerTransfer, ServerState, TransferRecor
 use crate::chunks::ChunkSet;
 use crate::devices;
 use crate::direct;
-use crate::engine::{Backoff, Core};
+use crate::engine::{Backoff, Core, lock};
 use crate::error::{Error, Result};
 use crate::kinds;
 use crate::partial::read_at;
@@ -43,8 +44,9 @@ const MOST_STARTS: u64 = 5;
 const NEVER_UPLOADED: &str = "never_uploaded";
 /// How long to wait at most before asking again about a transfer nobody signed for yet.
 const SELDOM: Duration = Duration::from_secs(3600);
-/// How long the last chunks that went directly may need until the destination told the server.
-const LAST_REPORT: Duration = Duration::from_secs(4);
+/// How long the destination may need to tell the server of the chunks that went directly. It's
+/// longer than it waits before it connects again.
+const LAST_REPORTS: Duration = Duration::from_secs(64);
 
 /// Checks and records a transfer, ready to be sent.
 pub(crate) fn prepare(
@@ -292,6 +294,7 @@ pub(crate) async fn work(
     session: &Arc<Session>,
     id: Id,
     hint: &mut watch::Receiver<Hint>,
+    confirmed: &Confirmed,
 ) -> Result<(), Stop> {
     let Some(known) = core.store.transfer(&id)? else {
         return forget(core, session, id).await;
@@ -302,6 +305,7 @@ pub(crate) async fn work(
         id,
         destination: known.view.peer,
         known: &known,
+        confirmed,
     };
     let state = known.view.state;
     match (state, known.redirect_to) {
@@ -340,7 +344,12 @@ struct Sending<'a> {
     id: Id,
     destination: Id,
     known: &'a StoredTransfer,
+    confirmed: &'a Confirmed,
 }
+
+/// Chunks the destination said it has safely, during this run of Plop. The server may hear that
+/// later.
+pub(crate) type Confirmed = Mutex<BTreeSet<u64>>;
 
 impl Sending<'_> {
     async fn send(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
@@ -479,6 +488,7 @@ impl Sending<'_> {
         // One this device never read can't be there, whatever the server says.
         let read = self.core.store.pieces(&self.id)?;
         there.keep_only(&ChunkSet::of(total, read.iter().map(|(chunk, _)| *chunk)));
+        lock(self.confirmed).iter().for_each(|c| there.insert(*c));
 
         let mut files = vec![0; source.paths.len()];
         for piece in (0..total)
@@ -488,7 +498,7 @@ impl Sending<'_> {
             files[piece.place.file as usize] += piece.size;
         }
         let mut live = Live::new(self.core, self.known, files);
-        live.meter.found();
+        live.meter.correct();
         let uploaded = self.upload_all(source, there, &mut live, hint).await;
         live.record()?;
         uploaded?;
@@ -696,18 +706,19 @@ impl Sending<'_> {
             digests: digests.collect(),
         };
         let sealed = trailer.seal(&source.sealer);
-        let known = self.core.store.transfer(&self.id)?;
-        let went_directly = known.is_some_and(|known| known.tally.direct_bytes > 0);
-        let until = Instant::now() + LAST_REPORT;
+        let until = Instant::now() + LAST_REPORTS;
+        let mut wait = LAST_REPORTS / 256;
         loop {
             let completed = self.session.api.complete(&self.id, sealed.clone()).await;
             match completed {
                 Err(error) if error.is(Code::MissingChunks) => {
-                    if !went_directly || Instant::now() > until {
-                        // The next attempt asks which ones.
+                    if lock(self.confirmed).is_empty() || Instant::now() > until {
+                        // The next attempt asks which ones, and uploads them.
+                        lock(self.confirmed).clear();
                         return Err(Stop::Wait(Trouble::ServerBusy, None));
                     }
-                    tokio::time::sleep(LAST_REPORT / 16).await;
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(LAST_REPORTS / 32);
                     self.check_wishes()?;
                 }
                 completed => return Ok(completed?),

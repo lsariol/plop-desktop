@@ -21,6 +21,7 @@ use crate::error::{Error, Result, disk_words};
 use crate::events::retry_after;
 use crate::progress::Meter;
 use crate::routes::Way;
+use crate::send::Confirmed;
 use crate::store::StoredTransfer;
 use crate::view::{Direction, Notice, TransferState, Trouble};
 use crate::{receive, send, tags};
@@ -229,6 +230,7 @@ async fn run(
 ) {
     let mut backoff = Backoff::new(&core.options.timing);
     let mut checked = false;
+    let confirmed = Confirmed::default();
     let (mut progress, mut changes, mut vanished) = (0, 0, 0);
     loop {
         hint.mark_unchanged();
@@ -236,7 +238,7 @@ async fn run(
             Direction::Incoming => {
                 receive::work(&core, &session, id, &mut hint, &mut checked).await
             }
-            Direction::Outgoing => send::work(&core, &session, id, &mut hint).await,
+            Direction::Outgoing => send::work(&core, &session, id, &mut hint, &confirmed).await,
         };
         core.end_progress(&id);
         let Err(stop) = ended else { break };

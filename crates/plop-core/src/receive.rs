@@ -381,6 +381,7 @@ impl Receiving<'_> {
             files[piece.place.file as usize] += piece.size;
         }
         let mut live = Live::new(self.core, known, files);
+        live.meter.correct();
         let mut batch = Batch::new(self, partial, live.meter.clone(), here.clone());
         let fetched = self.fetch_all(partial, here, &mut batch, &mut live, hint);
         let fetched = fetched.await;
