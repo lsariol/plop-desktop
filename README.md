@@ -23,10 +23,15 @@ phone.
   by itself after a time you choose. Files you sent are never touched. The list can be exported.
 - **Quick Send:** Ctrl+Alt+P opens a small window for sending from anywhere, and so does the tray
   menu. Where your keyboard types a character with that, or another program has it, Plop takes
-  another shortcut. Settings shows which one, and it can be changed or turned off there. What you
-  typed stays in the window until it's sent.
+  another shortcut. Settings shows which one, and it can be changed there, also to a single F key, or
+  turned off. What you typed stays in the window until it's sent.
 - **Default destinations:** a PC can send to a device of your choice unless you pick another one, and
   so can the whole account, if the server supports it.
+- **Direct connections:** large files go straight between two devices that are online and can reach
+  each other, and through the server otherwise. Settings turns this off.
+- **Control:** a transfer can be paused, resumed, or sent to another device as long as nobody has
+  received it. It shows its speed, the time left and each file's progress. Settings can limit the
+  speed of uploads and downloads.
 - **Interruptions:** a transfer cut off by a lost connection or a restart goes on where it
   stopped. Nothing is saved twice.
 - **Devices:** a new device joins by scanning a code, or by comparing a six-digit number on both
@@ -165,6 +170,7 @@ which they remove.
 | Crate | What it does |
 |---|---|
 | `plop-protocol` | The protocol: keys, sealing, signatures and whom to trust. No network or files. |
+| `plop-direct` | Direct connections between two devices, which carry sealed pieces of files without the server |
 | `plop-core` | The engine: account, devices, transfers and the local database, behind commands, events and a snapshot for an interface |
 | `plop-app` | Plop itself: the window, the tray icon, notifications and updates |
 | `plop-os` | What needs Windows itself: Credential Manager, notifications, the clipboard, the Recycle Bin, thumbnails, the tray icon, the shortcut, windows on top, starting with Windows |
