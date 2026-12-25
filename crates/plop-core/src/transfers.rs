@@ -10,7 +10,7 @@ use std::time::Duration;
 use plop_protocol::Id;
 use plop_protocol::limits::MAX_TAGS;
 use tokio::sync::{oneshot, watch};
-use tokio::task::{JoinHandle, JoinSet};
+use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 
 use crate::account::Session;
@@ -20,6 +20,8 @@ use crate::engine::{Backoff, Core, lock};
 use crate::error::{Error, Result, disk_words};
 use crate::events::retry_after;
 use crate::progress::Meter;
+use crate::routes::Way;
+use crate::send::Confirmed;
 use crate::store::StoredTransfer;
 use crate::view::{Direction, Notice, TransferState, Trouble};
 use crate::{receive, send, tags};
@@ -48,6 +50,14 @@ pub(crate) enum Stop {
     /// The person asked for something else, such as a pause: look again, however often that is.
     Asked,
     Error(Error),
+}
+
+impl Stop {
+    /// Whether only the server is in the way, so that a direct connection may go on.
+    pub fn is_about_server(&self) -> bool {
+        use Trouble::{Offline, QuotaFull, ServerBusy};
+        matches!(self, Self::Wait(Offline | QuotaFull | ServerBusy, _))
+    }
 }
 
 impl From<Error> for Stop {
@@ -220,6 +230,7 @@ async fn run(
 ) {
     let mut backoff = Backoff::new(&core.options.timing);
     let mut checked = false;
+    let confirmed = Confirmed::default();
     let (mut progress, mut changes, mut vanished) = (0, 0, 0);
     loop {
         hint.mark_unchanged();
@@ -227,7 +238,7 @@ async fn run(
             Direction::Incoming => {
                 receive::work(&core, &session, id, &mut hint, &mut checked).await
             }
-            Direction::Outgoing => send::work(&core, &session, id, &mut hint).await,
+            Direction::Outgoing => send::work(&core, &session, id, &mut hint, &confirmed).await,
         };
         core.end_progress(&id);
         let Err(stop) = ended else { break };
@@ -353,7 +364,7 @@ fn fail(core: &Core, id: &Id, reason: &str) -> Result<()> {
     Ok(())
 }
 
-/// The chunks of one transfer that are moving now.
+/// The chunks of one transfer that move over the server now.
 pub(crate) struct Moving<T> {
     running: JoinSet<Result<T, Stop>>,
     /// Why no more are started, and since when.
@@ -377,8 +388,12 @@ impl<T: Send + 'static> Moving<T> {
         self.stopped.is_none() && self.running.len() < AT_ONCE
     }
 
-    pub fn start(&mut self, work: impl Future<Output = Result<T, Stop>> + Send + 'static) {
-        self.running.spawn(work);
+    /// Starts one more, which ends early if it's aborted.
+    pub fn start(
+        &mut self,
+        work: impl Future<Output = Result<T, Stop>> + Send + 'static,
+    ) -> AbortHandle {
+        self.running.spawn(work)
     }
 
     /// The next one that's done. When something temporary stops one of them, the others still
@@ -387,7 +402,8 @@ impl<T: Send + 'static> Moving<T> {
         loop {
             let next = match &self.stopped {
                 Some((_, since)) => {
-                    let moved_at = || meter.moved_at().map_or(*since, |at| at.max(*since));
+                    let last = || meter.moved(Way::Server).last;
+                    let moved_at = || last().map_or(*since, |at| at.max(*since));
                     let until = moved_at() + LAST_CHUNKS;
                     match tokio::time::timeout_at(until, self.running.join_next()).await {
                         Ok(next) => next,
@@ -400,6 +416,9 @@ impl<T: Send + 'static> Moving<T> {
             let Some(next) = next else {
                 return self.stopped.take().map(|(stop, _)| Err(stop));
             };
+            if next.as_ref().is_err_and(JoinError::is_cancelled) {
+                continue;
+            }
             match next.expect("moving a chunk doesn't panic") {
                 Err(stop @ Stop::Wait(..)) => {
                     self.stopped.get_or_insert((stop, Instant::now()));

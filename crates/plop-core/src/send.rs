@@ -1,10 +1,14 @@
 //! Sending a transfer: from the person's files to the destination's signed receipt.
 
+mod ways;
+
+use std::collections::BTreeSet;
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind};
 use std::os::windows::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
 use plop_protocol::limits::DEFAULT_CHUNK_SIZE;
@@ -20,16 +24,20 @@ use crate::account::Session;
 use crate::api::{Code, NewTransfer as ServerTransfer, ServerState, TransferRecord};
 use crate::chunks::ChunkSet;
 use crate::devices;
-use crate::engine::{Backoff, Core};
+use crate::direct;
+use crate::engine::{Backoff, Core, lock};
 use crate::error::{Error, Result};
 use crate::kinds;
 use crate::partial::read_at;
-use crate::progress::{Flow, Live, Meter};
+use crate::progress::{Carried, Flow, Live, Meter};
 use crate::queue::{Class, Lane, Need};
+use crate::routes::Way;
 use crate::store::{Addressed, KnownDevice, NewTransfer, Outgoing, Replacing, StoredTransfer, now};
 use crate::tags;
-use crate::transfers::{Hint, Moving, Redirected, Stop, Transfers};
-use crate::view::{Direction, Notice, Stage, TransferState, Trouble, sealed_size};
+use crate::transfers::{Hint, Redirected, Stop, Transfers};
+use crate::view::{
+    Direction, Notice, Passage, Stage, TransferState, Trouble, allowance, sealed_size,
+};
 
 /// How often one transfer is started before it's given up. Whatever keeps it from finishing would
 /// otherwise make it upload the same bytes forever.
@@ -38,6 +46,9 @@ const MOST_STARTS: u64 = 5;
 const NEVER_UPLOADED: &str = "never_uploaded";
 /// How long to wait at most before asking again about a transfer nobody signed for yet.
 const SELDOM: Duration = Duration::from_secs(3600);
+/// How long the destination may need to tell the server of the chunks that went directly. It's
+/// longer than it waits before it connects again.
+const LAST_REPORTS: Duration = Duration::from_secs(64);
 
 /// Checks and records a transfer, ready to be sent.
 pub(crate) fn prepare(
@@ -49,8 +60,7 @@ pub(crate) fn prepare(
     files: Vec<PathBuf>,
 ) -> Result<Id> {
     let destination = destination(session, &to)?;
-    let sending = core.sending();
-    if sending.needs_online {
+    if core.sending().needs_online {
         check_reachable(core, session, &destination)?;
     }
     let mut paths = Vec::with_capacity(files.len());
@@ -70,12 +80,10 @@ pub(crate) fn prepare(
         chunk_size: DEFAULT_CHUNK_SIZE,
         files: entries,
     };
-    if let Some(most) = sending.most_bytes
-        && !sending.takes(manifest.files.iter().map(|f| f.size))
-    {
+    if let Passage::TooLarge(most) = passage(core, session, &destination, &manifest) {
         return Err(Error::refused(format!(
             "That's too much for one send: your account allows {}. Send it in parts.",
-            megabytes(most)
+            allowance(most)
         )));
     }
     let id = Id::random();
@@ -91,6 +99,19 @@ pub(crate) fn prepare(
         outgoing: Some((&sealed, &paths)),
     })?;
     Ok(id)
+}
+
+/// How a transfer can get to a device, as things are now.
+fn passage(
+    core: &Core,
+    session: &Session,
+    destination: &KnownDevice,
+    manifest: &Manifest,
+) -> Passage {
+    let directly = destination.capabilities.direct
+        && direct::may_go_on(core, session, &destination.id, Direction::Outgoing);
+    let sizes = manifest.files.iter().map(|file| file.size);
+    core.sending().passage(sizes, directly)
 }
 
 /// The destination, if it may be sent anything.
@@ -129,13 +150,6 @@ fn check_reachable(core: &Core, session: &Session, destination: &KnownDevice) ->
         )));
     }
     Ok(())
-}
-
-fn megabytes(bytes: u64) -> String {
-    match bytes >> 20 {
-        megabytes if megabytes < 10 << 10 => format!("{megabytes} MB"),
-        megabytes => format!("{} GB", megabytes >> 10),
-    }
 }
 
 /// Whether a file may be read, found out by opening it once. One that another program has open
@@ -222,6 +236,13 @@ pub(crate) fn check_redirect(
     };
     let sealer = Sealer::new(known.view.id, &sealed.key);
     let manifest = Manifest::open(&sealer, &sealed.sealed_manifest)?;
+    if let Passage::TooLarge(most) = passage(core, session, &destination, &manifest) {
+        return Err(Error::refused(format!(
+            "That's too much for {}: your account allows {} on the way there.",
+            destination.name,
+            allowance(most)
+        )));
+    }
     for (path, before) in paths(known).iter().zip(&manifest.files) {
         let now = describe(path)?;
         check_size(&destination, &now)?;
@@ -285,6 +306,7 @@ pub(crate) async fn work(
     session: &Arc<Session>,
     id: Id,
     hint: &mut watch::Receiver<Hint>,
+    confirmed: &Confirmed,
 ) -> Result<(), Stop> {
     let Some(known) = core.store.transfer(&id)? else {
         return forget(core, session, id).await;
@@ -295,6 +317,7 @@ pub(crate) async fn work(
         id,
         destination: known.view.peer,
         known: &known,
+        confirmed,
     };
     let state = known.view.state;
     match (state, known.redirect_to) {
@@ -333,10 +356,84 @@ struct Sending<'a> {
     id: Id,
     destination: Id,
     known: &'a StoredTransfer,
+    confirmed: &'a Confirmed,
 }
+
+/// Chunks the destination said it has safely, during this run of Plop. The server may hear that
+/// later.
+pub(crate) type Confirmed = Mutex<BTreeSet<u64>>;
 
 impl Sending<'_> {
     async fn send(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
+        // From before the try on, so that no chance is missed.
+        let (looks, chances) = (hint.borrow().looks, self.session.direct.chances());
+        match self.try_to_send(hint).await {
+            Err(Stop::Wait(Trouble::NoDirect, _)) => {
+                self.wait_for_direct(hint, looks, chances).await
+            }
+            sent => sent,
+        }
+    }
+
+    /// Whether it's more than the server can keep.
+    fn only_goes_directly(&self) -> bool {
+        let sizes = self.known.view.files.iter().map(|file| file.size);
+        self.core.sending().passage(sizes, true) == Passage::OnlyDirect
+    }
+
+    /// Waits until a connection to the destination is worth another try, for as long as something may
+    /// wait on the server.
+    async fn wait_for_direct(
+        &self,
+        hint: &mut watch::Receiver<Hint>,
+        looks: u32,
+        mut chances: watch::Receiver<()>,
+    ) -> Result<(), Stop> {
+        let Sending { core, session, .. } = *self;
+        let begun_at = core.store.begun_at(&self.id)?;
+        core.set_trouble(&self.id, Some(&Trouble::NoDirect))?;
+        core.end_progress(&self.id);
+        loop {
+            let news = *hint.borrow_and_update();
+            if news.looks != looks || news.state.is_some_and(ServerState::is_final) {
+                return Err(Stop::Asked);
+            }
+            self.check_destination()?;
+            if !direct::takes_direct(session, &self.destination) {
+                return Err(Stop::Failed("direct_off"));
+            }
+            let waited = now().saturating_sub(begun_at).max(0).cast_unsigned();
+            let left = core
+                .sending()
+                .waits_for
+                .map(|most| most.saturating_sub(waited));
+            if left == Some(0) {
+                return Err(Stop::Failed("no_direct"));
+            }
+            let is_possible =
+                direct::may_connect(core, session, &self.destination, Direction::Outgoing);
+            let next_try = async {
+                if !is_possible {
+                    std::future::pending::<()>().await;
+                }
+                if let Some(until) = session.direct.rests_until(&self.destination, true) {
+                    tokio::time::sleep_until(until).await;
+                }
+                // Another transfer may have the only connection.
+                let _ = core.traffic.direct_up.acquire().await;
+            };
+            // Now and then the clock is looked at, which goes on while the computer sleeps.
+            let left = Duration::from_secs(left.unwrap_or(u64::MAX)).min(SELDOM);
+            tokio::select! {
+                () = next_try => return Err(Stop::Asked),
+                news = hint.changed() => news.map_err(|_| Stop::Changed)?,
+                _ = chances.changed() => {}
+                () = tokio::time::sleep(left) => {}
+            }
+        }
+    }
+
+    async fn try_to_send(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
         self.check_destination()?;
         let sealed = self.core.store.outgoing(&self.id)?;
         let sealed = sealed.ok_or(Stop::Failed("signed_out"))?;
@@ -370,7 +467,9 @@ impl Sending<'_> {
         if record.state.is_final() {
             return self.conclude(&record);
         }
-        self.core.set_trouble(&self.id, None)?;
+        if !self.only_goes_directly() {
+            self.core.set_trouble(&self.id, None)?;
+        }
 
         if record.state == ServerState::Open {
             self.upload(&source, hint).await?;
@@ -393,6 +492,14 @@ impl Sending<'_> {
 
     /// Creating it again repeats the same bytes, so an answer that got lost does no harm.
     async fn create(&self, sealed: &Outgoing, manifest: &Manifest) -> Result<TransferRecord, Stop> {
+        let (core, session) = (self.core, self.session);
+        let is_large = Class::of(self.known.view.total_bytes) == Class::Large;
+        // One that ran out of time waiting for room on the server waits for the room first.
+        let may_be_direct = self.only_goes_directly()
+            || is_large
+                && core.store.starts(&self.id)? <= 1
+                && direct::has_hope(core, session, &self.destination);
+        let direct = core.store.tell_direct(&self.id, may_be_direct)?;
         let new = ServerTransfer {
             id: self.id,
             destination_id: self.destination,
@@ -402,7 +509,7 @@ impl Sending<'_> {
             signature: sealed.signature,
             chunks: manifest.chunks(),
             bytes: sealed_size(manifest.files.iter().map(|f| f.size)),
-            direct: false,
+            direct,
         };
         let created = self.session.api.create_transfer(&new).await;
         created.map_err(|error| match error.code() {
@@ -433,7 +540,7 @@ impl Sending<'_> {
     /// one's place. A file that can't be read is waited for first, since the new one would end the
     /// same way.
     async fn start_over(&self, source: &Arc<Source>) -> Result<(), Stop> {
-        if self.core.store.starts(&self.id)? >= MOST_STARTS {
+        if !self.only_goes_directly() && self.core.store.starts(&self.id)? >= MOST_STARTS {
             return self.end(TransferState::Expired, Some(NEVER_UPLOADED));
         }
         let total = source.manifest.chunks();
@@ -465,6 +572,7 @@ impl Sending<'_> {
         // One this device never read can't be there, whatever the server says.
         let read = self.core.store.pieces(&self.id)?;
         there.keep_only(&ChunkSet::of(total, read.iter().map(|(chunk, _)| *chunk)));
+        lock(self.confirmed).iter().for_each(|c| there.insert(*c));
 
         let mut files = vec![0; source.paths.len()];
         for piece in (0..total)
@@ -474,56 +582,12 @@ impl Sending<'_> {
             files[piece.place.file as usize] += piece.size;
         }
         let mut live = Live::new(self.core, self.known, files);
-        let uploaded = self.upload_all(source, &there, &mut live, hint).await;
+        live.meter.correct();
+        let uploaded = self.upload_all(source, there, &mut live, hint).await;
         live.record()?;
         uploaded?;
         live.show(Stage::Finishing);
         Ok(())
-    }
-
-    async fn upload_all(
-        &self,
-        source: &Arc<Source>,
-        there: &ChunkSet,
-        live: &mut Live<'_>,
-        hint: &mut watch::Receiver<Hint>,
-    ) -> Result<(), Stop> {
-        let uploading = Arc::new(Uploading {
-            core: self.core.clone(),
-            session: self.session.clone(),
-            source: source.clone(),
-            id: self.id,
-            class: Class::of(self.known.view.total_bytes),
-            meter: live.meter.clone(),
-        });
-        let mut missing = there.missing();
-        let mut moving = Moving::new();
-        let mut ticks = Live::ticks();
-        loop {
-            while moving.has_room()
-                && let Some(chunk) = missing.next()
-            {
-                moving.start(uploading.clone().one(chunk));
-            }
-            tokio::select! {
-                next = moving.next(&live.meter) => match next {
-                    Some(uploaded) => uploaded?,
-                    None => return Ok(()),
-                },
-                news = hint.changed() => {
-                    let state = hint.borrow_and_update().state;
-                    if news.is_err() || state.is_some_and(ServerState::is_final) {
-                        return Err(Stop::Changed);
-                    }
-                    self.check_wishes()?;
-                    self.check_destination()?;
-                }
-                _ = ticks.tick() => {
-                    live.tick();
-                    live.record_sometimes()?;
-                }
-            }
-        }
     }
 
     /// Stops when the person paused it, or wants it to go to another device.
@@ -722,12 +786,28 @@ impl Sending<'_> {
             digests: digests.collect(),
         };
         let sealed = trailer.seal(&source.sealer);
-        let completed = self.session.api.complete(&self.id, sealed).await;
-        completed.map_err(|error| match error.code() {
-            // The next attempt asks which ones.
-            Some(Code::MissingChunks) => Stop::Wait(Trouble::ServerBusy, None),
-            _ => error.into(),
-        })
+        let until = Instant::now() + LAST_REPORTS;
+        let mut wait = LAST_REPORTS / 256;
+        loop {
+            let completed = self.session.api.complete(&self.id, sealed.clone()).await;
+            match completed {
+                Err(error) if error.is(Code::MissingChunks) => {
+                    if lock(self.confirmed).is_empty() {
+                        // The next attempt asks which ones, and uploads them.
+                        return Err(Stop::Wait(Trouble::ServerBusy, None));
+                    }
+                    if Instant::now() > until {
+                        // The destination can't tell the server. That's nobody's trouble yet.
+                        lock(self.confirmed).clear();
+                        return Err(Stop::Changed);
+                    }
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(LAST_REPORTS / 32);
+                    self.check_wishes()?;
+                }
+                completed => return Ok(completed?),
+            }
+        }
     }
 
     /// Nothing is left to do but hear from the destination, so this asks only when there's news.
@@ -950,8 +1030,13 @@ struct Uploading {
 }
 
 impl Uploading {
-    /// Uploads one chunk, slowing down when the server asks for it.
-    async fn one(self: Arc<Self>, chunk: u64) -> Result<(), Stop> {
+    /// Uploads one chunk, slowing down when the server asks for it. `begun` is set once it has its
+    /// turn.
+    async fn one(
+        self: Arc<Self>,
+        chunk: u64,
+        begun: Arc<AtomicBool>,
+    ) -> Result<(u64, Arc<Carried>), Stop> {
         let piece = self.source.piece(chunk);
         let traffic = &self.core.traffic;
         let mut backoff = Backoff::new(&self.core.options.timing);
@@ -963,7 +1048,8 @@ impl Uploading {
                 bytes: piece.size,
             });
             let turn = turn.await;
-            let carried = Arc::new(self.meter.begin(&piece));
+            begun.store(true, Ordering::Relaxed);
+            let carried = Arc::new(self.meter.begin(&piece, Way::Server));
             let this = self.clone();
             let (sealed, hash) = spawn_blocking(move || {
                 let sealed = this.source.seal(&this.core, &this.id, chunk)?;
@@ -977,10 +1063,9 @@ impl Uploading {
             let started = Instant::now();
             match api.put_chunk(&self.id, chunk, sealed, &hash, flow).await {
                 Ok(()) => {
-                    carried.finish();
                     let took = started.elapsed();
                     traffic.queue.arrived(Lane::Upload, piece.size, took);
-                    return Ok(());
+                    return Ok((chunk, carried));
                 }
                 Err(error) => {
                     if matches!(error, Error::Network(_)) {

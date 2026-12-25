@@ -354,7 +354,7 @@ impl Composer {
             (Tone::Warning, why)
         } else {
             let destination = outbox::destination(draft, snapshot)?;
-            (Tone::Calm, outbox::delay(destination, snapshot)?)
+            (Tone::Calm, outbox::delay(draft, destination, snapshot)?)
         };
         Some(status_line(tone, words, cx))
     }

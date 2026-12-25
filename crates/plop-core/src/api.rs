@@ -104,11 +104,12 @@ pub(crate) struct Capabilities {
 }
 
 impl Capabilities {
-    pub fn of_this_app() -> Self {
+    /// `direct` says whether the person wants direct connections.
+    pub fn of_this_app(direct: bool) -> Self {
         Self {
             protocol: 1,
             codecs: ["stored", "gzip", "zstd"].map(str::to_owned).to_vec(),
-            direct: false,
+            direct,
             receive: true,
             max_file_bytes: None,
         }
@@ -211,9 +212,19 @@ pub(crate) struct Challenge {
 }
 
 #[derive(Deserialize)]
-struct ServerRecord {
+pub(crate) struct ServerRecord {
+    /// The names of the optional things it can do.
     #[serde(default)]
     features: Vec<String>,
+    /// Servers that tell a device its own address.
+    #[serde(default, deserialize_with = "or_default")]
+    pub stun: Vec<String>,
+}
+
+impl ServerRecord {
+    pub fn can(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
 }
 
 /// What the server says about the account. Only what Plop uses is read.
@@ -239,6 +250,8 @@ pub(crate) struct Policy {
     pub max_transfer_bytes: Option<u64>,
     /// The most that may wait on the server at once.
     pub pending_bytes: Option<u64>,
+    /// None is until it's delivered.
+    pub hold_seconds: Option<u64>,
 }
 
 impl Policy {
@@ -247,7 +260,7 @@ impl Policy {
         self.policy == "relay"
     }
 
-    /// The largest transfer the server takes. Unless it only passes things on, a whole one has to
+    /// The largest transfer that can go through the server. Unless it only passes things on, a whole one has to
     /// fit in what may wait there.
     pub fn most_bytes(&self) -> Option<u64> {
         let waiting = self.pending_bytes.filter(|_| !self.is_relay());
@@ -537,10 +550,19 @@ impl Api {
         Ok(())
     }
 
-    /// The names of the optional things the server can do.
-    pub async fn features(&self) -> Result<Vec<String>> {
-        let server: ServerRecord = self.call(Method::GET, "server", NOTHING).await?;
-        Ok(server.features)
+    /// Whether the server is on this PC, as only one for trying things out is.
+    pub fn is_on_this_pc(&self) -> bool {
+        is_on_this_pc(&self.base)
+    }
+
+    pub async fn server(&self) -> Result<ServerRecord> {
+        self.call(Method::GET, "server", NOTHING).await
+    }
+
+    pub async fn put_capabilities(&self, capabilities: &Capabilities) -> Result<()> {
+        let path = "devices/self/capabilities";
+        self.exchange(Method::PUT, path, Some(capabilities)).await?;
+        Ok(())
     }
 
     /// The server's clock, in Unix seconds. None if it doesn't say.
@@ -889,11 +911,10 @@ impl SignIn<'_> {
 pub(crate) fn check_server(address: &str) -> Result<Url> {
     let invalid = || Error::refused(format!("\"{address}\" isn't a web address."));
     let mut url = Url::parse(address.trim()).map_err(|_| invalid())?;
-    let host = url.host_str().ok_or_else(invalid)?;
-    let is_local = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+    url.host_str().ok_or_else(invalid)?;
     match url.scheme() {
         "https" => {}
-        "http" if is_local => {}
+        "http" if is_on_this_pc(&url) => {}
         "http" => {
             return Err(Error::refused(
                 "The address must start with https://, or anyone on the way could read your sign-in.",
@@ -907,6 +928,10 @@ pub(crate) fn check_server(address: &str) -> Result<Url> {
     url.set_query(None);
     url.set_fragment(None);
     Ok(url)
+}
+
+fn is_on_this_pc(server: &Url) -> bool {
+    matches!(server.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
 }
 
 fn bearer(token: &str) -> HeaderValue {
@@ -1110,7 +1135,7 @@ mod tests {
                 size: 4 << 20,
             };
             let meter = Meter::new(vec![0], crate::store::Tally::default());
-            let carried = std::sync::Arc::new(meter.begin(&piece));
+            let carried = std::sync::Arc::new(meter.begin(&piece, crate::routes::Way::Server));
             let pace = std::sync::Arc::new(Pace::new(None));
             let flow = Flow::new(&pace, Class::Large, &carried);
             let (id, sealed) = (Id::random(), vec![7; 4 << 20]);

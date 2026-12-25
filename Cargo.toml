@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 plop-protocol = { path = "crates/plop-protocol" }
+plop-direct = { path = "crates/plop-direct" }
 plop-os = { path = "crates/plop-os" }
 plop-core = { path = "crates/plop-core" }
 plop-fake = { path = "crates/plop-fake" }

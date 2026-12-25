@@ -1,6 +1,7 @@
 //! The database: devices, statements, transfers, settings, and what the library adds to them.
 
 mod copies;
+mod direct;
 mod library;
 #[cfg(test)]
 mod library_tests;
@@ -37,11 +38,12 @@ pub(crate) use moves::{Addressed, Replacing, Tally};
 type Rest = fn(&Connection) -> Result<()>;
 
 /// Applied in order, once each. One that was released never changes.
-const MIGRATIONS: [(&str, Rest); 4] = [
+const MIGRATIONS: [(&str, Rest); 5] = [
     (include_str!("001_initial.sql"), nothing_more),
     (include_str!("002_sending.sql"), nothing_more),
     (include_str!("003_library.sql"), library::upgrade),
     (include_str!("004_moves.sql"), nothing_more),
+    (include_str!("005_direct.sql"), nothing_more),
 ];
 
 fn nothing_more(_: &Connection) -> Result<()> {
@@ -1097,7 +1099,7 @@ mod tests {
             Store::open(&file, |_| Ok(u64::MAX)),
             Err(Error::NewerDatabase {
                 found: 99,
-                known: 4
+                known: 5
             })
         ));
         assert_eq!(std::fs::read(&file).unwrap(), before);

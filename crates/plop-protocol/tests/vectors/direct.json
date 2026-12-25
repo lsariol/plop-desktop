@@ -1,0 +1,12 @@
+{
+  "about": "Signatures of the direct route's session descriptions (section 8). The devices are those of v1.json.",
+  "account_id": "30qWma1sC3G5oTaNR6famg",
+  "transfer_id": "Au3zYjNAT4eJLsC0iNMuLQ",
+  "session": "3-oJJyM4I4cHKzeAi_srnw",
+  "sender": "phone",
+  "destination": "pc",
+  "offer_sdp": "v=0\r\no=- 4611 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:4611\r\na=ice-pwd:f912gvHCcIDxG8TRMs-yoyYj\r\na=fingerprint:sha-256 07:BD:B3:A1:11:5E:1D:14:B1:38:46:83:49:67:29:1A:77:14:D2:FE:A1:28:3A:DF:F7:27:21:BE:FA:21:C9:C5\r\na=setup:actpass\r\na=mid:0\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n",
+  "offer_sig": "9ksHrCH0D0uTnWS-WTd4U4oETl9usHnE8Og0vq2KRBwehK0L5byNd8v9-b8W7EwgI7O4ywThNhu6wwuh4VlyCg",
+  "answer_sdp": "v=0\r\no=- 7302 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\na=ice-ufrag:7302\r\na=ice-pwd:MoG9flHbpZL5Yen9l4znktqp\r\na=fingerprint:sha-256 9A:AB:9D:C8:BF:5E:2A:F4:16:B6:B6:CB:ED:88:7E:33:C3:31:6C:1E:17:FF:C1:95:53:30:77:9D:3E:B8:BC:A7\r\na=setup:active\r\na=mid:0\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n",
+  "answer_sig": "B8wVvnofPx5An2cF4tDrvrdwTDPqu23z9DAHjWPtGsl8auIqNuaFQK96ce_5dCEhqd3qv3G7bxa3CDxjFp1LAQ"
+}

@@ -5,10 +5,11 @@ use hpke::kdf::HkdfSha256;
 use hpke::kem::X25519HkdfSha256;
 use hpke::{Deserializable, Kem, OpModeR};
 use plop_protocol::{
-    Bytes, ContentKey, FileDigest, Fixed, Id, Identity, KeyStatement, Manifest, Nonce, Outcome,
-    PairingLink, PairingSecret, Route, Sealer, Signature, Statement, Trailer, comparison_code,
-    comparison_commitment, decode_piece, open_key, piece_hash, prove_registration, sha256,
-    sign_receipt, sign_transfer, trust, verify_receipt, verify_registration, verify_transfer,
+    Attempt, Bytes, ContentKey, FileDigest, Fixed, Id, Identity, KeyStatement, Manifest, Nonce,
+    Outcome, PairingLink, PairingSecret, Route, Sealer, Signature, Statement, Trailer,
+    comparison_code, comparison_commitment, decode_piece, open_key, piece_hash, prove_registration,
+    sha256, sign_answer, sign_offer, sign_receipt, sign_transfer, trust, verify_answer,
+    verify_offer, verify_receipt, verify_registration, verify_transfer,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -169,6 +170,34 @@ fn a_whole_transfer() {
     assert_eq!(signed, receipt);
     let public = destination.sign_pub();
     let checked = verify_receipt(&route, &public, &hash, Outcome::Delivered, &receipt);
+    assert_eq!(checked, Ok(()));
+}
+
+#[test]
+fn direct_connections() {
+    let vectors = vectors();
+    let case: Value = serde_json::from_str(include_str!("vectors/direct.json")).unwrap();
+    let sender = identity(&vectors, case["sender"].as_str().unwrap());
+    let destination = identity(&vectors, case["destination"].as_str().unwrap());
+    let attempt = Attempt {
+        account: get(&case, "account_id"),
+        transfer: get(&case, "transfer_id"),
+        session: get(&case, "session"),
+        sender: sender.device_id(),
+        destination: destination.device_id(),
+    };
+    let (offer, answer): (String, String) = (get(&case, "offer_sdp"), get(&case, "answer_sdp"));
+
+    let signature: Signature = get(&case, "offer_sig");
+    assert_eq!(sign_offer(&sender, &attempt, &offer), signature);
+    let checked = verify_offer(&attempt, &sender.sign_pub(), &offer, &signature);
+    assert_eq!(checked, Ok(()));
+
+    let signature: Signature = get(&case, "answer_sig");
+    let signed = sign_answer(&destination, &attempt, &offer, &answer);
+    assert_eq!(signed, signature);
+    let public = destination.sign_pub();
+    let checked = verify_answer(&attempt, &public, &offer, &answer, &signature);
     assert_eq!(checked, Ok(()));
 }
 

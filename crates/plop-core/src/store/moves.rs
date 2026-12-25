@@ -3,7 +3,7 @@
 use plop_protocol::{Hash, Id};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use super::{NewTransfer, Store, blob, fixed, insert_transfer, optional};
+use super::{NewTransfer, Store, blob, fixed, insert_transfer, now, optional};
 use crate::error::Result;
 use crate::view::{Recipient, TransferRoute};
 
@@ -205,6 +205,15 @@ impl Store {
              FROM history WHERE transfer = ?1 AND state = 'sending'";
         let starts: i64 = self.db().query_row(count, [blob(id)], |row| row.get(0))?;
         Ok(starts.max(0).cast_unsigned())
+    }
+
+    /// When an outgoing transfer was started for the first time, counting the ones it replaced.
+    pub fn begun_at(&self, id: &Id) -> Result<i64> {
+        let first = "SELECT ifnull(min(at), ?2) FROM history WHERE transfer = ?1";
+        let at = self
+            .db()
+            .query_row(first, params![blob(id), now()], |row| row.get(0))?;
+        Ok(at)
     }
 
     /// Puts a new transfer in the place of an unfinished one, with what the person did to that one.

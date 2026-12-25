@@ -1,10 +1,11 @@
-//! How fast large transfers go through a server on this PC, how much memory that takes, and how
-//! long the engine takes to answer meanwhile. It means something only on a release build:
+//! How fast large transfers go on this PC, through a server or directly, how much memory that takes,
+//! and how long the engine takes to answer meanwhile. It means something only on a release build:
 //! `cargo test --release -p plop-core --test transfer_speed -- --ignored --nocapture`
 //!
 //! It needs three times as much free disk space as a transfer has, 5 GB unless `PLOP_TEST_GB` says
 //! otherwise. The server and the receiver are processes of their own, so each one's memory is its
-//! own. `PLOP_TEST_SERVER` uses another server on this PC, with the invite in `PLOP_TEST_INVITE`.
+//! own. `PLOP_TEST_DIRECT=off` allows no direct connections. `PLOP_TEST_SERVER` uses another server
+//! on this PC, with the invite in `PLOP_TEST_INVITE`.
 
 mod common;
 
@@ -264,6 +265,8 @@ async fn large_transfers_are_fast_small_in_memory_and_out_of_the_way() {
     let to: Id = serde_json::from_value(receiver.hear().into()).unwrap();
     let is_trusted = |s: &Snapshot| s.devices.iter().any(|d| d.id == to && d.trusted);
     desk.until("trusting it", is_trusted).await;
+    let on = std::env::var("PLOP_TEST_DIRECT").is_err();
+    desk.run(Command::SetDirect { on }).await;
 
     let mb = |took: f64| bytes as f64 / 1e6 / took;
     for (what, is_random) in [("random", true), ("compressible", false)] {
@@ -296,6 +299,8 @@ async fn large_transfers_are_fast_small_in_memory_and_out_of_the_way() {
         let (_, waits) = watch(desk.engine(), id, TransferState::Delivered).await;
         let took = started.elapsed().as_secs_f64();
         println!("  both at once: {took:.1} s, {:.0} MB/s", mb(took));
+        let sent = desk.until_transfer(&id, "it", |_| true).await;
+        println!("    by {:?}", sent.route.unwrap());
         println!("    sender: {waits}");
         println!("    receiver: {}", receiver.hear());
         println!(

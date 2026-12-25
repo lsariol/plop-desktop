@@ -86,6 +86,8 @@ pub struct Timing {
     pub poll: Duration,
     /// The same once it's sent, then twice as long each time, up to an hour.
     pub ask_again: Duration,
+    /// How long opening a direct connection may take.
+    pub open_direct: Duration,
 }
 
 impl Default for Timing {
@@ -97,6 +99,7 @@ impl Default for Timing {
             pairing: Duration::from_secs(600),
             poll: Duration::from_secs(30),
             ask_again: Duration::from_secs(300),
+            open_direct: Duration::from_secs(5),
         }
     }
 }
@@ -668,6 +671,10 @@ impl Core {
         self.emit(Event::Settings(settings));
     }
 
+    pub fn settings(&self) -> Settings {
+        self.view().snapshot.settings.clone()
+    }
+
     pub fn library_keeps(&self) -> Option<u32> {
         self.view().snapshot.settings.library_keeps
     }
@@ -689,13 +696,23 @@ impl Core {
         self.store.set(LIMITS, &limits)?;
         self.traffic.set_limits(limits);
         self.change_settings(|settings| settings.limits = limits);
+        self.direct_may_have_changed();
         Ok(())
     }
 
     fn set_direct(&self, on: bool) -> Result<()> {
         self.store.set(DIRECT, &on)?;
         self.change_settings(|settings| settings.direct = on);
+        self.direct_may_have_changed();
         Ok(())
+    }
+
+    /// Whoever has a direct connection looks again whether it's still wanted.
+    fn direct_may_have_changed(&self) {
+        if let Ok(session) = self.session() {
+            session.transfers.hint_all();
+            session.work.account();
+        }
     }
 
     pub fn receive_folder(&self) -> PathBuf {

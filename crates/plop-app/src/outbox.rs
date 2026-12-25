@@ -7,8 +7,8 @@ use std::time::Duration;
 use gpui::{ClipboardItem, Context, PathPromptOptions};
 use jiff::{Timestamp, ZonedDateTime};
 use plop_core::{
-    Account, Command, Connection, Device, Direction, Id, Reply, SignedOut, Snapshot, Transfer,
-    TransferState, limits,
+    Account, Command, Connection, Device, Direction, Id, Passage, Reply, SignedOut, Snapshot,
+    Transfer, TransferState, allowance, limits,
 };
 
 use crate::app::{Page, Plop};
@@ -209,12 +209,10 @@ pub fn obstacle(draft: &Draft, snapshot: &Snapshot) -> Option<String> {
             ));
         }
     }
-    if let Some(most) = snapshot.sending.most_bytes
-        && !snapshot.sending.takes(draft.sizes())
-    {
+    if let Passage::TooLarge(most) = snapshot.passage(draft.sizes(), destination) {
         return Some(format!(
             "That's too much for one send: your account allows {}. Send it in parts.",
-            size(most)
+            allowance(most)
         ));
     }
     if draft.text.len() > limits::MAX_TEXT {
@@ -233,11 +231,19 @@ pub fn obstacle(draft: &Draft, snapshot: &Snapshot) -> Option<String> {
     None
 }
 
-/// What will happen because a device or this PC is offline. None when it goes out at once, or
-/// not at all.
-pub fn delay(destination: &Device, snapshot: &Snapshot) -> Option<String> {
+/// What will happen because of its size, or because a device or this PC is offline. None when it goes
+/// out at once, or not at all.
+pub fn delay(draft: &Draft, destination: &Device, snapshot: &Snapshot) -> Option<String> {
     if snapshot.sending.needs_online {
         return None;
+    }
+    if snapshot.passage(draft.sizes(), Some(destination)) == Passage::OnlyDirect {
+        let most = snapshot.sending.most_bytes.unwrap_or_default();
+        return Some(format!(
+            "Your server can keep {}. This is larger, so it goes straight to {}, once both devices are connected.",
+            allowance(most),
+            short_device_name(snapshot, &destination.id)
+        ));
     }
     if snapshot.connection != Connection::Online {
         return Some("This PC is offline. What you send goes out once it's connected.".into());
@@ -616,7 +622,31 @@ mod tests {
         );
         s.sending.most_bytes = Some(5 << 20);
         let words = obstacle(&fits, &s).unwrap();
-        assert!(words.contains("your account allows 5.0 MB"), "{words}");
+        assert!(words.contains("your account allows 5 MB"), "{words}");
+
+        // It may still go directly, if both devices take that.
+        s.devices[1].max_file_bytes = None;
+        s.sending.most_bytes = Some(1000 << 20);
+        s.sending.most_directly = Some(10 << 30);
+        let film = |gigabytes: u64| draft(vec![file("film.mp4", gigabytes << 30)]);
+        let words = |draft: &Draft, s: &Snapshot| {
+            let device = destination(draft, s).unwrap();
+            (obstacle(draft, s), delay(draft, device, s))
+        };
+        let refused = |most: &str| {
+            let words = "That's too much for one send: your account allows";
+            Some(format!("{words} {most}. Send it in parts."))
+        };
+        assert_eq!(words(&film(2), &s).0, refused("1000 MB"));
+        s.devices[1].direct = true;
+        for online in [true, false] {
+            s.devices[1].online = online;
+            let straight = "Your server can keep 1000 MB. This is larger, so it goes straight to iPhone, once both devices are connected.";
+            assert_eq!(words(&film(2), &s), (None, Some(straight.into())));
+        }
+        assert_eq!(words(&film(11), &s).0, refused("10 GB"));
+        s.settings.direct = false;
+        assert_eq!(words(&film(2), &s).0, refused("1000 MB"));
 
         let mut long = draft(vec![]);
         long.text = "a".repeat(limits::MAX_TEXT + 1);
@@ -629,7 +659,7 @@ mod tests {
         let draft = draft(vec![]);
         let words = |s: &Snapshot| {
             let device = destination(&draft, s).unwrap();
-            (obstacle(&draft, s), delay(device, s))
+            (obstacle(&draft, s), delay(&draft, device, s))
         };
         assert_eq!(words(&s), (None, None));
         s.devices[1].online = false;

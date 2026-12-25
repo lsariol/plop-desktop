@@ -584,6 +584,8 @@ async fn a_delivery_nobody_heard_of_is_found_out() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_big_send_goes_on_after_both_ends_were_interrupted() {
     let server = FakeServer::start().await;
+    // Everything goes through the server here.
+    server.connect_devices(false);
     let (mut one, mut two) = (Desk::new(), Desk::new());
     one.register(&server).await;
     common::join_by_link(&mut one, &mut two).await;

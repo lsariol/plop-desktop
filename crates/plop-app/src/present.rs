@@ -74,6 +74,8 @@ pub enum Offer {
     Resume,
     /// To another device, before anybody received it.
     Redirect,
+    /// Direct connections are turned off here, and it can't go any other way.
+    AllowDirect,
     Decline,
     Cancel,
     SendAgain,
@@ -141,6 +143,22 @@ pub fn sent_card(
     }
     if transfer.state == TransferState::Sent && trouble(transfer).is_none() {
         card.why = Some(waiting_words(transfer, now, zone));
+    }
+    if let Some(Trouble::NoDirect) = trouble(transfer)
+        && !snapshot.settings.sends_directly()
+    {
+        let words = match snapshot.settings.direct {
+            false => {
+                "Direct connections are turned off here, and your server can't keep this much."
+            }
+            true => {
+                "Nothing goes directly with so low a speed limit for sending, and your server can't keep this much."
+            }
+        };
+        card.why = Some(words.to_owned());
+        if !snapshot.settings.direct {
+            card.offers.push(Offer::AllowDirect);
+        }
     }
     if let Some(goes) = goes_elsewhere(transfer, snapshot) {
         let first = card
@@ -436,6 +454,7 @@ fn sent_why(transfer: &Transfer) -> Option<String> {
                 "{} isn't there any more. Put it back, or cancel this.",
                 file_name(path)
             )),
+            Some(Trouble::NoDirect) => Some(format!("Waits for a direct connection to {name}.")),
             Some(trouble) => Some(trouble_words(trouble)),
             None => waits_for(transfer),
         },
@@ -472,6 +491,18 @@ pub fn unsent_words(transfer: &Transfer, can_repeat: bool) -> String {
         Some("too_large") => (
             "That's more than your account allows in one send.".to_owned(),
             "Send it in parts.",
+        ),
+        Some("no_direct") => (
+            format!(
+                "There was no direct connection to {name} in time, and your server can't keep this much."
+            ),
+            "Send it again once both devices are connected.",
+        ),
+        Some("direct_off") => (
+            format!(
+                "{name} takes no direct connections any more, and your server can't keep this much."
+            ),
+            "Allow them there, or send it in parts.",
         ),
         Some("signed_out") => (
             "This PC was signed out before it was sent.".to_owned(),
@@ -516,6 +547,7 @@ pub fn needs_person(trouble: &Trouble) -> bool {
         Trouble::Offline
         | Trouble::ServerBusy
         | Trouble::QuotaFull
+        | Trouble::NoDirect
         | Trouble::FileLocked { .. }
         | Trouble::UnverifiedReceipt => false,
     }
@@ -526,6 +558,7 @@ pub fn trouble_words(trouble: &Trouble) -> String {
         Trouble::Offline => "Waiting for the connection".to_owned(),
         Trouble::ServerBusy => "The server is busy. Plop keeps trying.".to_owned(),
         Trouble::QuotaFull => "The server is full. Plop keeps trying.".to_owned(),
+        Trouble::NoDirect => "Waiting for a direct connection".to_owned(),
         Trouble::DiskFull { needed: 0, .. } => "The drive is full. Free up some space.".to_owned(),
         Trouble::DiskFull { needed, free } => format!(
             "The drive is too full: this needs {}, and {} is free.",
@@ -849,6 +882,7 @@ pub mod tests {
             push: false,
             can_receive: true,
             max_file_bytes: None,
+            direct: false,
             keys_refused: false,
             approved_by: vec![],
             default_destination: None,
@@ -1088,6 +1122,46 @@ pub mod tests {
         sent.state = TransferState::Delivered;
         let over = shown(&sent, &snapshot);
         assert_eq!((over.why, over.is_redirected), (None, false));
+    }
+
+    #[test]
+    fn what_only_goes_directly_says_what_it_waits_for() {
+        let mut snapshot = ready();
+        let shown = |transfer: &Transfer, snapshot: &Snapshot| {
+            let pasted = Pasted {
+                folder: Path::new(r"C:\Plop\pasted"),
+                kept: &HashSet::new(),
+            };
+            sent_card(transfer, snapshot, false, pasted, 0, &TimeZone::UTC)
+        };
+        let mut waiting = outgoing(1, TransferState::Sending);
+        waiting.trouble = Some(Trouble::NoDirect);
+        let card = shown(&waiting, &snapshot);
+        assert_eq!(card.state, (Tone::Calm, "Waiting".into()));
+        let words = "Waits for a direct connection to iPhone.";
+        assert_eq!(card.why.as_deref(), Some(words));
+        assert!(!card.offers.contains(&Offer::AllowDirect));
+
+        snapshot.settings.limits.up = Some(500_000);
+        let card = shown(&waiting, &snapshot);
+        assert!(card.why.unwrap().contains("speed limit for sending"));
+        assert!(!card.offers.contains(&Offer::AllowDirect));
+        snapshot.settings.direct = false;
+        let card = shown(&waiting, &snapshot);
+        assert!(
+            card.why
+                .unwrap()
+                .starts_with("Direct connections are turned off here")
+        );
+        assert_eq!(card.offers.last(), Some(&Offer::AllowDirect));
+
+        waiting.trouble = None;
+        waiting.state = TransferState::Failed;
+        for (reason, words) in [("no_direct", "in time"), ("direct_off", "any more")] {
+            waiting.reason = Some(reason.into());
+            let why = shown(&waiting, &snapshot).why.unwrap();
+            assert!(why.contains(words) && why.contains("iPhone"), "{why}");
+        }
     }
 
     fn outgoing(number: u8, state: TransferState) -> Transfer {

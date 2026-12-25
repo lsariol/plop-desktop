@@ -710,6 +710,7 @@ mod tests {
             push: false,
             can_receive: true,
             max_file_bytes: None,
+            direct: false,
             keys_refused: false,
             approved_by: vec![],
             default_destination: None,

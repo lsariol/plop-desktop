@@ -53,7 +53,7 @@ const TALL: [&str; 6] = [
     "sent-long",
 ];
 
-const PAGES: [&str; 73] = [
+const PAGES: [&str; 78] = [
     "welcome",
     "expired",
     "removed",
@@ -95,6 +95,7 @@ const PAGES: [&str; 73] = [
     "send-offline",
     "send-not-kept",
     "send-large",
+    "send-direct",
     "send-gone",
     "send-alone",
     "send-long",
@@ -124,19 +125,24 @@ const PAGES: [&str; 73] = [
     "details-paused",
     "details-waiting",
     "details-redirected",
+    "sent-direct",
+    "sent-direct-list",
+    "details-direct",
+    "details-direct-off",
     "details-transfer",
     "tags",
     "tags-none",
 ];
 
 /// In Quick Send's window.
-const QUICK: [&str; 9] = [
+const QUICK: [&str; 10] = [
     "quick",
     "quick-full",
     "quick-many",
     "quick-choose",
     "quick-asleep",
     "quick-not-kept",
+    "quick-direct",
     "quick-gone",
     "quick-alone",
     "quick-long",
