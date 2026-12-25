@@ -35,7 +35,7 @@ use crate::routes::Way;
 use crate::store::{Addressed, KnownDevice, NewTransfer, Outgoing, Replacing, StoredTransfer, now};
 use crate::tags;
 use crate::transfers::{Hint, Redirected, Stop, Transfers};
-use crate::view::{Direction, Event, Notice, Stage, TransferState, Trouble, sealed_size};
+use crate::view::{Direction, Notice, Stage, TransferState, Trouble, sealed_size};
 
 /// How often one transfer is started before it's given up. Whatever keeps it from finishing would
 /// otherwise make it upload the same bytes forever.
@@ -677,12 +677,8 @@ impl Sending<'_> {
             manifest_hash: sha256(&sealed.sealed_manifest),
             outgoing: Some((&sealed, &paths(self.known))),
         };
-        if !self.core.store.replace_transfer(&self.id, &new, why)? {
+        if !self.core.replace_transfer(self.id, &new, why)? {
             return Err(Stop::Changed);
-        }
-        if let Some(new) = self.core.store.transfer(&id)? {
-            let new = Box::new(new.view);
-            self.core.emit(Event::Replaced { old: self.id, new });
         }
         Transfers::start(self.core, self.session, id, Direction::Outgoing);
         Ok(id)

@@ -17,7 +17,7 @@ use crate::error::{Error, Result};
 use crate::partial::hex;
 use crate::queue::Traffic;
 use crate::secrets::{SecretStore, Vault};
-use crate::store::{Store, StoredTransfer, now, remove_copies};
+use crate::store::{NewTransfer, Replacing, Store, StoredTransfer, now, remove_copies};
 use crate::view::{
     Account, Choices, Command, Connection, Cursor, Day, Event, ItemDetails, LOWEST_LIMIT, Limits,
     MissingFile, Notice, Page, Problem, Progress, Query, Reply, Sending, Settings, Snapshot, Stage,
@@ -584,10 +584,14 @@ impl Core {
         lock(&self.live).remove(id);
     }
 
-    /// Shows a transfer as it was recorded, with its progress as far as that's newer.
-    fn show_found(&self, found: StoredTransfer) {
+    /// Shows a transfer as it's recorded now, with its progress as far as that's newer.
+    fn show_recorded(&self, id: &Id) -> Result<Option<StoredTransfer>> {
+        // Held from the reading on, so nothing older is shown later.
         let live = lock(&self.live);
-        let mut view = found.view;
+        let Some(found) = self.store.transfer(id)? else {
+            return Ok(None);
+        };
+        let mut view = found.view.clone();
         let is_moving = matches!(
             view.state,
             TransferState::Receiving | TransferState::Sending
@@ -600,18 +604,17 @@ impl Core {
             view.apply(progress);
         }
         self.emit(Event::Transfer(Box::new(view)));
+        Ok(Some(found))
     }
 
     /// Shows a transfer as it's recorded now, also in the library once it belongs there.
     pub fn show(&self, id: &Id) -> Result<()> {
-        let Some(found) = self.store.transfer(id)? else {
-            return Ok(());
-        };
         let known = |t: &&Transfer| t.id == *id;
         let before = self.view().snapshot.transfers.iter().find(known).cloned();
-        let change = library::change(before.as_ref(), &found);
-        self.show_found(found);
-        if let Some(change) = change {
+        let Some(found) = self.show_recorded(id)? else {
+            return Ok(());
+        };
+        if let Some(change) = library::change(before.as_ref(), &found) {
             self.emit(Event::Library(change));
         }
         if !self.store.exists(id)? {
@@ -619,6 +622,20 @@ impl Core {
             self.emit(library::gone(vec![*id]));
         }
         Ok(())
+    }
+
+    /// Puts a new transfer in the place of an unfinished one, as the store does, and shows it there.
+    pub fn replace_transfer(&self, old: Id, new: &NewTransfer<'_>, why: Replacing) -> Result<bool> {
+        // Neither is shown by anything else in between.
+        let _live = lock(&self.live);
+        if !self.store.replace_transfer(&old, new, why)? {
+            return Ok(false);
+        }
+        if let Some(new) = self.store.transfer(&new.id)? {
+            let new = Box::new(new.view);
+            self.emit(Event::Replaced { old, new });
+        }
+        Ok(true)
     }
 
     /// Tells that the tags changed, or what has them.
@@ -632,7 +649,7 @@ impl Core {
             if let Some(found) = self.store.transfer(&id)?
                 && found.view.tags != tags
             {
-                self.show_found(found);
+                self.show_recorded(&id)?;
             }
         }
         self.emit(Event::Tags);
@@ -807,7 +824,51 @@ impl Backoff {
 
 #[cfg(test)]
 mod tests {
+    use plop_protocol::{Fixed, Manifest};
+
     use super::*;
+    use crate::secrets::MemorySecrets;
+
+    #[test]
+    fn nothing_older_is_shown_than_what_was_recorded_last() {
+        let name = hex(&Id::random().0);
+        let folder = std::env::temp_dir().join(format!("plop-test-shown-{name}"));
+        let secrets = Arc::new(MemorySecrets::default());
+        let core = Core::open(Options::new(folder.clone(), folder.clone(), secrets, "0")).unwrap();
+        let manifest = Manifest {
+            v: 1,
+            created_at: 1,
+            text: Some("hello".into()),
+            tags: vec![],
+            chunk_size: 4 << 20,
+            files: vec![],
+        };
+        let id = Id::random();
+        let new = NewTransfer {
+            id,
+            account: Id::random(),
+            peer: Id::random(),
+            peer_name: "Phone",
+            key_no: 1,
+            manifest: &manifest,
+            manifest_hash: Fixed([0; 32]),
+            outgoing: None,
+        };
+        core.store.add_transfer(&new).unwrap();
+        std::thread::scope(|scope| {
+            let live = lock(&core.live);
+            let showing = scope.spawn(|| core.show(&id).unwrap());
+            // Long enough for it to have read the old state, if it did that too early.
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(core.store.pause(&id).unwrap());
+            drop(live);
+            showing.join().unwrap();
+        });
+        let stage = core.view().snapshot.transfers[0].stage;
+        assert_eq!(stage, Some(Stage::Paused));
+        drop(core);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     #[test]
     fn waits_double_up_to_a_minute_with_some_chance() {

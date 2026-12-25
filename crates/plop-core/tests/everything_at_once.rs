@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use common::{Desk, Phone, noise};
-use plop_core::{Command, Id, TransferState};
+use plop_core::{Command, Id, Stage, Transfer, TransferState};
 use plop_fake::{FakeServer, Verdict};
 use plop_protocol::Outcome;
 
@@ -102,10 +102,7 @@ async fn round(seed: u64) {
                 let _ = tokio::time::timeout(patience, desk.engine().run(redirect)).await;
             }
             (14, Some(t)) => _ = desk.engine().run(Command::Cancel { transfer: t.id }).await,
-            (15, _) => {
-                desk.stop();
-                desk.start();
-            }
+            (15, _) => desk.restart().await,
             (16, _) => server.cut_events(),
             (17 | 18, Some(t)) => {
                 let is_ready = server
@@ -123,16 +120,26 @@ async fn round(seed: u64) {
     }
     server.stop_judging();
     desk.until_online().await;
-    for t in desk.snapshot().transfers {
-        let _ = desk.engine().run(Command::Resume { transfer: t.id }).await;
+    let is_paused = |t: &Transfer| t.stage == Some(Stage::Paused);
+    let is_settled = |t: &Transfer| t.state != TransferState::Sending && t.redirect_to.is_none();
+    loop {
+        let what = format!("the end of seed {seed}");
+        let now = desk.until(&what, |s| {
+            s.transfers.iter().any(is_paused) || s.transfers.iter().all(is_settled)
+        });
+        let now = now.await.transfers;
+        let Some(paused) = now.iter().find(|t| is_paused(t)) else {
+            break;
+        };
+        let resume = Command::Resume {
+            transfer: paused.id,
+        };
+        let is_there = desk.engine().run(resume).await.is_ok();
+        // If it isn't there, another took its place just now, paused as well.
+        let is_shown = |t: &Transfer| t.id == paused.id && (is_paused(t) || !is_there);
+        desk.until(&what, |s| !s.transfers.iter().any(is_shown))
+            .await;
     }
-    let settled = |s: &plop_core::Snapshot| {
-        s.transfers
-            .iter()
-            .all(|t| t.state != TransferState::Sending && t.redirect_to.is_none())
-    };
-    desk.until(&format!("the end of seed {seed}"), settled)
-        .await;
     // Whatever is still under way gets its time.
     let mut wrong = String::new();
     for _ in 0..2400 {
@@ -180,8 +187,7 @@ async fn round(seed: u64) {
             .collect()
     };
     let before = states(&desk);
-    desk.stop();
-    desk.start();
+    desk.restart().await;
     assert_eq!(states(&desk), before, "seed {seed}");
     for (id, _, state, bytes, _) in before {
         let all = desk.snapshot().transfers;
