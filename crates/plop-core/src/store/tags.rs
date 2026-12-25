@@ -32,12 +32,12 @@ pub(crate) struct Heard {
 
 impl Store {
     pub fn tag_list(&self) -> Result<List> {
-        read_list(&self.reader())
+        read_list(&*self.reader()?)
     }
 
     /// How many items have each live tag.
     pub fn tag_counts(&self) -> Result<Vec<(Id, u64)>> {
-        let db = self.reader();
+        let db = self.reader()?;
         let mut query = db.prepare_cached(
             "SELECT g.stands_for, count(DISTINCT i.item)
              FROM item_tags i JOIN tags g ON g.id = i.tag
@@ -50,7 +50,7 @@ impl Store {
 
     /// When each tag was last put on each item that has it, by live tag.
     pub fn tag_uses(&self) -> Result<Vec<(Id, i64)>> {
-        let db = self.reader();
+        let db = self.reader()?;
         let mut query = db.prepare_cached(
             "SELECT g.stands_for, max(i.used_at) FROM item_tags i JOIN tags g ON g.id = i.tag
              WHERE g.stands_for IS NOT NULL GROUP BY i.item, g.stands_for",

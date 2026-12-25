@@ -84,7 +84,7 @@ pub fn decode_piece(coded: &[u8], size: u64) -> Result<Cow<'_, [u8]>> {
 
 fn gunzip(data: &[u8], size: u64) -> Result<Vec<u8>> {
     let mut decoder = flate2::bufread::GzDecoder::new(data);
-    let piece = read_up_to(&mut decoder, size)
+    let piece = read_up_to(&mut decoder, size, data.len())
         .map_err(|_| Error::Invalid("a chunk's gzip data is damaged"))?;
     finish(piece, size, decoder.into_inner())
 }
@@ -101,16 +101,26 @@ fn unzstd(data: &[u8], size: u64) -> Result<Vec<u8>> {
     decoder
         .window_log_max(ZSTD_WINDOW_LOG)
         .map_err(|_| DAMAGED)?;
-    let piece = read_up_to(&mut decoder, size).map_err(|_| DAMAGED)?;
+    let piece = read_up_to(&mut decoder, size, data.len()).map_err(|_| DAMAGED)?;
     finish(piece, size, decoder.finish())
 }
 
-/// Reads to the end of the data, or to one byte past `size`: enough to know it's too long.
-fn read_up_to(reader: &mut impl Read, size: u64) -> io::Result<Vec<u8>> {
-    // All at once: growing it on the way would need up to three times as much.
-    let mut piece = Vec::with_capacity(size as usize + 1);
-    reader.take(size + 1).read_to_end(&mut piece)?;
-    Ok(piece)
+/// Reads to the end of the data, or to one byte past `size`: enough to know it's too long. The
+/// size is only what the sender says, so the memory taken follows what's really there.
+fn read_up_to(reader: &mut impl Read, size: u64, compressed: usize) -> io::Result<Vec<u8>> {
+    let most = usize::try_from(size + 1).unwrap_or(usize::MAX);
+    let mut piece = Vec::new();
+    // Most texts fit in this at once.
+    let mut room = compressed.saturating_mul(4).max(64 << 10);
+    loop {
+        room = room.min(most - piece.len());
+        piece.reserve_exact(room);
+        let read = reader.by_ref().take(room as u64).read_to_end(&mut piece)?;
+        if read < room || piece.len() == most {
+            return Ok(piece);
+        }
+        room = piece.len();
+    }
 }
 
 fn finish(piece: Vec<u8>, size: u64, rest: &[u8]) -> Result<Vec<u8>> {
@@ -205,6 +215,18 @@ mod tests {
             assert!(coded.len() < 1 << 18);
             assert_eq!(decode_piece(&coded, 1 << 20), Err(Error::WrongSize));
         }
+    }
+
+    #[test]
+    fn a_claimed_size_takes_no_memory() {
+        let (claimed, data) = (MAX_CHUNK_SIZE, [7; 100]);
+        let piece = read_up_to(&mut &data[..], claimed, 50).unwrap();
+        assert_eq!(piece, data);
+        assert!(piece.capacity() < 1 << 17);
+        // What's really there grows no further than the size.
+        let much = vec![7; 1 << 20];
+        let piece = read_up_to(&mut &much[..], 1 << 20, 100).unwrap();
+        assert_eq!((piece.len(), piece.capacity()), (1 << 20, (1 << 20) + 1));
     }
 
     #[test]

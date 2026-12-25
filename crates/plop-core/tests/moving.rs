@@ -180,6 +180,10 @@ async fn whats_paused_can_still_end() {
         assert_eq!(ended.stage, None);
         let resumed = desk.engine().run(Command::Resume { transfer: id }).await;
         assert!(resumed.is_ok(), "nothing happens");
+        let paused = desk.engine().run(Command::Pause { transfer: id }).await;
+        let problem = paused.unwrap_err();
+        assert_eq!(problem.kind, ProblemKind::Refused);
+        assert!(problem.message.contains("already over"), "{problem:?}");
     }
 
     // The person can cancel and decline it too.
@@ -808,6 +812,13 @@ async fn limits_hold_for_everything_together_and_can_change_anytime() {
     let started = Instant::now();
     let parcel = phone.pack(&desk, None, &[("a.bin", &noise(3 * MIB, 4))]);
     phone.send(&parcel);
+    desk.until_state(&parcel.id, TransferState::Delivered).await;
+    let took = started.elapsed().as_secs_f64();
+    assert!(took > 2.5, "3 MiB came down in {took} s");
+
+    // Far more than it takes to see how fast it goes.
+    let parcel = phone.pack(&desk, None, &[("b.bin", &noise(20 * MIB, 5))]);
+    phone.send(&parcel);
     let moving = desk
         .until_transfer(&parcel.id, "how fast it goes", |t| {
             t.bytes_per_second.is_some() && t.seconds_left.is_some()
@@ -815,37 +826,66 @@ async fn limits_hold_for_everything_together_and_can_change_anytime() {
         .await;
     assert_eq!(moving.stage, Some(Stage::Moving));
     assert!(moving.bytes_per_second < Some(LIMIT * 3 / 2), "{moving:#?}");
-    desk.until_state(&parcel.id, TransferState::Delivered).await;
-    let took = started.elapsed().as_secs_f64();
-    assert!(took > 2.5, "3 MiB came down in {took} s");
 
-    // As it was it would take two minutes.
+    // As it was this would take twenty minutes.
     limit(&desk, Some(plop_core::LOWEST_LIMIT), None).await;
-    let started = Instant::now();
-    let file = desk.file("b.bin", &noise(4 * MIB, 5));
+    desk.until_state(&parcel.id, TransferState::Delivered).await;
+    let file = desk.file("b.bin", &noise(40 * MIB, 5));
     let id = desk.send(phone.id, None, vec![file]).await;
     desk.until_transfer(&id, "moving", |t| t.done_bytes > 0)
         .await;
     limit(&desk, None, None).await;
     desk.until_state(&id, TransferState::Sent).await;
-    assert!(started.elapsed() < Duration::from_secs(60));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_small_send_overtakes_a_large_one() {
     let (server, mut desk) = start().await;
     let phone = Phone::new(&server, &mut desk).await;
-    limit(&desk, Some(256 << 10), None).await;
+    // Nothing of the large one gets through, and all its places are taken.
+    hold_chunks_from(&server, 0);
     let large = desk.file("large.bin", &noise(24 * MIB, 6));
     let large = desk.send(phone.id, None, vec![large]).await;
-    desk.until_transfer(&large, "moving", |t| t.done_bytes > 0)
-        .await;
+    until(|| chunk_requests(&server, &large) == 5).await;
+    let held = format!("PUT transfers/{large}/");
+    server.judge(move |request| match request.starts_with(&held) {
+        true => FOREVER,
+        false => Verdict::Pass,
+    });
     let small = desk.file("small.bin", &noise(MIB / 2, 7));
     let small = desk.send(phone.id, None, vec![small]).await;
     desk.until_state(&small, TransferState::Sent).await;
-    let still = desk.until_transfer(&large, "it", |_| true).await;
-    assert_eq!(still.state, TransferState::Sending);
-    assert!(still.done_bytes < 12 * MIB as u64);
+    assert!(server.stored(&large).is_empty());
+}
+
+/// The server may ask to wait for an hour. Whoever doesn't want to can try again at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn trying_again_ends_a_wait_the_server_asked_for() {
+    for code in ["rate_limited", "buffer_full"] {
+        let (server, mut desk) = start().await;
+        let phone = Phone::new(&server, &mut desk).await;
+        let mut is_first = true;
+        server.judge(move |request| {
+            match request.starts_with("PUT") && std::mem::take(&mut is_first) {
+                true => Verdict::RefuseFor(429, code, 3600),
+                false => Verdict::Pass,
+            }
+        });
+        let file = desk.file("a.txt", b"small");
+        let id = desk.send(phone.id, None, vec![file]).await;
+        until(|| server.count("PUT") == 1).await;
+        // The refusal may still be on its way when it's tried again first.
+        loop {
+            desk.run(Command::Retry { transfer: id }).await;
+            let sent = desk.until_state(&id, TransferState::Sent);
+            if tokio::time::timeout(Duration::from_millis(100), sent)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -226,7 +226,7 @@ impl Store {
         after: Option<Cursor>,
         limit: usize,
     ) -> Result<(Vec<Item>, Option<Cursor>)> {
-        let db = self.reader();
+        let db = self.reader()?;
         let mut filter = Filter::of(&db, query)?;
         let (than, order) = match query.order {
             Order::NewestFirst => ("<", "DESC"),
@@ -261,7 +261,7 @@ impl Store {
     }
 
     pub fn count_items(&self, query: &Query) -> Result<u64> {
-        let db = self.reader();
+        let db = self.reader()?;
         let filter = Filter::of(&db, query)?;
         let sql = format!("SELECT count(*) {LIBRARY} {}", filter.sql);
         let count: i64 = db
@@ -272,7 +272,7 @@ impl Store {
 
     /// When each item is from, in the query's order.
     pub fn item_times(&self, query: &Query) -> Result<Vec<i64>> {
-        let db = self.reader();
+        let db = self.reader()?;
         let filter = Filter::of(&db, query)?;
         let order = match query.order {
             Order::NewestFirst => "DESC",
@@ -291,7 +291,7 @@ impl Store {
 
     /// None if it isn't there any more.
     pub fn item_details(&self, id: &Id) -> Result<Option<ItemDetails>> {
-        let db = self.reader();
+        let db = self.reader()?;
         let Some((item, text)) = read_item(&db, id)? else {
             return Ok(None);
         };
@@ -311,7 +311,7 @@ impl Store {
     }
 
     pub fn device_choices(&self) -> Result<Vec<DeviceChoice>> {
-        let db = self.reader();
+        let db = self.reader()?;
         let sql = format!(
             "SELECT peer, ifnull((SELECT name FROM devices WHERE id = peer),
                     (SELECT peer_name FROM transfers WHERE peer = known.peer AND NOT damaged
@@ -334,7 +334,7 @@ impl Store {
     }
 
     pub fn format_choices(&self) -> Result<Vec<FormatChoice>> {
-        let db = self.reader();
+        let db = self.reader()?;
         let mut query = db.prepare_cached(
             "SELECT format, count(DISTINCT transfer) AS found FROM files
              WHERE format IS NOT NULL GROUP BY format ORDER BY found DESC, format LIMIT ?1",
@@ -569,7 +569,7 @@ impl Store {
 
     /// Where an item's files are, by position.
     pub fn paths(&self, id: &Id) -> Result<Vec<(u32, PathBuf)>> {
-        let db = self.reader();
+        let db = self.reader()?;
         let mut query = db.prepare_cached(
             "SELECT f.position, f.path FROM transfers t JOIN files f ON f.transfer = t.id
              WHERE t.id = ?1 AND f.path IS NOT NULL

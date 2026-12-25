@@ -585,3 +585,24 @@ fn names_of_tags_and_devices_are_found_as_they_are_now() {
     };
     assert_eq!(find(&store, &untagged).len(), 1);
 }
+
+/// An item takes several questions to read, and something may change between them.
+#[test]
+fn whats_read_together_is_from_the_same_moment() {
+    let name = crate::partial::hex(&Id::random().0);
+    let folder = std::env::temp_dir().join(format!("plop-test-moment-{name}"));
+    let store = Store::open(&folder.join("plop.db"), |_| Ok(u64::MAX)).unwrap();
+    let id = receive(&store, Some("hello"), &[], &["a.txt"]);
+    let reading = store.reader().unwrap();
+    let count = |table: &str| -> i64 {
+        let sql = format!("SELECT count(*) FROM {table}");
+        reading.query_row(&sql, [], |row| row.get(0)).unwrap()
+    };
+    assert_eq!(count("transfers"), 1);
+    assert_eq!(store.forget(&[id]).unwrap(), [id]);
+    assert_eq!((count("files"), count("history")), (1, 2));
+    drop(reading);
+    assert_eq!(store.item_details(&id).unwrap(), None);
+    drop(store);
+    std::fs::remove_dir_all(&folder).unwrap();
+}

@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -123,6 +124,8 @@ struct Running {
 #[derive(Default)]
 pub(crate) struct Transfers {
     running: Mutex<HashMap<Id, Running>>,
+    /// The session is over. A command that was still being carried out starts nothing any more.
+    is_over: AtomicBool,
     /// Who waits to hear what came of sending one to another device.
     redirects: Mutex<HashMap<Id, oneshot::Sender<Redirected>>>,
 }
@@ -167,7 +170,7 @@ impl Transfers {
 
     pub fn start(core: &Arc<Core>, session: &Arc<Session>, id: Id, direction: Direction) {
         let mut running = lock(&session.transfers.running);
-        if running.contains_key(&id) {
+        if running.contains_key(&id) || session.transfers.is_over.load(Ordering::Relaxed) {
             return;
         }
         let (hint, heard) = watch::channel(Hint::default());
@@ -187,10 +190,24 @@ impl Transfers {
     }
 
     pub fn stop_all(&self) {
-        for (_, running) in lock(&self.running).drain() {
+        let mut running = lock(&self.running);
+        self.is_over.store(true, Ordering::Relaxed);
+        for (_, running) in running.drain() {
             running.task.abort();
         }
+        drop(running);
         lock(&self.redirects).clear();
+    }
+
+    /// Hears what comes of sending a transfer to another device. Nothing does once the session is
+    /// over.
+    fn wait_for_redirect(&self, id: Id) -> oneshot::Receiver<Redirected> {
+        let (waits, answer) = oneshot::channel();
+        let mut redirects = lock(&self.redirects);
+        if !self.is_over.load(Ordering::Relaxed) {
+            redirects.insert(id, waits);
+        }
+        answer
     }
 
     /// Tells who waits for it what came of sending a transfer to another device.
@@ -595,8 +612,7 @@ pub(crate) async fn redirect(core: &Arc<Core>, transfer: Id, to: Id) -> Result<O
     let checked = tokio::task::spawn_blocking(check).await;
     checked.expect("checking files doesn't panic")?;
 
-    let (waits, answer) = oneshot::channel();
-    lock(&session.transfers.redirects).insert(transfer, waits);
+    let answer = session.transfers.wait_for_redirect(transfer);
     if !core.store.redirect(&transfer, &to)? {
         lock(&session.transfers.redirects).remove(&transfer);
         // It ended since it was looked at just now.
@@ -643,4 +659,19 @@ fn find_any(core: &Core, id: &Id) -> Result<StoredTransfer> {
 
 fn no_such_transfer() -> Error {
     Error::refused("There's no such transfer.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A command goes on when Plop closes or the person signs out, and mustn't wait forever.
+    #[tokio::test]
+    async fn nobody_waits_for_a_redirect_once_the_session_is_over() {
+        let transfers = Transfers::default();
+        let before = transfers.wait_for_redirect(Id::random());
+        transfers.stop_all();
+        assert!(before.await.is_err());
+        assert!(transfers.wait_for_redirect(Id::random()).await.is_err());
+    }
 }
