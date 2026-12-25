@@ -4,7 +4,8 @@
 //!
 //! It needs three times as much free disk space as a transfer has, 5 GB unless `PLOP_TEST_GB` says
 //! otherwise. The server and the receiver are processes of their own, so each one's memory is its
-//! own. `PLOP_TEST_DIRECT=off` allows no direct connections. `PLOP_TEST_SERVER` uses another server on this PC, with the invite in `PLOP_TEST_INVITE`.
+//! own. `PLOP_TEST_DIRECT=off` allows no direct connections. `PLOP_TEST_SERVER` uses another server
+//! on this PC, with the invite in `PLOP_TEST_INVITE`.
 
 mod common;
 
