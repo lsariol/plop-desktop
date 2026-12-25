@@ -569,28 +569,32 @@ impl Fetching {
                 bytes: piece.size,
             });
             let turn = turn.await;
-            let carried = Arc::new(self.meter.begin(chunk, &piece));
+            let carried = Arc::new(self.meter.begin(&piece));
             let flow = Flow::new(&traffic.down, self.class, &carried);
+            let started = Instant::now();
             let sealed = match self.session.api.get_chunk(&self.id, chunk, &flow).await {
                 Ok(Chunk::Here(sealed)) => sealed,
                 Ok(Chunk::NotYet(wait)) => {
                     drop((flow, carried, turn));
-                    tokio::time::sleep(wait).await;
+                    traffic.queue.rest(wait).await;
                     return Ok((chunk, None));
                 }
                 Err(error) => {
-                    self.meter.retry();
+                    if matches!(error, Error::Network(_)) {
+                        self.meter.retry();
+                    }
                     let wait = traffic.retry_in(Lane::Download, &error, &mut backoff);
                     let Some(wait) = wait else {
                         return Err(error.into());
                     };
                     drop((flow, carried, turn));
-                    tokio::time::sleep(wait).await;
+                    traffic.queue.rest(wait).await;
                     continue;
                 }
             };
             drop(flow);
-            traffic.queue.learn(Lane::Download, true);
+            let took = started.elapsed();
+            traffic.queue.arrived(Lane::Download, piece.size, took);
             let partial = self.partial.clone();
             let hash = blocking(move || partial.write(chunk, sealed)).await?;
             carried.finish();

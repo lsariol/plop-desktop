@@ -190,6 +190,24 @@ mod tests {
         assert!((1.5..2.5).contains(&took), "{took}");
     }
 
+    /// At the lowest limit too, a large piece is there before the server's five minutes are over.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_one_is_in_time_beside_a_stream_of_small_ones() {
+        for limit in [crate::LOWEST_LIMIT, 64 << 10, 200 << 10] {
+            let pace = Arc::new(Pace::new(Some(limit)));
+            let small = pace.clone();
+            tokio::spawn(async move {
+                loop {
+                    let _small = small.begin(Class::Small);
+                    time_for(&small, Class::Small, 4 << 20).await;
+                }
+            });
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            let took = time_for(&pace, Class::Large, 4 << 20).await;
+            assert!(took < 290.0, "at {limit}: {took} s");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn small_ones_go_first_but_never_forever() {
         for limit in [None, Some(1 << 20)] {
