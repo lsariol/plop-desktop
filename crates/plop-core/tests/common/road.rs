@@ -20,13 +20,18 @@ pub struct Road(Arc<State>);
 #[derive(Default)]
 struct State {
     is_cut: AtomicBool,
-    /// None if it's zero.
-    bytes_a_second: AtomicU64,
-    /// After so many bytes it becomes slow by itself. Never if it's zero.
-    slow_after: AtomicU64,
+    speed: Mutex<Speed>,
     moved: AtomicU64,
     /// Attempts whose packets don't come through, however good the road is by then.
     lost: Mutex<HashSet<String>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Speed {
+    /// As fast as it can if it's zero.
+    bytes_a_second: u64,
+    /// Bytes after which it becomes slow by itself.
+    slow_after: Option<u64>,
 }
 
 impl Road {
@@ -83,12 +88,16 @@ impl Road {
                 continue;
             }
             let moved = state.moved.fetch_add(size as u64, Ordering::Relaxed);
-            let slow_after = state.slow_after.load(Ordering::Relaxed);
-            if slow_after > 0 && moved >= slow_after {
-                state.slow_after.store(0, Ordering::Relaxed);
-                self.set_speed(SLOW);
-            }
-            let speed = state.bytes_a_second.load(Ordering::Relaxed);
+            let speed = {
+                let mut speed = state.speed.lock().unwrap();
+                if speed.slow_after.is_some_and(|after| moved >= after) {
+                    *speed = Speed {
+                        bytes_a_second: SLOW,
+                        slow_after: None,
+                    };
+                }
+                speed.bytes_a_second
+            };
             if speed > 0 {
                 let from = free_at.max(Instant::now() - Duration::from_millis(50));
                 free_at = from + Duration::from_secs_f64(size as f64 / speed as f64);
@@ -113,12 +122,15 @@ impl Road {
     }
 
     pub fn set_speed(&self, bytes_a_second: u64) {
-        let speed = &self.0.bytes_a_second;
-        speed.store(bytes_a_second, Ordering::Relaxed);
+        *self.0.speed.lock().unwrap() = Speed {
+            bytes_a_second,
+            slow_after: None,
+        };
     }
 
+    /// Makes it slow by itself after so many bytes, unless its speed is set before.
     pub fn slow_after(&self, bytes: u64) {
-        self.0.slow_after.store(bytes, Ordering::Relaxed);
+        self.0.speed.lock().unwrap().slow_after = Some(bytes);
     }
 
     /// Bytes that went over it so far.
