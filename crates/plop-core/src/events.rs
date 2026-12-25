@@ -4,10 +4,11 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use plop_protocol::Id;
 use serde::Deserialize;
 use tokio::sync::Notify;
+use tokio::time::{Instant, sleep_until};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
@@ -16,6 +17,7 @@ use tokio_tungstenite::tungstenite::{Error as SocketError, Message};
 
 use crate::account::{self, Session};
 use crate::api::{Code, ServerState};
+use crate::direct::Envelope;
 use crate::engine::{Backoff, Core, lock};
 use crate::error::{Error, Result};
 use crate::store::now;
@@ -67,6 +69,10 @@ impl Work {
 
     pub fn transfer(&self, id: Id, state: ServerState) {
         self.add(|p| p.transfers.push((id, state)));
+    }
+
+    pub fn account(&self) {
+        self.add(|p| p.account = true);
     }
 
     pub fn tags(&self) {
@@ -236,12 +242,24 @@ async fn connect(core: &Core, session: &Session, backoff: &mut Backoff) -> End {
         Ok(socket) => socket,
         Err(error) => return end_of(&error),
     };
+    let mut signals = session.direct.connected();
+    let mut silent_at = Instant::now() + core.options.timing.silence;
     loop {
-        let message = match tokio::time::timeout(core.options.timing.silence, socket.next()).await {
-            Err(_) => return End::Lost("The connection went silent.".into()),
-            Ok(None) => return End::Lost("The server closed the connection.".into()),
-            Ok(Some(Err(error))) => return End::Lost(lost(&error)),
-            Ok(Some(Ok(message))) => message,
+        let heard = tokio::select! {
+            heard = socket.next() => heard,
+            Some(signal) = signals.recv() => match socket.send(Message::text(signal)).await {
+                Ok(()) => continue,
+                Err(error) => return End::Lost(lost(&error)),
+            },
+            () = sleep_until(silent_at) => {
+                return End::Lost("The connection went silent.".into());
+            }
+        };
+        silent_at = Instant::now() + core.options.timing.silence;
+        let message = match heard {
+            None => return End::Lost("The server closed the connection.".into()),
+            Some(Err(error)) => return End::Lost(lost(&error)),
+            Some(Ok(message)) => message,
         };
         match message {
             Message::Text(text) => {
@@ -325,6 +343,7 @@ enum ServerEvent {
     Tags {
         revision: i64,
     },
+    Signal(Envelope),
     Closing,
     #[serde(other)]
     Other,
@@ -347,7 +366,12 @@ fn heed(core: &Core, session: &Session, event: ServerEvent) {
             session.set_online(core, device_id, online);
         }
         ServerEvent::Pairing | ServerEvent::PairingRequest => session.work.pairing(),
-        ServerEvent::Account => session.work.add(|p| p.account = true),
+        ServerEvent::Account => session.work.account(),
+        ServerEvent::Signal(envelope) => {
+            if envelope.to == session.me && session.trusts(&envelope.from) {
+                session.direct.hear(envelope);
+            }
+        }
         ServerEvent::Tags { revision } => {
             // This device's own changes come back as events too.
             if tags::is_news(core, revision) {
@@ -376,8 +400,11 @@ mod tests {
         let hello = r#"{"type":"hello","server_version":"0.4.0","heartbeat_seconds":30}"#;
         assert!(matches!(read(hello), ServerEvent::Hello));
         assert!(matches!(read(r#"{"type":"ping"}"#), ServerEvent::Other));
-        let signal = r#"{"type":"signal","data":{}}"#;
-        assert!(matches!(read(signal), ServerEvent::Other));
+        let id = "AAAAAAAAAAAAAAAAAAAAAA";
+        let end = format!(
+            r#"{{"type":"signal","to":"{id}","from":"{id}","transfer_id":"{id}","session":"{id}","kind":"end"}}"#
+        );
+        assert!(matches!(read(&end), ServerEvent::Signal(_)));
         let transfer =
             r#"{"type":"transfer","id":"AAAAAAAAAAAAAAAAAAAAAA","state":"open","stored":1}"#;
         assert!(matches!(

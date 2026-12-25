@@ -5173,6 +5173,7 @@ dependencies = [
  "http-body",
  "icu_normalizer",
  "jiff",
+ "plop-direct",
  "plop-fake",
  "plop-os",
  "plop-protocol",

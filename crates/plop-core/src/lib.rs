@@ -8,6 +8,8 @@ mod account;
 mod api;
 mod chunks;
 mod devices;
+#[expect(dead_code, reason = "sending and receiving use it next")]
+mod direct;
 mod engine;
 mod error;
 mod events;

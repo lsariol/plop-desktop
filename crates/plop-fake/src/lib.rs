@@ -321,6 +321,19 @@ impl FakeServer {
         known.expect("it's a device").keys = keys;
     }
 
+    /// What a device said it can do.
+    pub fn capabilities(&self, account: &Id, device: &Id) -> Value {
+        let mut state = self.fake.state();
+        state.account(account).devices[device].capabilities.clone()
+    }
+
+    pub fn change_capabilities(&self, account: &Id, device: &Id, change: impl FnOnce(&mut Value)) {
+        let mut state = self.fake.state();
+        let known = state.account(account).devices.get_mut(device);
+        change(&mut known.expect("it's a device").capabilities);
+        state.tell_trusted(account, &json!({"type": "devices"}));
+    }
+
     pub fn sign_pub(&self, account: &Id, device: &Id) -> plop_protocol::PublicKey {
         self.fake.state().account(account).devices[device]
             .keys

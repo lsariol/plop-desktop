@@ -17,6 +17,7 @@ use crate::api::{
     AccountRecord, Api, Capabilities, Code, DeviceState, NewDevice, NewSession, SignIn, Step,
     check_server,
 };
+use crate::direct::Direct;
 use crate::engine::{Core, lock};
 use crate::error::{Error, Result};
 use crate::events::{self, Work};
@@ -67,6 +68,7 @@ pub(crate) struct Session {
     pub reconnect: Notify,
     pub pairing: tokio::sync::Mutex<pairing::Pairing>,
     pub transfers: Transfers,
+    pub direct: Arc<Direct>,
     /// Held while asking for the device list, so an older answer never follows a newer one.
     pub refreshing: tokio::sync::Mutex<()>,
     /// The same for what the server says about the account.
@@ -276,6 +278,7 @@ fn start_session(
         reconnect: Notify::new(),
         pairing: tokio::sync::Mutex::default(),
         transfers: Transfers::default(),
+        direct: Arc::default(),
         refreshing: tokio::sync::Mutex::default(),
         refreshing_account: tokio::sync::Mutex::default(),
         has_tags: AtomicBool::new(false),
@@ -355,8 +358,8 @@ pub(crate) async fn change_password(core: &Core, password: &Private) -> Result<(
 pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
     let _refreshing = session.refreshing_account.lock().await;
     let found = session.api.account().await?;
-    let features = session.api.features().await?;
-    let has_tags = features.iter().any(|f| f == "tags");
+    let server = session.api.server().await?;
+    let has_tags = server.can("tags");
     session.has_tags.store(has_tags, Ordering::Relaxed);
     if has_tags {
         session.work.tags();
@@ -366,11 +369,26 @@ pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
         most_bytes: found.policy.most_bytes(),
         has_defaults: found.default_destination.is_some(),
         default_destination: found.default_destination.flatten(),
-        can_keep_received: features.iter().any(|f| f == "keep_received"),
+        can_keep_received: server.can("keep_received"),
     };
     core.store.set(SENDING, &sending)?;
     core.emit(Event::Sending(sending));
-    check_password(core, session, &found)
+    check_password(core, session, &found)?;
+    let has_direct = server.can("direct");
+    session.direct.is_offered(has_direct.then_some(server.stun));
+    if has_direct && session.is_trusted() {
+        tell_capabilities(core, session).await?;
+    }
+    Ok(())
+}
+
+/// Tells the server what this device can do, if that isn't what it says.
+async fn tell_capabilities(core: &Core, session: &Session) -> Result<()> {
+    let able = Capabilities::of_this_app(core.settings().direct);
+    match session.device(&session.me) {
+        Some(known) if known.capabilities != able => session.api.put_capabilities(&able).await,
+        _ => Ok(()),
+    }
 }
 
 /// Tells the person when another device changed the password, also after being offline.
@@ -557,7 +575,7 @@ async fn register_device(
         keys: identity.statement(&account),
         proof: prove_registration(identity, &account, &challenge.challenge.0),
         challenge: Bytes(challenge.challenge.0),
-        capabilities: Capabilities::of_this_app(),
+        capabilities: Capabilities::of_this_app(core.settings().direct),
     };
     let registered = api.register_device(&device).await?;
     if registered.device.id != identity.device_id() {
