@@ -2,14 +2,15 @@
 //! transfer, direction or route, so memory stays bounded however much there is to move.
 //!
 //! Pieces of small transfers go first, and have room of their own that large ones never fill. After
-//! them, the transfer with the fewest pieces on their way is next.
+//! them, the transfer with the fewest pieces on their way is next. When small ones keep coming, a
+//! large one still gets its turn after a while.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use plop_protocol::Id;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 
 use crate::api::Code;
@@ -21,13 +22,23 @@ use crate::view::Limits;
 
 /// A transfer up to this size is small: a message's pictures, a few documents.
 const SMALL_TRANSFER: u64 = 8 << 20;
-/// The most bytes of large transfers' pieces at once: eight of the usual size.
-const LARGE_BYTES: u64 = 32 << 20;
+/// The usual size of a piece.
+const PIECE: u64 = 4 << 20;
+/// The most bytes of large transfers' pieces at once.
+const LARGE_BYTES: u64 = 8 * PIECE;
 /// What small ones may use on top.
-const SMALL_BYTES: u64 = 8 << 20;
+const SMALL_BYTES: u64 = 2 * PIECE;
 /// With a limit, no more is begun at once than so many seconds take. The server gives each piece
 /// five minutes, and a pause loses what's halfway.
 const AHEAD: u64 = 20;
+/// How long a large piece lets small ones go first while none of its kind moves.
+const PATIENCE: Duration = Duration::from_secs(10);
+/// A piece that takes less than this leaves time for one more at once, and one that takes longer
+/// than the other is close to the server's five minutes.
+const QUICK: Duration = Duration::from_secs(60);
+const SLOW: Duration = Duration::from_secs(120);
+/// What's smaller says little about the network.
+const TELLING: u64 = 1 << 20;
 
 /// Whether a transfer goes ahead of others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -109,7 +120,7 @@ impl Traffic {
             }
             _ => {
                 if matches!(error, Error::Network(_)) {
-                    self.queue.learn(lane, false);
+                    self.queue.failed(lane);
                 }
                 None
             }
@@ -123,7 +134,11 @@ impl Traffic {
     }
 }
 
-pub(crate) struct Queue(Mutex<State>);
+pub(crate) struct Queue {
+    state: Mutex<State>,
+    /// Nobody has to wait any longer for what the server asked for.
+    again: Notify,
+}
 
 struct State {
     /// Everyone who asked, in that order.
@@ -139,6 +154,7 @@ struct State {
 
 struct Asked {
     need: Need,
+    at: Instant,
     /// None once it may move.
     waits: Option<oneshot::Sender<()>>,
 }
@@ -146,10 +162,10 @@ struct Asked {
 struct LaneState {
     /// Requests on their way: of large transfers, and all.
     used: (usize, usize),
-    /// How many large ones the network manages at once. It falls when they fail.
+    /// How many pieces the network manages at once. It falls when they fail or take long.
     window: usize,
-    /// Bytes of large ones on their way.
-    bytes: u64,
+    /// Bytes on their way: of large transfers, and all.
+    bytes: (u64, u64),
     limit: Option<u64>,
     /// The server asked to wait until then.
     held_until: Option<Instant>,
@@ -160,7 +176,7 @@ impl LaneState {
         Self {
             used: (0, 0),
             window: lane.places().0,
-            bytes: 0,
+            bytes: (0, 0),
             limit,
             held_until: None,
         }
@@ -174,31 +190,34 @@ impl LaneState {
         if self.used.1 >= large + extra {
             return false;
         }
-        let ahead = self.limit.map(|limit| limit * AHEAD);
-        match need.class {
-            Class::Small => self.used.1 - self.used.0 < large + extra - 1,
-            Class::Large => {
-                self.used.0 < self.window
-                    // One always may, however slow the limit is.
-                    && (self.bytes == 0
-                        || ahead.is_none_or(|ahead| self.bytes + need.bytes <= ahead))
-            }
-        }
+        let ahead = self.limit.map_or(u64::MAX, |l| l.saturating_mul(AHEAD));
+        let (has_place, bytes, most) = match need.class {
+            // Most are far below the usual size, so it's their bytes that count for the network.
+            Class::Small => (
+                self.used.1 - self.used.0 < large + extra - 1,
+                self.bytes.1 - self.bytes.0,
+                ahead.min(self.window as u64 * PIECE),
+            ),
+            Class::Large => (self.used.0 < self.window, self.bytes.0, ahead),
+        };
+        // One of each always may, however slow the network or the limit is.
+        has_place && (bytes == 0 || bytes + need.bytes <= most)
     }
 }
 
 impl State {
-    fn lane(&mut self, lane: Lane) -> &mut LaneState {
+    fn lane(&self, lane: Lane) -> &LaneState {
+        match lane {
+            Lane::Upload => &self.upload,
+            Lane::Download => &self.download,
+        }
+    }
+
+    fn lane_mut(&mut self, lane: Lane) -> &mut LaneState {
         match lane {
             Lane::Upload => &mut self.upload,
             Lane::Download => &mut self.download,
         }
-    }
-
-    /// Whether there's memory for it.
-    fn has_memory(&self, need: &Need) -> bool {
-        self.bytes.1 + need.bytes <= LARGE_BYTES + SMALL_BYTES
-            && (need.class == Class::Small || self.bytes.0 + need.bytes <= LARGE_BYTES)
     }
 
     fn take(&mut self, need: &Need) {
@@ -206,10 +225,11 @@ impl State {
         *self.moving.entry(need.transfer).or_default() += 1;
         self.bytes.1 += need.bytes;
         self.bytes.0 += if is_large { need.bytes } else { 0 };
-        let lane = self.lane(need.lane);
+        let lane = self.lane_mut(need.lane);
         lane.used.1 += 1;
         lane.used.0 += usize::from(is_large);
-        lane.bytes += if is_large { need.bytes } else { 0 };
+        lane.bytes.1 += need.bytes;
+        lane.bytes.0 += if is_large { need.bytes } else { 0 };
     }
 
     fn give_back(&mut self, need: &Need) {
@@ -222,35 +242,51 @@ impl State {
         }
         self.bytes.1 -= need.bytes;
         self.bytes.0 -= if is_large { need.bytes } else { 0 };
-        let lane = self.lane(need.lane);
+        let lane = self.lane_mut(need.lane);
         lane.used.1 -= 1;
         lane.used.0 -= usize::from(is_large);
-        lane.bytes -= if is_large { need.bytes } else { 0 };
+        lane.bytes.1 -= need.bytes;
+        lane.bytes.0 -= if is_large { need.bytes } else { 0 };
     }
 
-    /// Lets everyone move for whom there's room, the most urgent first.
+    /// Who may move next, the most urgent first. None if there's no room for anyone.
+    fn next(&self, now: Instant) -> Option<(u64, Need)> {
+        let waiting = self.asked.iter().filter(|(_, a)| a.waits.is_some());
+        let mut waiting: Vec<_> = waiting
+            .map(|(number, asked)| {
+                let need = asked.need;
+                let is_overdue = need.class == Class::Large
+                    && self.lane(need.lane).bytes.0 == 0
+                    && now - asked.at >= PATIENCE;
+                let moving = self.moving.get(&need.transfer).copied().unwrap_or(0);
+                (!is_overdue, need.class, moving, *number)
+            })
+            .collect();
+        waiting.sort_unstable();
+        // Nobody overtakes one that only lacks memory, or it might never get any. But what large
+        // ones have to share is no matter of the small ones.
+        let mut large_lack_memory = false;
+        for (.., number) in waiting {
+            let need = self.asked[&number].need;
+            if !self.lane(need.lane).has_room(need.lane, &need, now) {
+                continue;
+            }
+            if need.class == Class::Large {
+                large_lack_memory |= self.bytes.0 + need.bytes > LARGE_BYTES;
+                if large_lack_memory {
+                    continue;
+                }
+            }
+            let has_memory = self.bytes.1 + need.bytes <= LARGE_BYTES + SMALL_BYTES;
+            return has_memory.then_some((number, need));
+        }
+        None
+    }
+
+    /// Lets everyone move for whom there's room.
     fn let_go(&mut self) {
         let now = Instant::now();
-        loop {
-            let waiting = self.asked.iter().filter(|(_, a)| a.waits.is_some());
-            let mut waiting: Vec<(Class, usize, u64)> = waiting
-                .map(|(number, asked)| {
-                    let moving = self.moving.get(&asked.need.transfer);
-                    (asked.need.class, moving.copied().unwrap_or(0), *number)
-                })
-                .collect();
-            waiting.sort_unstable();
-            let next = waiting.into_iter().find_map(|(_, _, number)| {
-                let need = self.asked[&number].need;
-                if !self.lane(need.lane).has_room(need.lane, &need, now) {
-                    return None;
-                }
-                // Nobody overtakes one that only lacks memory, or it might never get any.
-                Some(self.has_memory(&need).then_some((number, need)))
-            });
-            let Some(Some((number, need))) = next else {
-                return;
-            };
+        while let Some((number, need)) = self.next(now) {
             self.take(&need);
             let asked = self.asked.get_mut(&number).expect("it was just found");
             if let Some(waits) = asked.waits.take() {
@@ -263,25 +299,32 @@ impl State {
 
 impl Queue {
     pub fn new(limits: Limits) -> Arc<Self> {
-        Arc::new(Self(Mutex::new(State {
-            asked: BTreeMap::new(),
-            next: 0,
-            moving: HashMap::new(),
-            bytes: (0, 0),
-            upload: LaneState::new(Lane::Upload, limits.up),
-            download: LaneState::new(Lane::Download, limits.down),
-        })))
+        Arc::new(Self {
+            state: Mutex::new(State {
+                asked: BTreeMap::new(),
+                next: 0,
+                moving: HashMap::new(),
+                bytes: (0, 0),
+                upload: LaneState::new(Lane::Upload, limits.up),
+                download: LaneState::new(Lane::Download, limits.down),
+            }),
+            again: Notify::new(),
+        })
     }
 
     /// Waits until a piece may move. It has its place until the turn is dropped.
     pub async fn turn(self: &Arc<Self>, need: Need) -> Turn {
         let (waits, ready) = oneshot::channel();
         let turn = {
-            let mut state = lock(&self.0);
+            let mut state = lock(&self.state);
             let number = state.next;
             state.next += 1;
-            let waits = Some(waits);
-            state.asked.insert(number, Asked { need, waits });
+            let asked = Asked {
+                need,
+                at: Instant::now(),
+                waits: Some(waits),
+            };
+            state.asked.insert(number, asked);
             state.let_go();
             Turn {
                 queue: self.clone(),
@@ -293,7 +336,7 @@ impl Queue {
     }
 
     pub fn set_limits(&self, limits: Limits) {
-        let mut state = lock(&self.0);
+        let mut state = lock(&self.state);
         state.upload.limit = limits.up;
         state.download.limit = limits.down;
         state.let_go();
@@ -302,8 +345,8 @@ impl Queue {
     /// Lets nothing begin in a lane for as long as the server asked.
     pub fn hold(self: &Arc<Self>, lane: Lane, wait: Duration) {
         let until = Instant::now() + wait;
-        let mut state = lock(&self.0);
-        let held = &mut state.lane(lane).held_until;
+        let mut state = lock(&self.state);
+        let held = &mut state.lane_mut(lane).held_until;
         if held.is_some_and(|held| held >= until) {
             return;
         }
@@ -313,20 +356,49 @@ impl Queue {
         tokio::spawn(async move {
             tokio::time::sleep_until(until).await;
             if let Some(queue) = queue.upgrade() {
-                lock(&queue.0).let_go();
+                lock(&queue.state).let_go();
             }
         });
     }
 
-    /// Learns from how a large piece fared: a slow or failing network gets fewer at once.
-    pub fn learn(&self, lane: Lane, went_well: bool) {
-        let mut state = lock(&self.0);
-        let known = state.lane(lane);
-        known.window = match went_well {
-            true => (known.window + 1).min(lane.places().0),
-            false => (known.window / 2).max(1),
+    /// Waits before a piece is tried again, unless everyone may try again before that.
+    pub async fn rest(&self, wait: Duration) {
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            () = self.again.notified() => {}
+        }
+    }
+
+    /// Ends every wait the server asked for: it was reached anew, or the person wants to know.
+    pub fn try_again(&self) {
+        let mut state = lock(&self.state);
+        (state.upload.held_until, state.download.held_until) = (None, None);
+        state.let_go();
+        self.again.notify_waiters();
+    }
+
+    /// Learns from how long a piece took: a slow network gets fewer at once.
+    pub fn arrived(&self, lane: Lane, bytes: u64, took: Duration) {
+        if bytes < TELLING {
+            return;
+        }
+        // As if it had the usual size.
+        let took = took.mul_f64((PIECE as f64 / bytes as f64).max(1.0));
+        let mut state = lock(&self.state);
+        let known = state.lane_mut(lane);
+        known.window = match took {
+            _ if took < QUICK => (known.window + 1).min(lane.places().0),
+            _ if took > SLOW => (known.window - 1).max(1),
+            _ => known.window,
         };
         state.let_go();
+    }
+
+    /// The network failed a piece, so it gets fewer at once.
+    pub fn failed(&self, lane: Lane) {
+        let mut state = lock(&self.state);
+        let known = state.lane_mut(lane);
+        known.window = (known.window / 2).max(1);
     }
 }
 
@@ -338,9 +410,12 @@ pub(crate) struct Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        let mut state = lock(&self.queue.0);
+        let mut state = lock(&self.queue.state);
         let asked = state.asked.remove(&self.number);
-        if let Some(Asked { need, waits: None }) = asked {
+        if let Some(Asked {
+            need, waits: None, ..
+        }) = asked
+        {
             state.give_back(&need);
         }
         state.let_go();
@@ -353,8 +428,6 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     use super::*;
-
-    const PIECE: u64 = 4 << 20;
 
     type Asking = Pin<Box<dyn Future<Output = Turn>>>;
 
@@ -407,7 +480,7 @@ mod tests {
     }
 
     fn whose(turn: &Turn) -> u8 {
-        lock(&turn.queue.0).asked[&turn.number].need.transfer.0[0]
+        lock(&turn.queue.state).asked[&turn.number].need.transfer.0[0]
     }
 
     #[tokio::test]
@@ -482,7 +555,7 @@ mod tests {
         // Given a turn it never took.
         let given = upload(&queue, 1);
         drop(given);
-        let state = lock(&queue.0);
+        let state = lock(&queue.state);
         assert!(state.asked.is_empty() && state.moving.is_empty());
         assert_eq!((state.bytes, state.upload.used), ((0, 0), (0, 0)));
     }
@@ -491,17 +564,70 @@ mod tests {
     async fn little_is_begun_when_the_limit_is_low() {
         let limits = |up| Limits { up, down: None };
         let queue = Queue::new(limits(Some(100 << 10)));
-        let mut waiting: Vec<_> = (0..8).map(|_| upload(&queue, 1)).collect();
-        let one = poll_all(&mut waiting);
-        assert_eq!(one.len(), 1, "one always moves, however slow");
-        queue.set_limits(limits(Some(512 << 10)));
-        assert_eq!(poll_all(&mut waiting).len(), 1);
-        queue.set_limits(limits(None));
-        assert!(!poll_all(&mut waiting).is_empty());
+        for class in [Class::Large, Class::Small] {
+            queue.set_limits(limits(Some(100 << 10)));
+            let one = |n| ask(&queue, n, class, Lane::Upload, PIECE);
+            let mut waiting: Vec<_> = (0..8).map(one).collect();
+            let one = poll_all(&mut waiting);
+            assert_eq!(one.len(), 1, "one always moves, however slow");
+            queue.set_limits(limits(Some(512 << 10)));
+            let another = poll_all(&mut waiting);
+            assert_eq!(another.len(), 1);
+            queue.set_limits(limits(None));
+            assert_eq!(poll_all(&mut waiting).len(), 3);
+        }
+    }
+
+    /// Small transfers of both directions want more than all the memory there is.
+    #[tokio::test(start_paused = true)]
+    async fn a_large_one_gets_its_turn_among_an_endless_stream_of_small_ones() {
+        let queue = Queue::new(Limits::default());
+        for n in 10..26 {
+            let queue = queue.clone();
+            let lane = [Lane::Upload, Lane::Download][n as usize % 2];
+            tokio::spawn(async move {
+                loop {
+                    let need = Need {
+                        transfer: plop_protocol::Fixed([n; 16]),
+                        class: Class::Small,
+                        lane,
+                        bytes: PIECE,
+                    };
+                    let turn = queue.turn(need).await;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    drop(turn);
+                }
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        for lane in [Lane::Upload, Lane::Download] {
+            let started = Instant::now();
+            let large = ask(&queue, 1, Class::Large, lane, PIECE);
+            let _large = large.await;
+            let waited = started.elapsed();
+            assert!(waited < PATIENCE * 2, "{waited:?}");
+        }
+    }
+
+    /// However long a large one waited, small ones don't wait for the memory large ones share.
+    #[tokio::test(start_paused = true)]
+    async fn small_ones_never_wait_for_large_ones() {
+        let queue = Queue::new(Limits::default());
+        let large = |lane| ask(&queue, 1, Class::Large, lane, PIECE);
+        let mut downloads: Vec<_> = (0..8).map(|_| large(Lane::Download)).collect();
+        let mut downloading = poll_all(&mut downloads);
+        assert_eq!(downloading.len(), 8);
+        let mut waiting = large(Lane::Upload);
+        tokio::time::sleep(PATIENCE * 2).await;
+        assert!(poll(&mut waiting).is_none());
+        let mut small = ask(&queue, 2, Class::Small, Lane::Upload, PIECE);
+        assert!(poll(&mut small).is_some());
+        downloading.pop();
+        assert!(poll(&mut waiting).is_some());
     }
 
     #[tokio::test(start_paused = true)]
-    async fn the_server_can_ask_for_a_break_and_a_bad_network_gets_less() {
+    async fn the_server_can_ask_for_a_break() {
         let queue = Queue::new(Limits::default());
         queue.hold(Lane::Upload, Duration::from_secs(7));
         // A shorter wait does not cut a longer one short.
@@ -521,13 +647,50 @@ mod tests {
         assert_eq!(started.elapsed().as_secs(), 7);
         drop((first, waiting));
 
-        for _ in 0..4 {
-            queue.learn(Lane::Upload, false);
+        // Retrying by hand or a new connection ends it at once.
+        queue.hold(Lane::Upload, Duration::from_secs(3600));
+        let started = Instant::now();
+        let mut waiting = upload(&queue, 1);
+        assert!(poll(&mut waiting).is_none());
+        let resting = {
+            let queue = queue.clone();
+            tokio::spawn(async move { queue.rest(Duration::from_secs(3600)).await })
+        };
+        tokio::task::yield_now().await;
+        queue.try_again();
+        assert!(poll(&mut waiting).is_some());
+        resting.await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_slow_or_failing_network_gets_fewer_at_once() {
+        let (quick, slow) = (Duration::from_secs(5), Duration::from_secs(200));
+        for class in [Class::Large, Class::Small] {
+            let at_once = |queue: &Arc<Queue>| {
+                let one = |n| ask(queue, n, class, Lane::Upload, PIECE);
+                poll_all(&mut (0..8).map(one).collect()).len()
+            };
+            let queue = Queue::new(Limits::default());
+            for left in [2, 1, 1] {
+                queue.failed(Lane::Upload);
+                assert_eq!(at_once(&queue), left);
+            }
+            // A note that arrives at once says nothing, and neither does one that's just in time.
+            queue.arrived(Lane::Upload, 5000, quick);
+            queue.arrived(Lane::Upload, PIECE, QUICK);
+            // A quarter of a piece took as long as it may for a whole one.
+            queue.arrived(Lane::Upload, PIECE / 4, QUICK / 2);
+            assert_eq!(at_once(&queue), 1);
+            queue.arrived(Lane::Upload, PIECE, quick);
+            queue.arrived(Lane::Upload, PIECE, quick);
+            assert_eq!(at_once(&queue), 3);
+            queue.arrived(Lane::Upload, PIECE, slow);
+            assert_eq!(at_once(&queue), 2);
+            for _ in 0..9 {
+                queue.arrived(Lane::Upload, PIECE, quick);
+            }
+            assert_eq!(at_once(&queue), 5);
         }
-        let mut waiting: Vec<_> = (0..8).map(|_| upload(&queue, 1)).collect();
-        let one = poll_all(&mut waiting);
-        assert_eq!(one.len(), 1);
-        queue.learn(Lane::Upload, true);
-        assert_eq!(poll_all(&mut waiting).len(), 1);
     }
 }

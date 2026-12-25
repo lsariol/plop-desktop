@@ -1,9 +1,9 @@
 //! The body of a chunk being uploaded, which goes out in parts, no faster than it may.
 
-use std::convert::Infallible;
+use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -22,12 +22,34 @@ const SLOWEST: u64 = 8 << 10;
 type Passing = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 pub(crate) struct Upload {
-    left: Bytes,
-    flow: Flow,
-    /// Waits until the next part may go. The mutex is only there because a body has to be `Sync`.
-    passing: Mutex<Option<Passing>>,
+    /// None once it was cut off.
+    rest: Arc<Mutex<Option<Rest>>>,
     signs: Arc<Signs>,
     size: u64,
+    left: u64,
+}
+
+/// What didn't go out yet.
+struct Rest {
+    data: Bytes,
+    flow: Flow,
+    /// Waits until the next part may go.
+    passing: Option<Passing>,
+    /// Who sends it.
+    sender: Option<Waker>,
+}
+
+/// Cuts an upload off when it's dropped: nothing more of it goes out, and its memory is free. The
+/// HTTP client would go on sending what the server has refused already.
+pub(crate) struct Cut(Arc<Mutex<Option<Rest>>>);
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        let rest = lock(&self.0).take();
+        if let Some(sender) = rest.and_then(|rest| rest.sender) {
+            sender.wake();
+        }
+    }
 }
 
 /// Tells an upload that's slow on purpose from one that nobody takes.
@@ -43,21 +65,27 @@ struct Sign {
 }
 
 impl Upload {
-    pub fn new(sealed: Vec<u8>, flow: Flow) -> (Self, Arc<Signs>) {
+    pub fn new(sealed: Vec<u8>, flow: Flow) -> (Self, Arc<Signs>, Cut) {
         flow.sealed(sealed.len());
         let signs = Arc::new(Signs(Mutex::new(Sign {
             at: Instant::now(),
             is_held: false,
             ended: None,
         })));
-        let upload = Self {
-            size: sealed.len() as u64,
-            left: sealed.into(),
+        let size = sealed.len() as u64;
+        let rest = Arc::new(Mutex::new(Some(Rest {
+            data: sealed.into(),
             flow,
-            passing: Mutex::new(None),
+            passing: None,
+            sender: None,
+        })));
+        let upload = Self {
+            rest: rest.clone(),
             signs: signs.clone(),
+            size,
+            left: size,
         };
-        (upload, signs)
+        (upload, signs, Cut(rest))
     }
 }
 
@@ -83,27 +111,32 @@ impl Signs {
 
 impl Body for Upload {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = io::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        if self.left.is_empty() {
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
+        if self.left == 0 {
             return Poll::Ready(None);
         }
         let this = &mut *self;
-        let size = this.left.len().min(PART);
-        let passing = this.passing.get_mut().unwrap_or_else(|e| e.into_inner());
-        let pass = passing.get_or_insert_with(|| {
+        let mut rest = lock(&this.rest);
+        let Some(rest) = rest.as_mut() else {
+            return Poll::Ready(Some(Err(io::Error::other("it was cut off"))));
+        };
+        let size = rest.data.len().min(PART);
+        let pass = rest.passing.get_or_insert_with(|| {
             lock(&this.signs.0).is_held = true;
-            Box::pin(this.flow.pass(size))
+            Box::pin(rest.flow.pass(size))
         });
+        rest.sender = Some(cx.waker().clone());
         ready!(pass.as_mut().poll(cx));
-        *passing = None;
-        let part = this.left.split_to(size);
-        this.flow.moved(size);
-        let all = this.left.is_empty();
+        rest.passing = None;
+        let part = rest.data.split_to(size);
+        rest.flow.moved(size);
+        this.left -= size as u64;
+        let all = this.left == 0;
         *lock(&this.signs.0) = Sign {
             at: Instant::now(),
             is_held: false,
@@ -113,11 +146,11 @@ impl Body for Upload {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.left.is_empty()
+        self.left == 0
     }
 
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.left.len() as u64)
+        SizeHint::with_exact(self.left)
     }
 }
 
@@ -151,16 +184,13 @@ mod tests {
         };
         let (offset, size) = (0, 3 * PART as u64);
         let meter = Meter::new(vec![0], Tally::default());
-        let carried = Arc::new(meter.begin(
-            0,
-            &Piece {
-                place,
-                offset,
-                size,
-            },
-        ));
+        let carried = Arc::new(meter.begin(&Piece {
+            place,
+            offset,
+            size,
+        }));
         let flow = Flow::new(&pace, Class::Large, &carried);
-        let (mut body, signs) = Upload::new(vec![0; 2 * PART + 1], flow);
+        let (mut body, signs, cut) = Upload::new(vec![0; 2 * PART + 1], flow);
         assert_eq!(body.size_hint().exact(), Some(2 * PART as u64 + 1));
 
         assert_eq!(poll(&mut body), Poll::Ready(Some(PART)));
@@ -180,5 +210,8 @@ mod tests {
         let started = Instant::now();
         signs.stall(PATIENCE).await;
         assert_eq!(started.elapsed().as_secs(), 60 + 16);
+        drop(cut);
+        assert_eq!(poll(&mut body), Poll::Ready(None), "it was all sent");
+        assert_eq!(Arc::strong_count(&carried), 1);
     }
 }

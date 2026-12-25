@@ -14,6 +14,7 @@ use plop_protocol::{
 };
 use tokio::sync::watch;
 use tokio::task::spawn_blocking;
+use tokio::time::Instant;
 
 use crate::account::Session;
 use crate::api::{Code, NewTransfer as ServerTransfer, ServerState, TransferRecord};
@@ -966,7 +967,7 @@ impl Uploading {
                 bytes: piece.size,
             });
             let turn = turn.await;
-            let carried = Arc::new(self.meter.begin(chunk, &piece));
+            let carried = Arc::new(self.meter.begin(&piece));
             let this = self.clone();
             let (sealed, hash) = spawn_blocking(move || {
                 let sealed = this.source.seal(&this.core, &this.id, chunk)?;
@@ -977,20 +978,24 @@ impl Uploading {
             .expect("sealing doesn't panic")?;
             let flow = Flow::new(&traffic.up, self.class, &carried);
             let api = &self.session.api;
+            let started = Instant::now();
             match api.put_chunk(&self.id, chunk, sealed, &hash, flow).await {
                 Ok(()) => {
                     carried.finish();
-                    traffic.queue.learn(Lane::Upload, true);
+                    let took = started.elapsed();
+                    traffic.queue.arrived(Lane::Upload, piece.size, took);
                     return Ok(());
                 }
                 Err(error) => {
-                    self.meter.retry();
+                    if matches!(error, Error::Network(_)) {
+                        self.meter.retry();
+                    }
                     let wait = traffic.retry_in(Lane::Upload, &error, &mut backoff);
                     let Some(wait) = wait else {
                         return Err(error.into());
                     };
                     drop((carried, turn));
-                    tokio::time::sleep(wait).await;
+                    traffic.queue.rest(wait).await;
                 }
             }
         }

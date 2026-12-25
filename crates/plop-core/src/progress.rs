@@ -31,8 +31,10 @@ pub(crate) struct Meter(Mutex<Counts>);
 struct Counts {
     /// Bytes of finished pieces, of each file.
     files: Vec<u64>,
-    /// Pieces that have their turn, by chunk.
+    /// Pieces that have their turn. A number for each try: the end of one that failed may come
+    /// when the piece moves again already.
     moving: HashMap<u64, Part>,
+    tries: u64,
     tally: Tally,
     /// What went over the network since this began.
     over_network: u64,
@@ -59,6 +61,7 @@ impl Meter {
         Arc::new(Self(Mutex::new(Counts {
             files,
             moving: HashMap::new(),
+            tries: 0,
             tally,
             over_network: 0,
             moved_at: None,
@@ -66,17 +69,20 @@ impl Meter {
     }
 
     /// Counts a piece from the moment it has its turn.
-    pub fn begin(self: &Arc<Self>, chunk: u64, piece: &Piece) -> Carried {
+    pub fn begin(self: &Arc<Self>, piece: &Piece) -> Carried {
         let part = Part {
             file: piece.place.file as usize,
             size: piece.size,
             sealed: None,
             moved: 0,
         };
-        lock(&self.0).moving.insert(chunk, part);
+        let mut counts = lock(&self.0);
+        counts.tries += 1;
+        let number = counts.tries;
+        counts.moving.insert(number, part);
         Carried {
             meter: self.clone(),
-            chunk,
+            number,
         }
     }
 
@@ -102,15 +108,15 @@ impl Meter {
 /// A piece on its way. Dropped before it's finished, what moved of it doesn't count.
 pub(crate) struct Carried {
     meter: Arc<Meter>,
-    chunk: u64,
+    number: u64,
 }
 
 impl Carried {
     fn change(&self, change: impl FnOnce(&mut Counts, &mut Part)) {
         let mut counts = lock(&self.meter.0);
-        if let Some(mut part) = counts.moving.remove(&self.chunk) {
+        if let Some(mut part) = counts.moving.remove(&self.number) {
             change(&mut counts, &mut part);
-            counts.moving.insert(self.chunk, part);
+            counts.moving.insert(self.number, part);
         }
     }
 
@@ -130,7 +136,7 @@ impl Carried {
     /// It's where it belongs.
     pub fn finish(&self) {
         let mut counts = lock(&self.meter.0);
-        if let Some(part) = counts.moving.remove(&self.chunk) {
+        if let Some(part) = counts.moving.remove(&self.number) {
             counts.files[part.file] += part.size;
             counts.tally.server_bytes += part.size;
             let stored = part.size + SEAL_OVERHEAD as u64 + 1;
@@ -141,7 +147,7 @@ impl Carried {
 
 impl Drop for Carried {
     fn drop(&mut self) {
-        lock(&self.meter.0).moving.remove(&self.chunk);
+        lock(&self.meter.0).moving.remove(&self.number);
     }
 }
 
@@ -186,6 +192,7 @@ pub(crate) struct Live<'a> {
     pub meter: Arc<Meter>,
     samples: VecDeque<Sample>,
     recorded_at: Instant,
+    recorded: (u64, Tally),
 }
 
 #[derive(Clone, Copy)]
@@ -205,6 +212,7 @@ impl<'a> Live<'a> {
             meter: Meter::new(files, known.tally),
             samples: VecDeque::new(),
             recorded_at: Instant::now(),
+            recorded: (known.view.done_bytes, known.tally),
         }
     }
 
@@ -279,9 +287,13 @@ impl<'a> Live<'a> {
         self.record()
     }
 
-    pub fn record(&self) -> Result<()> {
-        let (done, tally) = (self.meter.done(), self.meter.tally());
-        self.core.store.set_progress(&self.id, done, &tally)
+    pub fn record(&mut self) -> Result<()> {
+        let now = (self.meter.done(), self.meter.tally());
+        if self.recorded != now {
+            self.core.store.set_progress(&self.id, now.0, &now.1)?;
+            self.recorded = now;
+        }
+        Ok(())
     }
 }
 
@@ -337,19 +349,19 @@ mod tests {
     fn pieces_count_while_they_move_and_for_good_once_they_are_there() {
         let meter = Meter::new(vec![0, 100], Tally::default());
         let done = |meter: &Meter| lock(&meter.0).sample(Instant::now()).done;
-        let one = meter.begin(0, &piece(0, 1000));
+        let one = meter.begin(&piece(0, 1000));
         assert_eq!(done(&meter), 100);
         one.sealed(500);
         one.moved(250);
         assert_eq!((done(&meter), meter.done()), (600, 100));
-        // One that failed moves again from its start.
-        drop(one);
+        // One that failed moves again from its start, even if its end comes late.
         meter.retry();
+        let again = meter.begin(&piece(0, 1000));
+        again.sealed(500);
+        drop(one);
         assert_eq!(done(&meter), 100);
-        let one = meter.begin(0, &piece(0, 1000));
-        one.sealed(500);
-        one.moved(500);
-        one.finish();
+        again.moved(500);
+        again.finish();
         assert_eq!((done(&meter), meter.done()), (1100, 1100));
         let tally = meter.tally();
         assert_eq!((tally.retries, tally.saved_bytes), (1, 529));

@@ -397,6 +397,8 @@ impl<T: Send + 'static> Moving<T> {
 pub(crate) async fn catch_up(core: &Arc<Core>, session: &Arc<Session>) -> Result<()> {
     let published = session.device(&session.me).map(|d| d.keys.key_no);
     let listed = session.api.unfinished_transfers().await?;
+    // The server answers again, so what it asked to wait for may be over.
+    core.traffic.queue.try_again();
     // Unfinished ones go first, in the order they began; news about them is in the API.
     for (id, direction) in core.store.unsettled_transfers()? {
         if !session.transfers.hint(&id, None) {
@@ -541,6 +543,9 @@ async fn end_by_person(
 pub(crate) fn pause(core: &Arc<Core>, transfer: Id) -> Result<()> {
     find_any(core, &transfer)?;
     if !core.store.pause(&transfer)? {
+        if find_any(core, &transfer)?.view.state.is_finished() {
+            return Err(too_late());
+        }
         return Err(Error::refused(
             "It's too late to pause it: everything has arrived already.",
         ));
@@ -598,6 +603,7 @@ pub(crate) async fn redirect(core: &Arc<Core>, transfer: Id, to: Id) -> Result<O
 
 pub(crate) fn retry(core: &Arc<Core>, transfer: Id) -> Result<()> {
     let session = core.session()?;
+    core.traffic.queue.try_again();
     session.transfers.hint(&transfer, None);
     Ok(())
 }
