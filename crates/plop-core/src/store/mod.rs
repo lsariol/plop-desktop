@@ -31,7 +31,7 @@ use crate::view::{
 
 use copies::Copied;
 pub(crate) use library::{Ended, Saved};
-pub(crate) use moves::{Replacing, Tally};
+pub(crate) use moves::{Addressed, Replacing, Tally};
 
 /// What SQL can't work out of a migration. It follows in the same transaction.
 type Rest = fn(&Connection) -> Result<()>;
@@ -97,6 +97,16 @@ pub(crate) struct StoredTransfer {
 }
 
 impl StoredTransfer {
+    pub fn addressed(&self) -> Addressed {
+        Addressed {
+            id: self.view.id,
+            account: self.account,
+            peer: self.view.peer,
+            key_no: self.key_no,
+            manifest_hash: self.manifest_hash,
+        }
+    }
+
     pub fn ended(&self) -> Ended {
         Ended {
             id: self.view.id,
@@ -424,7 +434,9 @@ impl Store {
             ),
             [now()],
         )?;
-        change.execute("UPDATE moves SET paused = 0, redirect_to = NULL", [])?;
+        change.execute_batch(
+            "UPDATE moves SET paused = 0, redirect_to = NULL; DELETE FROM taken_back;",
+        )?;
         change.execute(
             &format!(
                 "UPDATE transfers SET state = 'failed', reason = 'signed_out', finished_at = ?1 WHERE {unfinished}"
@@ -455,7 +467,7 @@ impl Store {
         let mut db = self.db();
         let change = db.transaction()?;
         let at = now();
-        insert_transfer(&change, new, at)?;
+        insert_transfer(&change, new, at, None)?;
         let mut naming = tags::Naming::new(&change)?;
         naming.put(&new.id, &new.manifest.tags, at)?;
         naming.finish()?;
@@ -853,6 +865,7 @@ fn read_transfer(row: &Row<'_>) -> rusqlite::Result<StoredTransfer> {
             retries: 0,
             route: None,
             redirect_to: None,
+            also_received_by: vec![],
             // Chosen before the files are there, so only a saved transfer shows it.
             folder: path(15)?.filter(|_| state == TransferState::Delivered),
             added_at: row.get(12)?,
@@ -890,6 +903,7 @@ fn complete(db: &Connection, found: &mut StoredTransfer) -> Result<()> {
     }
     // Going back to the first device is no other device.
     view.redirect_to = moves.redirect_to.filter(|to| *to != view.peer);
+    view.also_received_by = moves::also_received_by(db, &view.id)?;
     found.paused = moves.paused;
     found.redirect_to = moves.redirect_to;
     found.tally = moves.tally;
@@ -931,20 +945,27 @@ fn files_of(db: &Connection, id: &Id) -> Result<Vec<TransferFile>> {
     Ok(files)
 }
 
-fn insert_transfer(db: &Connection, new: &NewTransfer<'_>, added_at: i64) -> Result<()> {
+/// Its row gets the next number, unless it takes the place of another one.
+fn insert_transfer(
+    db: &Connection,
+    new: &NewTransfer<'_>,
+    added_at: i64,
+    number: Option<i64>,
+) -> Result<()> {
     let (direction, state) = match new.outgoing {
         Some(_) => (Direction::Outgoing, TransferState::Sending),
         None => (Direction::Incoming, TransferState::Receiving),
     };
     let sealed = new.outgoing.map(|(sealed, _)| sealed);
     db.execute(
-        "INSERT INTO transfers (id, direction, account, peer, peer_name, state, text, tags,
+        "INSERT INTO transfers (rowid, id, direction, account, peer, peer_name, state, text, tags,
             total_bytes, created_at, added_at, chunk_size, key_no, manifest_hash, content_key,
             sealed_key, sealed_manifest, signature)
-         VALUES (:id, :direction, :account, :peer, :peer_name, :state, :text, :tags,
+         VALUES (:number, :id, :direction, :account, :peer, :peer_name, :state, :text, :tags,
             :total_bytes, :created_at, :now, :chunk_size, :key_no, :manifest_hash,
             :content_key, :sealed_key, :sealed_manifest, :signature)",
         named_params! {
+            ":number": number,
             ":id": blob(&new.id),
             ":direction": to_text(&direction),
             ":account": blob(&new.account),
