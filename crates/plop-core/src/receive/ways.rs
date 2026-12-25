@@ -200,7 +200,7 @@ impl<'a, 'b> Ways<'a, 'b> {
             let is_idle = !is_fetching && self.taker.is_none();
             if is_idle {
                 // The server may need the room of what's here for what's missing.
-                self.batch.checkpoint().await?;
+                self.checkpoint().await?;
                 live.show(Stage::WaitingForDevice);
             }
             let can_answer = !self.is_direct();

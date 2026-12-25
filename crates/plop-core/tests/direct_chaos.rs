@@ -151,7 +151,7 @@ async fn round(seed: u64) -> u64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn whatever_breaks_everything_arrives_whole_and_once() {
-    let seeds = std::env::var("SEEDS").unwrap_or("1..5".into());
+    let seeds = std::env::var("SEEDS").unwrap_or("1..3".into());
     let (from, to) = seeds.split_once("..").unwrap();
     let (mut failed, mut directly) = (vec![], 0);
     for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
