@@ -1,7 +1,7 @@
 //! Carrying a large transfer's pieces over an open direct connection, one after the other. Dropping
 //! either end closes the connection, and the other device hears so.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use plop_direct::{Arrived, Gots, Incoming, Outgoing, Stored};
@@ -155,7 +155,7 @@ pub(crate) struct Taker {
     written: mpsc::Receiver<Result<u64, Stop>>,
     stored: Stored,
     /// Pieces that arrived, and the sender waits to hear about.
-    owed: Vec<u64>,
+    owed: BTreeSet<u64>,
     _work: JoinSet<()>,
     _place: Place,
 }
@@ -177,7 +177,7 @@ impl Taker {
         Self {
             written,
             stored,
-            owed: vec![],
+            owed: BTreeSet::new(),
             _work: work,
             _place: place,
         }
@@ -191,6 +191,12 @@ impl Taker {
         Ok(written)
     }
 
+    /// Adds a piece that was written directly. It's known here sooner than from [`Self::next`], or only
+    /// here if everything has arrived by then.
+    pub fn owe(&mut self, chunk: u64) {
+        self.owed.insert(chunk);
+    }
+
     pub fn owes(&self) -> usize {
         self.owed.len()
     }
@@ -198,9 +204,9 @@ impl Taker {
     /// Tells the sender which pieces are safe here.
     pub async fn confirm(&mut self, safe: &ChunkSet) {
         let owed = std::mem::take(&mut self.owed);
-        let (now, later) = owed.into_iter().partition(|chunk| safe.contains(*chunk));
+        let (now, later): (BTreeSet<_>, _) =
+            owed.into_iter().partition(|chunk| safe.contains(*chunk));
         self.owed = later;
-        let now: Vec<u64> = now;
         for chunk in now {
             let number = u32::try_from(chunk).expect("it came with such a number");
             if self.stored.got(number).await.is_err() {

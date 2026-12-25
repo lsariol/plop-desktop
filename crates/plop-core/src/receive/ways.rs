@@ -18,6 +18,7 @@ use crate::engine::lock;
 use crate::partial::Partial;
 use crate::progress::{Carried, Live};
 use crate::queue::Class;
+use crate::routes::Way;
 use crate::transfers::{Hint, Moving, Stop};
 use crate::view::{Direction, Stage, Trouble};
 
@@ -317,6 +318,11 @@ impl<'a, 'b> Ways<'a, 'b> {
         for (chunk, hash, carried) in self.landing.take() {
             self.here.insert(chunk);
             carried.finish();
+            if carried.way == Way::Direct
+                && let Some(taker) = &mut self.taker
+            {
+                taker.owe(chunk);
+            }
             self.batch.add(chunk, hash);
         }
     }

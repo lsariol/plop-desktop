@@ -95,6 +95,7 @@ impl Meter {
         let number = counts.tries;
         counts.moving.insert(number, part);
         Carried {
+            way,
             meter: self.clone(),
             number,
         }
@@ -138,6 +139,7 @@ impl Meter {
 
 /// A piece on its way. Dropped before it's finished, what moved of it doesn't count.
 pub(crate) struct Carried {
+    pub way: Way,
     meter: Arc<Meter>,
     number: u64,
 }
