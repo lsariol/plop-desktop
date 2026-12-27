@@ -147,7 +147,7 @@ fn tell_changed(core: &Core, items: Vec<Id>) {
 }
 
 /// Tells that items were removed, and that fewer have their tags.
-fn tell_gone(core: &Core, items: Vec<Id>) {
+pub(crate) fn tell_gone(core: &Core, items: Vec<Id>) {
     if !items.is_empty() {
         core.emit(gone(items));
         core.emit(Event::Tags);
