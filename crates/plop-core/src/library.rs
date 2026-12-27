@@ -343,8 +343,7 @@ async fn try_to_tidy(core: &Arc<Core>) {
     }
 }
 
-/// A clock that's far ahead would make everything old, so it's compared with the server's first.
-/// Without a connection it waits for the next one.
+/// Compares this clock with the server's first: one far ahead would make everything old.
 async fn tidy(core: &Arc<Core>) -> Result<()> {
     let is_wanted = core.library_keeps().is_some() || core.store.has_copies();
     if !is_wanted || !core.is_online() {

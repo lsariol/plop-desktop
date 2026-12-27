@@ -1,11 +1,4 @@
-//! How fast large transfers go on this PC, through a server or directly, how much memory that takes,
-//! and how long the engine takes to answer meanwhile. It means something only on a release build:
-//! `cargo test --release -p plop-core --test transfer_speed -- --ignored --nocapture`
-//!
-//! It needs three times as much free disk space as a transfer has, 5 GB unless `PLOP_TEST_GB` says
-//! otherwise. The server and the receiver are processes of their own, so each one's memory is its
-//! own. `PLOP_TEST_DIRECT=off` allows no direct connections. `PLOP_TEST_SERVER` uses another server
-//! on this PC, with the invite in `PLOP_TEST_INVITE`.
+//! Run with `--release -- --ignored`; `PLOP_TEST_{GB,DIRECT,SERVER,INVITE}`; disk: 3x GB.
 
 mod common;
 

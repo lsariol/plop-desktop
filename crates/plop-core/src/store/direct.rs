@@ -26,8 +26,7 @@ impl Store {
         Ok(added > 0)
     }
 
-    /// Whether the server is told that a transfer may go directly: what it was told first, or
-    /// `now` if it wasn't yet.
+    /// What the server was first told about going directly, or `now`, which is then kept.
     pub fn tell_direct(&self, transfer: &Id, now: bool) -> Result<bool> {
         let direct = self.db().query_row(
             "UPDATE transfers SET direct = ifnull(direct, ?2) WHERE id = ?1 RETURNING direct",

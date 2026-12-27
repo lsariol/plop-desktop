@@ -106,8 +106,7 @@ impl Store {
 
     // Lining up with the server
 
-    /// Starts over with a server that lost what it knew: the tags that items here have are handed
-    /// in again, under the same IDs, and then everything it hasn't heard yet.
+    /// For a server that lost its data: hands in used tags again, same IDs, then all unheard.
     pub fn start_tags_over(&self) -> Result<()> {
         let mut db = self.db();
         let change = db.transaction()?;
@@ -203,8 +202,7 @@ impl Store {
         Ok(heard)
     }
 
-    /// Takes in the server's list: every live tag if it's `complete`, else what changed. Returns
-    /// whether that's news here.
+    /// `complete` means every live tag, not just changes; returns whether that's news here.
     pub fn hear_tags(&self, revision: i64, complete: bool, tags: &[TagRecord]) -> Result<bool> {
         let mut db = self.db();
         let change = db.transaction()?;

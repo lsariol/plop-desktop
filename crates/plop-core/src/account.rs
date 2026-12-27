@@ -35,8 +35,7 @@ const SIGNED_OUT: &str = "signed_out";
 const PASSWORD_SEEN: &str = "password_seen";
 /// What the server last said about sending.
 pub(crate) const SENDING: &str = "sending";
-/// Set while a reset code is being used. If the answer is lost, the next sign-in still knows that
-/// the account started over.
+/// Set while a reset code is used, so a lost answer still shows that the account started over.
 const RESETTING: &str = "resetting";
 /// How often a request whose answer was lost is repeated before giving up.
 const TRIES: u32 = 3;
@@ -355,8 +354,7 @@ pub(crate) async fn change_password(core: &Core, password: &Private) -> Result<(
     session.api.change_password(&password.0).await
 }
 
-/// Asks the server about the account: its password, what may be sent and where that goes, and
-/// about what the server itself can do.
+/// Asks the server for the account's password and limits, and what the server itself can do.
 pub(crate) async fn refresh(core: &Core, session: &Session) -> Result<()> {
     let _refreshing = session.refreshing_account.lock().await;
     let found = session.api.account().await?;
@@ -526,8 +524,7 @@ async fn become_device(
             DeviceState::Revoked => true,
         };
         if was_reset && !is_new {
-            // A sign-in is good for one device, so the new one needs its own. Until the old one is
-            // gone its keys are needed to remove it.
+            // A sign-in serves one device; the old one's keys are needed to remove it first.
             signed_in.delete_self().await?;
             forget_keys(core)?;
             is_new = true;

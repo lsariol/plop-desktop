@@ -1,8 +1,4 @@
-//! What a transfer being received looks like on disk.
-//!
-//! Its files are made in a hidden folder on the drive where they will stay. That folder moves into
-//! place in one step, once everything in it was checked. Each Plop has its own folder for these,
-//! since several may share a receive folder: other accounts of this PC, or a synced one's others.
+//! Incoming files sit in a hidden folder, one per Plop, and move into place once checked.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -63,8 +59,7 @@ pub(crate) fn remove_partial(folder: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Removes what's left of transfers that are over, after a sign-in ended in the middle of one.
-/// Nobody waits for it, since looking for a drive that's offline can take long.
+/// Removes what over transfers left; not awaited, as looking for an offline drive is slow.
 pub(crate) fn sweep(core: &Arc<Core>) {
     let core = core.clone();
     std::thread::spawn(move || {
@@ -131,8 +126,7 @@ pub(crate) struct Partial {
 }
 
 impl Partial {
-    /// Makes the files, or opens the ones an earlier run left if it `began`. Also returns the
-    /// files that had to be made anew.
+    /// Also returns the files that had to be made anew though an earlier run `began`.
     fn open(
         core: &Core,
         root: PathBuf,
@@ -281,10 +275,7 @@ impl Partial {
     }
 }
 
-/// Removes whatever else is in a transfer's folder, and returns which of its files are there.
-///
-/// What the folder lists is compared, since opening a file by its name can open another one:
-/// "LONGFI~1.TXT" may also be the short name of "long file name.txt".
+/// Compares listed names, as opening by name may hit another file through its short name.
 fn keep_only(folder: &Path, names: &[String]) -> io::Result<HashSet<String>> {
     let mut there = HashSet::new();
     for entry in fs::read_dir(folder)? {
@@ -510,8 +501,7 @@ fn move_into_place(core: &Core, id: &Id, staged: &Staged, folder: &Path) -> Resu
     arrived(core, id, folder)
 }
 
-/// Records a transfer that's in its place, once the move itself is on disk: flushing any file
-/// flushes that too.
+/// Flushing any file also flushes the move to disk, which must happen before it's recorded.
 fn arrived(core: &Core, id: &Id, folder: &Path) -> Result<(), Stop> {
     let mut flushed = Err(Stop::Vanished(folder.to_owned()));
     for file in fs::read_dir(folder).map_err(Error::disk(folder))?.flatten() {

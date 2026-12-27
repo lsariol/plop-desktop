@@ -1,8 +1,4 @@
-//! The library: what was received here and sent from here, and the tags on it.
-//!
-//! Reading goes through the [`Engine`](crate::Engine)'s own functions, a page at a time, and
-//! never through the snapshot. [`Event::Library`](crate::Event::Library) and
-//! [`Event::Tags`](crate::Event::Tags) say when to read again.
+//! The library, read page by page from [`Engine`](crate::Engine), never from the snapshot.
 
 use std::path::PathBuf;
 
@@ -21,8 +17,7 @@ pub const ITEM_FILES: usize = 4;
 /// How many tags the account may have.
 pub const MOST_TAGS: usize = 500;
 
-/// Something that was received or sent, short enough for a list. What's still on its way isn't in
-/// the library yet: the snapshot has it.
+/// A finished received or sent item, as listed; unfinished ones are in the snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub id: Id,
@@ -41,8 +36,7 @@ pub struct Item {
     pub text_is_cut: bool,
     /// The first [`ITEM_LINKS`] web addresses of the whole message, `http` and `https` only.
     pub links: Vec<String>,
-    /// All files, or if there are more than [`ITEM_FILES`], the best to show: pictures and videos
-    /// first, then the others, each in their own order.
+    /// At most [`ITEM_FILES`], pictures and videos first.
     pub files: Vec<ItemFile>,
     /// How many there are in all.
     pub file_count: u32,
@@ -64,8 +58,7 @@ pub struct ItemFile {
     pub name: String,
     pub size: u64,
     pub kind: Kind,
-    /// Whether "Open" may be offered. Everything else has "Show in folder" only, since opening it
-    /// could run something. Ask [`may_open`](crate::may_open) again right before opening.
+    /// Opening others could run something; ask [`may_open`](crate::may_open) again before opening.
     pub may_open: bool,
     /// The file on this PC. None when it was never saved.
     pub path: Option<PathBuf>,
@@ -80,8 +73,7 @@ pub struct ItemDetails {
     pub files: Vec<ItemFile>,
     /// Oldest first.
     pub history: Vec<HistoryEntry>,
-    /// Which way it went, how much compressing saved, and how often a piece had to be moved again.
-    /// None and zero for one from before these were kept.
+    /// None and zero for items from before these were recorded.
     pub route: Option<TransferRoute>,
     pub saved_bytes: u64,
     pub retries: u32,
@@ -102,8 +94,7 @@ pub struct HistoryEntry {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Query {
-    /// Words from messages, links and the names of files, tags and devices. Each one must be there,
-    /// the last one at least as the beginning of a word. Case and accents don't matter.
+    /// Every word must match, the last as a prefix at least; case and accents don't matter.
     pub text: String,
     pub direction: Option<Direction>,
     /// Any of these.

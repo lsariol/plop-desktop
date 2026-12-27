@@ -507,8 +507,7 @@ fn a_new_database_has_no_copy() {
     assert_eq!(files(&folder), ["plop.db"]);
 }
 
-/// Opens a database, and stops for good at a point of the upgrade, or just before it's saved.
-/// Returns how many points there were.
+/// Stops for good at a point of the upgrade or before saving; returns the number of points.
 fn open_until(file: &Path, stop_at: Option<u32>) -> u32 {
     let points = Arc::new(AtomicU32::new(0));
     let stop = || {

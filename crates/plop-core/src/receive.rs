@@ -36,8 +36,7 @@ use ways::Landing;
 const CHECKPOINT_BYTES: u64 = 64 << 20;
 const CHECKPOINT_TIME: Duration = Duration::from_secs(2);
 
-/// Does whatever a transfer still needs. `checked` says whether this run of Plop has looked at
-/// what an earlier one left on disk.
+/// `checked`: this run has already looked at what an earlier one left on disk.
 pub(crate) async fn work(
     core: &Arc<Core>,
     session: &Arc<Session>,
@@ -106,8 +105,7 @@ pub(crate) async fn work(
     receiving.run(&known, content, hint, checked).await
 }
 
-/// Does nothing until the person resumes it. Once, and after each new connection, it asks whether
-/// the sender or the server ended it meanwhile.
+/// Idles until resumed, asking once and after each reconnect whether it was ended.
 async fn rest(
     core: &Core,
     session: &Session,
@@ -416,8 +414,7 @@ impl Receiving<'_> {
             return Err(Stop::Failed("chunks_lost"));
         }
         self.core.set_trouble(&self.id, None)?;
-        // A lost report is made again: the server would keep these for nothing, and the sender
-        // couldn't complete a transfer whose chunks came directly.
+        // Report again what was lost, or the server keeps it and direct chunks never complete.
         let unreported = (0..total).filter(|c| recorded.contains(*c) && !received.contains(*c));
         let unreported = to_ranges(unreported);
         if !unreported.is_empty() {

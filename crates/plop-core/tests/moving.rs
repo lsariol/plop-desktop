@@ -320,8 +320,7 @@ async fn come_online(server: &FakeServer, desk: &mut Desk, phone: &Phone<'_>) {
     .await;
 }
 
-/// The names of the devices that received an item besides the one it went to last, as the snapshot
-/// and the library have them.
+/// Devices besides the last destination that got an item, per snapshot and library.
 async fn also_received_by(desk: &Desk, item: Id) -> Vec<String> {
     let snapshot = desk.snapshot();
     let shown = snapshot.transfers.iter().find(|t| t.id == item).unwrap();
@@ -331,8 +330,7 @@ async fn also_received_by(desk: &Desk, item: Id) -> Vec<String> {
     names.collect()
 }
 
-/// A device that was offline when it was taken back from it may have received it before that, and
-/// says so once it's connected again.
+/// An offline device may have received it before the take back, and only say so later.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_receipt_that_comes_after_a_redirect_is_shown_on_the_item() {
     let (server, mut desk) = start().await;
@@ -406,8 +404,7 @@ async fn a_late_delivery_without_a_valid_receipt_isnt_shown() {
     assert_eq!(desk.snapshot().transfers.len(), 1);
 }
 
-/// The server had everything, but its answer got lost. So this PC calls it "sending" while the
-/// first device puts it in its place.
+/// The server got it all but its answer was lost, so this PC still says "sending".
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_answer_doesnt_make_a_redirect_send_it_twice() {
     let server = FakeServer::start().await;

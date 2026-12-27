@@ -1,5 +1,4 @@
-//! How far a transfer is and how fast it goes: counted by its pieces while they move, and shown
-//! now and then.
+//! A transfer's progress and speed, counted by pieces.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -32,8 +31,7 @@ pub(crate) struct Meter(Mutex<Counts>);
 struct Counts {
     /// Bytes of finished pieces, of each file.
     files: Vec<u64>,
-    /// Pieces that have their turn. A number for each try: the end of one that failed may come
-    /// when the piece moves again already.
+    /// Keyed per try: a failed try may end when its piece is already moving again.
     moving: HashMap<u64, Part>,
     tries: u64,
     tally: Tally,
@@ -60,8 +58,7 @@ struct Part {
 }
 
 impl Part {
-    /// A direct connection that breaks may lose what wasn't confirmed, and progress never goes back,
-    /// so of a direct piece nothing counts before that.
+    /// Direct pieces count only once confirmed, so that progress never goes back.
     fn done(&self) -> u64 {
         if self.way == Way::Direct {
             return 0;
@@ -104,8 +101,7 @@ impl Meter {
         }
     }
 
-    /// Counts what arrived without this device hearing of it, and forgets what has to move again. A
-    /// connection that broke is what mostly leaves either behind.
+    /// Counts arrivals this device didn't hear of and forgets what must move again.
     pub fn correct(&self) {
         let mut counts = lock(&self.0);
         let done: u64 = counts.files.iter().sum();

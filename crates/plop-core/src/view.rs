@@ -1,29 +1,4 @@
-//! What an interface sees: commands in, events and a snapshot out.
-//!
-//! **Events.** The first event is [`Event::Everything`] with the whole [`Snapshot`]. After it,
-//! passing every event to [`Snapshot::apply`] keeps a copy equal to the engine's own. Each event
-//! holds the full new value of the part it names, never a difference, so applying one twice does
-//! no harm. An interface that falls too far behind gets `Everything` again, which replaces all it
-//! has. Several windows can each follow their own stream, and one that opens later misses nothing
-//! but notices.
-//!
-//! **Notices** change nothing in a snapshot. Each is told once, to whoever is listening then: use
-//! them for notifications, never to keep track of state.
-//!
-//! **Commands** answer when they're done, or with a [`Problem`] whose message can be shown as it
-//! is. What they change also arrives as events, so an interface can ignore [`Reply::Done`]. The
-//! ones about the account and devices ask the server first and fail when it can't be reached. The
-//! ones about transfers are recorded on this PC and carried out as soon as they can be.
-//!
-//! Everything is safe to repeat except `Send`, `SendAgain` and `Compare`, which each start
-//! something new, and `Register`, whose invite may be used up.
-//!
-//! **Idle.** With nothing being transferred there are no events and no timers, only the server's
-//! heartbeat. A transfer nobody has signed for yet is asked about now and then, and the library is
-//! looked at every few hours if it has a limit. Times are in seconds since 1970, UTC.
-//!
-//! **The library** isn't in the snapshot: an interface reads it page by page with the engine's own
-//! functions, and again when [`Event::Library`] or [`Event::Tags`] says so.
+//! What an interface sees: events carry full new values, so applying one twice is harmless.
 
 mod library;
 
@@ -42,7 +17,7 @@ pub use library::*;
 /// Finished transfers of each direction kept in a snapshot. The database keeps them all.
 pub const RECENT_TRANSFERS: usize = 50;
 
-/// Something the person asks for.
+/// Something the person asks for; safe to repeat except `Register`, `Send`, `SendAgain`, `Compare`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Command {
@@ -60,8 +35,7 @@ pub enum Command {
         password: Private,
         device_name: String,
     },
-    /// Sets a new password with the one-time code an operator gives after resetting an account
-    /// that lost every device, and makes this PC its first device.
+    /// Uses an operator's one-time code after all devices are lost; this PC becomes the first.
     ResetPassword {
         server: String,
         username: String,
@@ -84,8 +58,7 @@ pub enum Command {
         code: Private,
         device_name: String,
     },
-    /// Ends the sign-in, also offline. This device's keys and history stay, so signing in again
-    /// needs no approval, unless it was still waiting for one.
+    /// Works offline; keys and history stay, so an approved device needs no new approval.
     SignOut,
     /// Asks which devices would lose touch with each other if this one left.
     PlanLeave,
@@ -94,12 +67,10 @@ pub enum Command {
     /// Connects now: after another copy of Plop took over, or instead of waiting for a retry.
     Connect,
 
-    /// Shows a QR code and short code for adding a device, in `Snapshot::invite`. A new one
-    /// replaces the one before.
+    /// Shows a QR and short code in `Snapshot::invite`, replacing any earlier one.
     Invite,
     CancelInvite,
-    /// Starts comparing a number with a device that waits for approval. It appears in
-    /// `Snapshot::comparison`, there too when the other device started it.
+    /// Appears in `Snapshot::comparison`, also when the other device started it.
     Compare {
         device: Id,
     },
@@ -120,8 +91,7 @@ pub enum Command {
         device: Id,
         keep: Vec<Id>,
         remove: Vec<Id>,
-        /// Whether the phones and browsers among them keep what they received. Otherwise they
-        /// erase it when Plop next opens there. PCs always keep their files.
+        /// Whether phones and browsers keep what they got or erase it on next opening; PCs keep.
         keep_received: bool,
     },
     /// Gives any of the account's devices another name, on all of them.
@@ -141,8 +111,7 @@ pub enum Command {
         to: Option<Id>,
     },
 
-    /// Sends a message, files or both to one device. The files are read where they are, so they
-    /// must stay there unchanged until the transfer is `Sent`.
+    /// Files are read in place, so they must stay unchanged until the transfer is `Sent`.
     Send {
         to: Id,
         text: Option<String>,
@@ -165,20 +134,15 @@ pub enum Command {
     Retry {
         transfer: Id,
     },
-    /// Holds a transfer that's being sent or received, until `Resume`, also over a restart. Nothing
-    /// else waits for it.
+    /// Holds a transfer until `Resume`, also over a restart.
     Pause {
         transfer: Id,
     },
-    /// Goes on with a paused transfer. A send that ran out of time on the server meanwhile begins
-    /// again as a new transfer, as [`Event::Replaced`] says.
+    /// A send that expired on the server meanwhile restarts, see [`Event::Replaced`].
     Resume {
         transfer: Id,
     },
-    /// Sends what nobody received yet to another device instead. The old transfer is canceled
-    /// first, so it never goes to both. Answers with the new transfer, which takes the old one's
-    /// place as [`Event::Replaced`] says, or fails with [`ProblemKind::Delivered`]. While the server
-    /// can't be reached it answers [`Reply::Done`]: it happens once it can.
+    /// Cancels, then resends, so never both get it; [`Reply::Done`] if it must wait for the server.
     Redirect {
         transfer: Id,
         to: Id,
@@ -213,13 +177,11 @@ pub enum Command {
         items: Vec<Id>,
         on: bool,
     },
-    /// Removes items from the library, and leaves their files where they are. Answers with those
-    /// still under way, which stay.
+    /// Leaves the files; answers with the items still under way, which stay.
     Forget {
         items: Vec<Id>,
     },
-    /// Moves the files Plop saved to the Recycle Bin, then forgets the items. The files of a send
-    /// are the person's own and stay. Answers with what couldn't be moved, whose items stay.
+    /// Recycles files Plop saved, not the person's sent ones; answers with what couldn't move.
     DeleteFiles {
         items: Vec<Id>,
     },
@@ -234,8 +196,7 @@ pub enum Command {
         name: String,
         color: Option<TagColor>,
     },
-    /// Changes a tag on every device. A name that another tag has is refused with
-    /// `ProblemKind::TagExists`, to be offered as merging instead.
+    /// A name another tag has gives `ProblemKind::TagExists`, to offer merging instead.
     ChangeTag {
         tag: Id,
         change: TagChange,
@@ -253,8 +214,7 @@ pub enum Command {
     ExportLibrary {
         path: PathBuf,
     },
-    /// Forgets items older than so many days, now and from then on. Favorites and all files stay.
-    /// None keeps everything.
+    /// Forgets older items from now on, keeping favorites and all files; None keeps everything.
     SetLibraryKeeps {
         days: Option<u32>,
     },
@@ -338,7 +298,7 @@ impl From<&str> for Private {
     }
 }
 
-/// Everything an interface shows. Applying every event to it keeps it current.
+/// Everything an interface shows, kept current by applying events; times are Unix seconds, UTC.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
     pub account: Account,
@@ -360,8 +320,7 @@ pub struct Snapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Event {
-    /// Replaces the whole snapshot. The first event, and the next one after falling too far
-    /// behind.
+    /// Sent first, and again after falling too far behind.
     Everything(Box<Snapshot>),
     Account(Account),
     Connection(Connection),
@@ -374,8 +333,7 @@ pub enum Event {
     DatabaseProblem(Option<String>),
     /// A new or changed transfer: replaces the one with its ID, or goes on top.
     Transfer(Box<Transfer>),
-    /// A send that ran out of time before it was uploaded began again as a new transfer, which
-    /// takes its place.
+    /// A send that expired before upload restarted as a new transfer.
     Replaced {
         old: Id,
         new: Box<Transfer>,
@@ -386,7 +344,7 @@ pub enum Event {
     Library(LibraryChange),
     /// The tags changed, or how many items have them.
     Tags,
-    /// Something to tell the person. It changes nothing in the snapshot.
+    /// Told once, to whoever listens then; for notifications, never to keep track of state.
     Notice(Notice),
 }
 
@@ -440,8 +398,7 @@ pub enum Notice {
         /// Seconds since 1970.
         at: i64,
     },
-    /// Another device gave the name to its own tag first, so this one has its old name again.
-    /// Offer to merge `tag` into `existing`.
+    /// The name went to another device's tag first; offer to merge `tag` into `existing`.
     TagNotRenamed {
         tag: Id,
         name: String,
@@ -491,8 +448,7 @@ pub struct SignedIn {
 pub enum SignedOut {
     /// The server ended the sign-in. Signing in again needs no approval.
     Expired,
-    /// Another device removed this one or turned it away, or the account was reset. It returns as a
-    /// new device.
+    /// Removed, turned away, or the account was reset; it returns as a new device.
     Removed,
     /// Credential Manager no longer has this device's keys.
     KeysLost,
@@ -559,8 +515,7 @@ pub struct Sending {
     pub needs_online: bool,
     /// The largest transfer that can go through the server, in bytes.
     pub most_bytes: Option<u64>,
-    /// The largest one that can go straight from one device to the other. None if the server doesn't
-    /// connect them.
+    /// Largest direct transfer; None if the server doesn't connect devices.
     #[serde(default)]
     pub most_directly: Option<u64>,
     /// How long something may wait, in seconds. None is until it's delivered.
@@ -594,8 +549,7 @@ pub enum Passage {
 }
 
 impl Sending {
-    /// How files of these sizes can go in one transfer. `directly` says whether the two devices allow
-    /// a connection.
+    /// `directly`: whether both devices allow a direct connection.
     pub fn passage(&self, sizes: impl IntoIterator<Item = u64>, directly: bool) -> Passage {
         let sizes: Vec<u64> = sizes.into_iter().collect();
         let bytes = sealed_size(sizes.iter().copied());
@@ -612,8 +566,7 @@ impl Sending {
     }
 }
 
-/// The most the sealed chunks of files can come to. Each grows by its codec byte and what sealing
-/// adds.
+/// Most the sealed chunks can total: each adds a codec byte and the sealing overhead.
 pub(crate) fn sealed_size(sizes: impl IntoIterator<Item = u64>) -> u64 {
     let chunks = |size: u64| size.div_ceil(DEFAULT_CHUNK_SIZE);
     let sealed = |size: u64| size.saturating_add(chunks(size) * (1 + SEAL_OVERHEAD as u64));
@@ -651,8 +604,7 @@ pub struct Settings {
     pub direct: bool,
 }
 
-/// With a lower limit nothing goes directly: one piece could take longer than the other device waits
-/// for a sign of life.
+/// Below this nothing goes directly: a piece could outlast the other side's life-sign wait.
 pub const LOWEST_DIRECT_LIMIT: u64 = 1_000_000;
 
 impl Settings {
@@ -704,8 +656,7 @@ pub struct Transfer {
     pub route: Option<TransferRoute>,
     /// The device it goes to instead of `peer`: in a moment, or once this PC is connected again.
     pub redirect_to: Option<Id>,
-    /// Devices that received it as well, although it was taken back from them to go to `peer`
-    /// instead. They were offline then, and said so only later.
+    /// Offline devices that had received it before it was taken back for `peer`.
     pub also_received_by: Vec<Recipient>,
     /// Where a received transfer was saved.
     pub folder: Option<PathBuf>,
@@ -939,9 +890,7 @@ impl Snapshot {
         });
     }
 
-    /// Where a new send goes unless the person chooses: this device's default, then the
-    /// account's, then the only other device. None when the person has to choose. One that's
-    /// offline stays the destination.
+    /// This device's default, the account's, or the only other one, even offline; else None.
     pub fn default_destination(&self) -> Option<Id> {
         let usable = |id: &Id| {
             let found = self.devices.iter().find(|d| d.id == *id);

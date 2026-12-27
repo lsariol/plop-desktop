@@ -1,5 +1,4 @@
-//! Opening direct connections: what the two devices of a transfer tell each other through the
-//! server for one, and whether there may be one at all.
+//! Opening direct connections: the signalling through the server, and whether one is allowed.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -21,12 +20,10 @@ use crate::engine::{Backoff, Core, Timing, blocking, lock};
 use crate::error::Result;
 use crate::view::{Direction, LOWEST_DIRECT_LIMIT};
 
-/// Signals that came before their transfer's task asked for them are kept for so many transfers.
-/// Whoever sent an offer stops waiting for the answer about when it's too old here.
+/// Transfers whose early signals are kept; an offer's sender gives up about when it's too old.
 const MOST_WAITING: usize = 16;
 const MOST_CANDIDATES: usize = 32;
-/// After a connection couldn't be opened, or broke soon, the next try waits so many times longer
-/// than one to reach the server: up to ten minutes. Most likely it isn't possible at all.
+/// After a failed or short connection, wait this many times longer than for the server.
 const PATIENCE: u32 = 10;
 /// Something that can't go any other way waits no longer than this for its next try.
 const LONGEST_REST: Duration = Duration::from_secs(120);
@@ -150,8 +147,7 @@ impl Direct {
         self.may_have_changed();
     }
 
-    /// Until when a device isn't tried again, because it failed so lately. That's sooner for what can
-    /// `only` go directly.
+    /// Until when a lately failed device isn't tried; sooner for what can `only` go directly.
     pub fn rests_until(&self, device: &Id, only: bool) -> Option<Instant> {
         let state = lock(&self.state);
         let rest = state.rests.get(device)?;
@@ -290,8 +286,7 @@ impl Direct {
         })
     }
 
-    /// Passes this session's signals on from now on, those that came early first, and no longer those
-    /// of an attempt before.
+    /// Passes this session's signals on, early ones first, and stops for any earlier attempt.
     fn begin(self: &Arc<Self>, transfer: Id, session: Id, inbox: Inbox) -> Talking {
         let mut state = lock(&self.state);
         let talk = state.talks.entry(transfer).or_default();
@@ -306,8 +301,7 @@ impl Direct {
         }
     }
 
-    /// Sends signals to the other device. None are kept: without an event connection there's no use
-    /// in them.
+    /// Sends signals on; without an event connection they are dropped, as they'd be no use.
     fn pass_on(self: &Arc<Self>, from: Id, to: Id, transfer: Id, mut signals: Signals) {
         let direct = self.clone();
         tokio::spawn(async move {
@@ -406,15 +400,13 @@ pub(crate) struct Attempted<End> {
 }
 
 impl<End> Attempted<End> {
-    /// Waits until it's open, a few seconds at most. It's the transfer's only one until the
-    /// [`Talking`] is dropped.
+    /// Waits a few seconds at most; only one for the transfer until the [`Talking`] is dropped.
     pub async fn opened(self) -> Result<(End, Talking), plop_direct::Error> {
         Ok((self.opening.opened().await?, self.talking))
     }
 }
 
-/// Whether bytes may go directly between this device and another in one direction: the person wants
-/// it, their limit allows it, and the other one is trusted.
+/// The person wants it, their limit allows it, and the other device is trusted.
 pub(crate) fn may_go_on(core: &Core, session: &Session, other: &Id, way: Direction) -> bool {
     let settings = core.settings();
     let limit = match way {
@@ -506,8 +498,7 @@ pub(crate) async fn offer(
     attempted(session, attempt, to, offered.await)
 }
 
-/// Answers the sender of a transfer that's being received, whose own signature was checked before.
-/// None if the offer isn't right, or there can't be a connection now.
+/// The sender's signature was checked before; None if the offer is wrong or can't be met.
 pub(crate) async fn answer(
     core: &Arc<Core>,
     session: &Arc<Session>,
@@ -538,8 +529,7 @@ pub(crate) async fn answer(
     attempted(session, attempt, sender, answered)
 }
 
-/// Tells the sender that it needn't wait for an answer. Only a good offer from a trusted device hears
-/// anything at all.
+/// Spares the sender the wait; only a good offer from a trusted device hears anything at all.
 pub(crate) async fn decline(
     core: &Arc<Core>,
     session: &Arc<Session>,

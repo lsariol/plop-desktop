@@ -104,8 +104,7 @@ impl Default for Timing {
     }
 }
 
-/// Plop without an interface. It works until it's dropped, in the Tokio runtime it was started
-/// in. Dropping it at any moment is safe: what was unfinished goes on at the next start.
+/// Plop without an interface, in the current Tokio runtime; safe to drop at any moment.
 pub struct Engine {
     core: Arc<Core>,
     runtime: Handle,
@@ -114,8 +113,7 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Opens the database, and connects if this device is signed in. Must be called inside a
-    /// Tokio runtime; everything else can be called from any thread and awaited anywhere.
+    /// Must be called in a Tokio runtime; the rest can be called and awaited from anywhere.
     pub fn start(options: Options) -> Result<Self, Problem> {
         let open = || {
             let core = Core::open(options)?;
@@ -192,8 +190,7 @@ impl Engine {
         self.read(move |core| library::item(core, &id)).await
     }
 
-    /// Which files of these items aren't where they were. It looks at the disk, so ask only about
-    /// what's on the screen.
+    /// Looks at the disk, so ask only about what's on the screen.
     pub async fn look_for_files(&self, items: Vec<Id>) -> Result<Vec<MissingFile>, Problem> {
         self.read(move |core| library::look_for_files(core, &items))
             .await
@@ -247,8 +244,7 @@ impl Drop for Engine {
     }
 }
 
-/// For a PC whose Plop is being deleted with its data: takes it out of the account, and deletes its
-/// keys and sign-in even when the server can't be told within `patience`.
+/// Removes this PC from the account; keys and sign-in go even if the server can't be reached.
 pub async fn remove_for_good(options: Options, patience: Duration) -> Result<(), Problem> {
     let vault = Vault(options.secrets.clone());
     let database = options.data_folder.join(DATABASE);
@@ -763,8 +759,7 @@ impl Core {
         *lock(&self.session) = Some(session);
     }
 
-    /// Stops everything that uses the sign-in, and waits until it's gone, so nothing is written for
-    /// an account that's then forgotten. Transfers stay recorded and can go on later.
+    /// Waits until all use of the sign-in has stopped, so nothing is written for a forgotten one.
     pub async fn end_session(&self) {
         let session = lock(&self.session).take();
         for task in session.map(|session| session.stop()).unwrap_or_default() {
@@ -793,8 +788,7 @@ async fn watch_database(core: Weak<Core>) {
     }
 }
 
-/// Locks a mutex even if a panic left it locked: every value guarded this way is whole between
-/// statements.
+/// Ignores poisoning: every value guarded this way is whole between statements.
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }

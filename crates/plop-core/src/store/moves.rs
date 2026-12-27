@@ -46,8 +46,7 @@ impl Tally {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Moves {
     pub paused: bool,
-    /// The device it goes to instead, once the server gave it back. Its own one if the person
-    /// changed their mind, until it's known that the server still has it.
+    /// The new destination; its own if the person changed back before the server's answer.
     pub redirect_to: Option<Id>,
     pub tally: Tally,
 }
@@ -146,8 +145,7 @@ impl Store {
         Ok(())
     }
 
-    /// Whether the person asked for something else than to go on with it: a pause, or another
-    /// device.
+    /// Whether the person asked for a pause or another device instead.
     pub fn is_asked(&self, id: &Id) -> Result<bool> {
         let moves = read(&self.db(), id)?;
         Ok(moves.paused || moves.redirect_to.is_some())
@@ -198,8 +196,7 @@ impl Store {
         Ok(())
     }
 
-    /// How often an outgoing transfer was started, counting the ones it replaced but not those a
-    /// pause cost.
+    /// Counts starts including replaced transfers, but not those a pause cost.
     pub fn starts(&self, id: &Id) -> Result<u64> {
         let count = "SELECT count(*) - ifnull((SELECT forgiven FROM moves WHERE transfer = ?1), 0)
              FROM history WHERE transfer = ?1 AND state = 'sending'";
@@ -216,8 +213,7 @@ impl Store {
         Ok(at)
     }
 
-    /// Puts a new transfer in the place of an unfinished one, with what the person did to that one.
-    /// False if they canceled it meanwhile, or chose another device than the new one goes to.
+    /// False if the person canceled the old one meanwhile, or chose yet another device.
     pub fn replace_transfer(
         &self,
         old: &Id,
@@ -279,8 +275,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Names the device that a taken back transfer was meant for next, before it ends without being
-    /// sent there. False if the person chose yet another one meanwhile.
+    /// Renames the next destination before it ends unsent; false if the person chose again.
     pub fn address_anew(&self, id: &Id, to: &Id, name: &str) -> Result<bool> {
         let mut db = self.db();
         let change = db.transaction()?;
@@ -327,8 +322,7 @@ impl Store {
         Ok(found)
     }
 
-    /// Nothing more is to be heard of a transfer that was taken back: the device had received it
-    /// before, or never did. Returns the item in its place, if there still is one.
+    /// Closes a taken back transfer; returns the item in its place, if it still exists.
     pub fn end_taken_back(&self, id: &Id, had_received: bool) -> Result<Option<Id>> {
         let mut db = self.db();
         let change = db.transaction()?;

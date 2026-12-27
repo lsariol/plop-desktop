@@ -1,6 +1,4 @@
-//! Moves the files of a received item to the Recycle Bin. Everything here errs on the side of
-//! leaving a file where it is: nothing outside the item's own folder is touched, nothing that
-//! Plop didn't put there, and nothing that a link leads to.
+//! Recycles only what Plop put in the item's own folder; never through links; else leaves it.
 
 use std::cell::OnceCell;
 use std::collections::HashSet;

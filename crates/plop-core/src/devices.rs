@@ -113,8 +113,7 @@ pub(crate) fn recompute(core: &Core, session: &Session) -> Result<()> {
     Ok(())
 }
 
-/// What the person must be told: devices trusted or lost through someone else's word.
-/// `devices` still say who was trusted before.
+/// What the person must be told about others' word; `devices` still hold the old trust.
 fn changes(
     me: Id,
     devices: &[KnownDevice],
@@ -366,8 +365,7 @@ pub(crate) async fn replace_key(core: &Arc<Core>) -> Result<()> {
     published
 }
 
-/// Erases encryption keys older than any an unfinished transfer needs. `published` is the key the
-/// server gave others before it was asked which transfers are unfinished.
+/// `published` is the key the server gave others before being asked what is unfinished.
 pub(crate) async fn retire_keys(
     core: &Core,
     session: &Session,

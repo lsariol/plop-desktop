@@ -1,5 +1,4 @@
-//! Uploading a transfer's chunks: through the server from the start, and straight to the
-//! destination once there's a connection, for as long as that's the better way.
+//! Uploads chunks through the server, and directly to the destination while that is better.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::pin::Pin;
@@ -63,8 +62,7 @@ struct Ways<'a> {
     opened_at: Instant,
     /// When the connection was last given something.
     given_at: Instant,
-    /// What was sent over a connection that ended, and may have arrived. The server knows once the
-    /// destination told it.
+    /// Sent over a connection that ended; arrived only if the destination tells the server.
     unsure: BTreeSet<u64>,
     ask_at: Instant,
     /// How often there was news from this device itself.
@@ -72,8 +70,7 @@ struct Ways<'a> {
 }
 
 impl Sending<'_> {
-    /// Returns once every chunk is on the server or the destination, `there` being those that were
-    /// before.
+    /// `there` holds the chunks already on the server or the destination.
     pub(super) async fn upload_all(
         &self,
         source: &Arc<Source>,
@@ -189,8 +186,7 @@ impl<'a> Ways<'a> {
         self.taken.missing().next()
     }
 
-    /// The chunk to upload next. When there are no others, that's one the destination didn't confirm
-    /// yet: a slow connection doesn't hold up the end then.
+    /// With no others left, one the destination hasn't confirmed, so a slow link can't stall.
     fn next_upload(&self) -> Option<u64> {
         let is_better = self.choice.way() == Way::Server;
         let next = self.next_chunk();
@@ -217,8 +213,7 @@ impl<'a> Ways<'a> {
         }
     }
 
-    /// The chunk to send directly next. The last ones are taken back from the server, which may
-    /// need much longer for them.
+    /// Takes the last ones back from the server, which may need much longer for them.
     fn next_direct(&self) -> Option<u64> {
         if self.choice.way() != Way::Direct {
             return None;
@@ -234,8 +229,7 @@ impl<'a> Ways<'a> {
             .is_some_and(|carrier| carrier.has(chunk))
     }
 
-    /// Offers a connection if there may be one and it's worth it. While the server takes nothing, that's
-    /// also for the last few pieces, and however slow it was.
+    /// While the server takes nothing, offers even for the last pieces, however slow it was.
     fn try_direct(&mut self) {
         let Sending {
             core,
@@ -398,8 +392,7 @@ impl<'a> Ways<'a> {
         self.try_direct();
     }
 
-    /// The account may keep less on the server than this device knew. If that's so, it goes directly
-    /// or not at all.
+    /// If the server now keeps less than was known, it goes directly or not at all.
     async fn too_large_for_server(&mut self) -> Result<(), Stop> {
         account::refresh(self.sending.core, self.sending.session).await?;
         if !self.sending.only_goes_directly() {
@@ -476,8 +469,7 @@ impl<'a> Ways<'a> {
         Ok(())
     }
 
-    /// Something may have changed: what the person wants, or that the server can be reached. It's not
-    /// asked sooner for that, nor because of its own news about the transfer.
+    /// The wish or reachability may have changed; neither that nor own news asks any sooner.
     fn look_again(&mut self, looks: u32) {
         let Sending {
             core,

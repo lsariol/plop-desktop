@@ -39,8 +39,7 @@ struct Rest {
     sender: Option<Waker>,
 }
 
-/// Cuts an upload off when it's dropped: nothing more of it goes out, and its memory is free. The
-/// HTTP client would go on sending what the server has refused already.
+/// Cuts the upload off on drop; else the HTTP client keeps sending what the server refused.
 pub(crate) struct Cut(Arc<Mutex<Option<Rest>>>);
 
 impl Drop for Cut {

@@ -1,5 +1,4 @@
-//! Carrying a large transfer's pieces over an open direct connection, one after the other. Dropping
-//! either end closes the connection, and the other device hears so.
+//! Carries a large transfer's pieces over a direct connection; dropping either end closes it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -21,8 +20,7 @@ const CLASS: Class = Class::Large;
 /// Pieces that were written, but not looked at yet by the transfer's task.
 const WRITTEN: usize = 4;
 
-/// What makes a connection its transfer's only one, and one of few on this device. The one that
-/// replaces it takes over its permit.
+/// Keeps a connection its transfer's only one; a replacement takes over its permit.
 pub(crate) type Place = (Talking, Arc<OwnedSemaphorePermit>);
 
 /// The sender's end.
@@ -195,16 +193,14 @@ impl Taker {
         }
     }
 
-    /// The next piece that arrived. None once the connection is over and everything that arrived was given.
-    /// Giving up waiting loses nothing.
+    /// The next piece that arrived, or None once all are given and it's over. Cancel-safe.
     pub async fn next(&mut self) -> Result<Option<u64>, Stop> {
         let written = self.written.recv().await.transpose()?;
         self.owed.extend(written);
         Ok(written)
     }
 
-    /// Adds a piece that was written directly. It's known here sooner than from [`Self::next`], or only
-    /// here if everything has arrived by then.
+    /// Adds a directly written piece, known here before [`Self::next`] says so, if it ever does.
     pub fn owe(&mut self, chunk: u64) {
         self.owed.insert(chunk);
     }

@@ -1,5 +1,4 @@
-//! How fast bytes may go in one direction, all transfers and routes together: within the person's
-//! limit, and those of small transfers first.
+//! Limits how fast bytes go in one direction, across all transfers; small ones go first.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,8 +15,7 @@ pub(crate) const PART: usize = 64 << 10;
 const CREDIT: Duration = Duration::from_millis(100);
 /// How long after a small piece began large ones may be held back for it.
 const COURTESY: Duration = Duration::from_secs(10);
-/// A part of a large one still passes after so many of small ones, or this long after the last, so
-/// that a stream of small ones doesn't make a large one run out of time.
+/// A large piece passes after this many small ones, or this long, so it can't time out.
 const SHARE: usize = 8;
 const SIGN_OF_LIFE: Duration = Duration::from_secs(1);
 
@@ -112,8 +110,7 @@ impl Pace {
         }
     }
 
-    /// Says that a piece's bytes begin to move. Those of a small one go first until this is
-    /// dropped.
+    /// Small pieces go first until the returned guard is dropped.
     pub fn begin(self: &Arc<Self>, class: Class) -> Moving {
         if class == Class::Small {
             let mut state = lock(&self.state);

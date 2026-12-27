@@ -54,8 +54,7 @@ fn nothing_more(_: &Connection) -> Result<()> {
 const PATIENCE: Duration = Duration::from_secs(5);
 
 pub(crate) struct Store {
-    /// Only for the library's questions, so that none waits until a change has reached the disk.
-    /// None for a database in memory. It's closed first, so that the other one tidies up.
+    /// So library reads don't wait for disk writes; closed first, so the other one tidies up.
     reader: Option<Mutex<Connection>>,
     db: Mutex<Connection>,
     /// None only for a database in memory.
@@ -182,8 +181,7 @@ pub(crate) fn now() -> i64 {
 }
 
 impl Store {
-    /// Opens the database, refusing one made by a newer version without touching it. One made by an
-    /// older version is copied before it's brought up to this one.
+    /// Refuses a newer database untouched; copies an older one before upgrading it.
     pub fn open(file: &Path, free_space: fn(&Path) -> io::Result<u64>) -> Result<Self> {
         if let Some(folder) = file.parent() {
             std::fs::create_dir_all(folder).map_err(Error::disk(folder))?;
@@ -304,8 +302,7 @@ impl Store {
 
     // Devices and statements
 
-    /// Records what the server lists, except keys that contradict earlier ones: those stay as
-    /// they were, and the device is marked.
+    /// Keys that contradict earlier ones are not taken, and the device is marked.
     pub fn save_devices(&self, records: &[DeviceRecord]) -> Result<()> {
         let mut db = self.db();
         let change = db.transaction()?;
@@ -431,8 +428,7 @@ impl Store {
         Ok(statements)
     }
 
-    /// Forgets whom to trust, when this device's place in the account is gone. Transfers that
-    /// weren't finished can't be any more; the history and its tags stay.
+    /// Unfinished transfers can't go on; history and tags stay.
     pub fn forget_account(&self) -> Result<()> {
         let mut db = self.db();
         let change = db.transaction()?;
@@ -608,8 +604,7 @@ impl Store {
         Ok(())
     }
 
-    /// Moves an unfinished transfer to another state. False if it had already finished, or the
-    /// person changed its course meanwhile.
+    /// False if it had already finished, or the person changed its course meanwhile.
     pub fn advance(&self, id: &Id, from: TransferState, to: TransferState) -> Result<bool> {
         self.change_state(id, Some(from), to, None)
     }
@@ -654,8 +649,7 @@ impl Store {
         Ok(true)
     }
 
-    /// A canceled, expired or failed transfer that was delivered after all. Nothing happens to one
-    /// that was forgotten.
+    /// For a canceled, expired or failed transfer; does nothing to a forgotten one.
     pub fn deliver_late(&self, id: &Id) -> Result<()> {
         let mut db = self.db();
         let change = db.transaction()?;
@@ -673,8 +667,7 @@ impl Store {
         Ok(())
     }
 
-    /// Whether something of a transfer from an earlier version can't be read. Nothing can be done
-    /// with it.
+    /// Whether part of an earlier version's transfer can't be read, so nothing can be done.
     pub fn is_damaged(&self, id: &Id) -> Result<bool> {
         let db = self.db();
         let mut query = db.prepare_cached("SELECT 1 FROM transfers WHERE id = ?1 AND damaged")?;
@@ -764,8 +757,7 @@ impl Store {
         Ok(())
     }
 
-    /// Notes where a transfer is about to be moved, so a restart in between can tell whether it
-    /// was. False if the person declined or paused it meanwhile.
+    /// Lets a restart tell whether the move happened; false if declined or paused meanwhile.
     pub fn begin_saving(&self, id: &Id, folder: &Path, files: &[String]) -> Result<bool> {
         let mut db = self.db();
         let change = db.transaction()?;

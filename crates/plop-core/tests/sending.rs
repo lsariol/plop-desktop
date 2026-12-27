@@ -350,8 +350,7 @@ async fn a_send_gets_through_on_a_slow_line() {
         let (server, mut desk) = start().await;
         let phone = Phone::new(&server, &mut desk).await;
         let content = noise(size, 12);
-        // A second for each chunk that comes alone, of which it has three and a half. Small sends
-        // of the same person share the line.
+        // A lone chunk takes 1s of the 3.5s allowed; small sends share the line.
         server.slow_down(4 * MIB as u64, Duration::from_millis(3500));
         let mut ids = vec![];
         for n in 0..(24 * MIB / size) {

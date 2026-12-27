@@ -39,15 +39,13 @@ use crate::view::{
     Direction, Notice, Passage, Stage, TransferState, Trouble, allowance, sealed_size,
 };
 
-/// How often one transfer is started before it's given up. Whatever keeps it from finishing would
-/// otherwise make it upload the same bytes forever.
+/// Stops a transfer that never finishes from uploading the same bytes forever.
 const MOST_STARTS: u64 = 5;
 /// The reason of one that ran out of time without ever being uploaded completely.
 const NEVER_UPLOADED: &str = "never_uploaded";
 /// How long to wait at most before asking again about a transfer nobody signed for yet.
 const SELDOM: Duration = Duration::from_secs(3600);
-/// How long the destination may need to tell the server of the chunks that went directly. It's
-/// longer than it waits before it connects again.
+/// For the destination's reports of direct chunks; longer than it waits to reconnect.
 const LAST_REPORTS: Duration = Duration::from_secs(64);
 
 /// Checks and records a transfer, ready to be sent.
@@ -152,8 +150,7 @@ fn check_reachable(core: &Core, session: &Session, destination: &KnownDevice) ->
     Ok(())
 }
 
-/// Whether a file may be read, found out by opening it once. One that another program has open
-/// counts, since that passes, and one that opening would download isn't tried.
+/// A file open elsewhere counts as readable; one that opening would download isn't tried.
 pub fn check_readable(path: &Path, found: &Metadata) -> io::Result<()> {
     const RECALL_ON_OPEN: u32 = 0x4_0000;
     const LOCKED: [i32; 2] = [32, 33];
@@ -359,8 +356,7 @@ struct Sending<'a> {
     confirmed: &'a Confirmed,
 }
 
-/// Chunks the destination said it has safely, during this run of Plop. The server may hear that
-/// later.
+/// Chunks the destination confirmed this run; the server may hear of them later.
 pub(crate) type Confirmed = Mutex<BTreeSet<u64>>;
 
 impl Sending<'_> {
@@ -381,8 +377,7 @@ impl Sending<'_> {
         self.core.sending().passage(sizes, true) == Passage::OnlyDirect
     }
 
-    /// Waits until a connection to the destination is worth another try, for as long as something may
-    /// wait on the server.
+    /// Waits until a direct connection is worth another try, as long as the server may be needed.
     async fn wait_for_direct(
         &self,
         hint: &mut watch::Receiver<Hint>,
@@ -536,9 +531,7 @@ impl Sending<'_> {
         Err(Stop::Changed)
     }
 
-    /// The server stopped waiting for the rest, so nobody received it: a new transfer takes this
-    /// one's place. A file that can't be read is waited for first, since the new one would end the
-    /// same way.
+    /// The server gave up, so a new transfer replaces this one, once every file can be read.
     async fn start_over(&self, source: &Arc<Source>) -> Result<(), Stop> {
         if !self.only_goes_directly() && self.core.store.starts(&self.id)? >= MOST_STARTS {
             return self.end(TransferState::Expired, Some(NEVER_UPLOADED));
@@ -598,8 +591,7 @@ impl Sending<'_> {
         }
     }
 
-    /// Does nothing until the person resumes it. Once, and after each new connection, it asks
-    /// whether it's over: another device or the server may have ended it, or an answer got lost.
+    /// Idles until resumed, asking once and after each reconnect whether it's already over.
     async fn rest(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
         let mut looks = None;
         loop {
@@ -661,8 +653,7 @@ impl Sending<'_> {
             let ended = found.as_ref().filter(|r| r.state == ServerState::Canceled);
             let declined = ended.filter(|r| self.has_receipt(r, Outcome::Declined));
             if ended.is_none() || declined.is_some() {
-                // Nothing was taken back yet, or the device doesn't want it, so it isn't sent there
-                // again. However else it ended is found out as usual.
+                // Not taken back, or unwanted by the device: don't try there again.
                 self.core.store.forget_redirect(&self.id, &to)?;
                 self.tell(Redirected::Kept);
                 return declined.map_or(Err(Stop::Asked), |record| self.conclude(record));
@@ -810,8 +801,7 @@ impl Sending<'_> {
         }
     }
 
-    /// Nothing is left to do but hear from the destination, so this asks only when there's news.
-    /// Events say when it's over. Now and then it's asked as well, in case one got lost.
+    /// Asks when events give news, and now and then in case one got lost.
     async fn wait_for_receipt(&self, hint: &mut watch::Receiver<Hint>) -> Result<(), Stop> {
         let mut wait = self.core.options.timing.ask_again;
         loop {
@@ -850,8 +840,7 @@ impl Sending<'_> {
         self.core.store.set_expiry(&self.id, until)
     }
 
-    /// The transfer is over here; makes sure the server knows, and hears if it was delivered
-    /// before that.
+    /// Over here: makes sure the server knows, and learns whether it was delivered first.
     async fn withdraw(&self) -> Result<(), Stop> {
         match self.take_back().await {
             Ok(record) => self.conclude(&record),
@@ -933,8 +922,7 @@ fn has_receipt(
     verify_receipt(&route, key, &sent.manifest_hash, outcome, receipt).is_ok()
 }
 
-/// Asks whether the device a transfer was taken back from had received it before that, and shows it
-/// on the one in its place. The server knows for a few days after it ended.
+/// Shows on the replacement if the old device got it first; the server knows for a few days.
 pub(crate) async fn check_taken_back(core: &Core, session: &Session, id: &Id) -> Result<()> {
     let Some(sent) = core.store.taken_back(id)? else {
         return Ok(());
@@ -1030,8 +1018,7 @@ struct Uploading {
 }
 
 impl Uploading {
-    /// Uploads one chunk, slowing down when the server asks for it. `begun` is set once it has its
-    /// turn.
+    /// Slows down when the server asks; `begun` is set once it has its turn.
     async fn one(
         self: Arc<Self>,
         chunk: u64,
