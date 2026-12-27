@@ -5,8 +5,7 @@ use jiff::tz::TimeZone;
 
 use crate::dates;
 
-/// Whether a character changes the direction of the text around it. Such characters can make an
-/// `.exe` look like a picture, and one address like another.
+/// Bidirectional controls can make an `.exe` look like a picture, or one address like another.
 fn turns_text(c: char) -> bool {
     matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
@@ -65,8 +64,7 @@ pub struct Shown {
     pub links: Vec<String>,
 }
 
-/// Shows at most this many lines and characters of a text. The time it takes depends on them, not
-/// on the text.
+/// Takes time according to the limits, not to the length of the text.
 pub fn show(text: &str, lines: usize, characters: usize) -> Shown {
     let text = text.trim();
     let ends = [
@@ -103,8 +101,7 @@ pub fn show(text: &str, lines: usize, characters: usize) -> Shown {
     }
 }
 
-/// The web addresses that can be seen whole where `lines` lines fit, each with at least `width`
-/// characters.
+/// Only links that can be seen whole in `lines` lines of at least `width` characters.
 pub fn links_within(text: &str, lines: usize, width: usize) -> Vec<String> {
     let text = text.trim();
     let (mut line, mut column, mut before) = (1, 0, ' ');
@@ -127,8 +124,7 @@ pub fn links_within(text: &str, lines: usize, width: usize) -> Vec<String> {
     show(text, lines, fits.count()).links
 }
 
-/// The web addresses in a text, in order. Only `http` and `https`: opening anything else could
-/// start a program. One with a name before the host is left out: it looks like the name's own.
+/// Only `http`/`https`, as others could start a program; no user names, which pass for the host.
 pub fn links(text: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for word in text.split(|c: char| c.is_whitespace() || c.is_control() || "<>\"`".contains(c)) {

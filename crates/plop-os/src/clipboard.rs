@@ -1,5 +1,4 @@
-//! Puts pictures and files on the clipboard, in the forms other programs paste, and makes files of
-//! pictures that were pasted.
+//! Puts pictures and files on the clipboard for other programs, and saves pasted pictures.
 
 use std::io;
 use std::os::windows::ffi::OsStrExt as _;
@@ -29,8 +28,7 @@ use windows::core::{HSTRING, w};
 /// A larger one would take over 250 MB, so it's copied as a file.
 const MOST_PIXELS: u64 = 64_000_000;
 
-/// Copies one picture as itself, and several as files, since the clipboard holds only one picture.
-/// One that Windows can't read is copied as a file too.
+/// Several pictures, or one Windows can't read, are copied as files: the clipboard holds one.
 pub fn copy_pictures(paths: &[PathBuf]) -> io::Result<()> {
     if paths.is_empty() {
         return Err(io::ErrorKind::NotFound.into());
@@ -150,8 +148,7 @@ impl Picture {
         Ok(png)
     }
 
-    /// The form every program knows: a header, then the rows from the bottom up. What's transparent
-    /// becomes white.
+    /// The form every program knows: header, rows bottom up, transparency turned white.
     fn bitmap(&self) -> Vec<u8> {
         const HEADER: u32 = size_of::<BITMAPINFOHEADER>() as u32;
         let mut bitmap = Vec::with_capacity(HEADER as usize + self.pixels.len());
@@ -197,8 +194,7 @@ fn put(forms: &[(u32, Vec<u8>)]) -> io::Result<()> {
     // SAFETY: this thread has the clipboard open.
     unsafe { EmptyClipboard()? };
     for (format, bytes) in forms {
-        // SAFETY: the memory is as large as what's copied into it, and it's freed unless Windows
-        // took it over.
+        // SAFETY: the memory fits what's copied into it, and is freed unless Windows took it over.
         unsafe {
             let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
             let to = GlobalLock(memory);

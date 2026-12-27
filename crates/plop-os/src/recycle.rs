@@ -20,8 +20,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HRESULT, HSTRING, PCWSTR, Ref, Result, implement};
 
-/// Moves each file to the Recycle Bin, and says where in it each one is now. One that Windows
-/// could only delete for good stays where it is, with the error `Unsupported`. Nothing is shown.
+/// Gives each new path, showing nothing; what could only be deleted stays, as `Unsupported`.
 pub fn recycle(files: &[PathBuf]) -> Vec<io::Result<PathBuf>> {
     std::thread::scope(|scope| {
         // Windows' own file operations need a thread set up for them.
@@ -313,8 +312,7 @@ mod tests {
         assert!(path.exists());
     }
 
-    /// Network folders have no Recycle Bin. This one is a folder of this PC seen that way, which
-    /// takes an administrator's account.
+    /// Network folders have no Recycle Bin; a local one seen that way needs an administrator.
     #[test]
     fn a_file_without_a_recycle_bin_stays() {
         let folder = Folder::new("network");

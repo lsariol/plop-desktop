@@ -1,5 +1,4 @@
-//! Who this copy of Plop is to Windows, and where it keeps things. A development copy shares
-//! nothing with an installed one.
+//! This copy's identity and folders in Windows; a development copy shares nothing with installs.
 
 use std::env;
 use std::io;
@@ -9,8 +8,7 @@ use plop_os::startup;
 use plop_os::toast::Sender;
 
 const SERVER: &str = "https://plop.mobasity.com";
-/// Where a development copy keeps everything. Debug builds are development copies, and so is a
-/// release build that isn't installed.
+/// Debug builds and release builds that aren't installed keep everything in this folder.
 const DEV_FOLDER: &str = "PLOP_DEV_FOLDER";
 /// The server a development copy suggests.
 const DEV_SERVER: &str = "PLOP_DEV_SERVER";

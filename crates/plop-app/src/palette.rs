@@ -1,5 +1,4 @@
-//! Every color Plop uses, for Windows' light and dark app theme. The installer's are in
-//! inlay.toml, and those of the license notices in scripts/licenses.hbs.
+//! Every color, light and dark; inlay.toml and scripts/licenses.hbs keep their own.
 
 use plop_core::TagColor;
 

@@ -138,9 +138,7 @@ async fn interfere(Shared(fake): Shared<Arc<Fake>>, request: Request, next: Next
     response
 }
 
-/// Refuses a request as Go's server does: what's left of a short one is read first. A long one is
-/// answered at once, and not listened to for a moment. Then its rest is read all the same, since
-/// closing the connection too early would lose the answer.
+/// Like Go: drain short bodies first; answer long ones early, drain later so the answer isn't lost.
 async fn refused(request: Request, refusal: Refusal) -> Response {
     const SHORT: u64 = 256 << 10;
     let length = request.headers().get("content-length");

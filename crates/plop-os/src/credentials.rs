@@ -13,8 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::wide;
 
-/// Stores a secret under `target`, replacing any earlier one. It stays on this PC: Windows doesn't
-/// carry it along with a roaming profile.
+/// Replaces any earlier secret; it stays on this PC, not roaming with the profile.
 pub fn save_credential(target: &str, secret: &[u8]) -> io::Result<()> {
     let mut target = wide(OsStr::new(target));
     let mut secret = Zeroizing::new(secret.to_vec());
@@ -41,8 +40,7 @@ pub fn load_credential(target: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
     if unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut credential) } == 0 {
         return not_found_is(None);
     }
-    // SAFETY: the call succeeded, so the credential and its secret are valid until freed. The
-    // secret is erased before that, since Windows wouldn't.
+    // SAFETY: success means both are valid until freed; erase the secret first, as Windows won't.
     unsafe {
         let (data, size) = (
             (*credential).CredentialBlob,

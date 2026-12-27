@@ -39,8 +39,7 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
-# Only what's far too slow to test with otherwise is optimized: compiling takes twice as long if
-# everything is.
+# Optimizes only what is far too slow to test with: optimizing everything doubles compile time.
 [profile.dev.package]
 "*" = { opt-level = 0, debug = false }
 # Encryption, compression, pictures, text and the database.

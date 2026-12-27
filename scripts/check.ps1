@@ -1,5 +1,4 @@
-# Runs every check before a commit: formatting, lints, tests, then licenses and advisories.
-# Run from anywhere: powershell -File scripts/check.ps1 [-Only rustfmt,clippy,tests,cargo-deny]
+# All pre-commit checks: powershell -File scripts/check.ps1 [-Only rustfmt,clippy,tests,cargo-deny]
 param([string]$Only = "")
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)

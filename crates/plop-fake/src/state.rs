@@ -393,8 +393,7 @@ impl State {
         was_default
     }
 
-    /// Stores statements, and does what they say. The devices this removes are told to keep what
-    /// they received, or not to.
+    /// Removed devices are told whether to keep what they received.
     pub fn add_statements(
         &mut self,
         account: Id,

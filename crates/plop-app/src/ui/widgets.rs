@@ -143,8 +143,7 @@ impl RenderOnce for Ringed {
     }
 }
 
-/// Tells a click on what shows now from the second one of a double-click, which was meant for what
-/// was there before.
+/// Ignores the second click of a double-click, which was meant for what showed before.
 #[derive(Clone, Default)]
 pub struct FirstClick(Rc<Cell<bool>>);
 
@@ -406,8 +405,7 @@ pub struct Choice<T> {
     pub is_chosen: bool,
 }
 
-/// A button that opens a list to choose from. `label` says what for. The words can't break into
-/// lines, so they should be short.
+/// `label` says what the list is for; the words can't wrap, so keep them short.
 pub fn picker<T: Copy + 'static>(
     id: &'static str,
     label: &'static str,
@@ -454,8 +452,7 @@ pub fn picker<T: Copy + 'static>(
     ringed(id, 12., list)
 }
 
-/// A button that opens a menu. The component's own can't have a border, and without one the menu
-/// has no visible edge in a contrast theme.
+/// The component's own menu button can't have a border, so none shows in contrast themes.
 fn with_menu(
     id: &'static str,
     button: Button,

@@ -22,8 +22,7 @@ fn handle(window: isize) -> HWND {
     HWND(std::ptr::without_provenance_mut(window.cast_unsigned()))
 }
 
-/// Shows a window in front of the others and gives it the keyboard, if Windows allows it.
-/// Call it outside GPUI's own updates: Windows draws the window at once.
+/// May be refused by Windows. Call outside GPUI updates, as Windows draws the window at once.
 pub fn bring_to_front(window: isize) {
     let window = handle(window);
     // SAFETY: these calls check the handle themselves.
@@ -68,12 +67,10 @@ pub fn resize_quietly(window: isize, width: i32, height: i32) {
     let _ = unsafe { SetWindowPos(handle(window), None, 0, 0, width, height, flags) };
 }
 
-/// Colors a window's title bar (0xRRGGBB). None gives it Windows' own color again, which Windows 10
-/// always shows.
+/// Title bar color as 0xRRGGBB; None restores Windows' own, which Windows 10 always shows.
 pub fn color_title_bar(window: isize, color: Option<u32>) {
     let color = color.map_or(COLORREF(DWMWA_COLOR_DEFAULT), swapped);
-    // SAFETY: the value has the type and size the attribute asks for. What Windows doesn't know,
-    // it refuses.
+    // SAFETY: the value matches the attribute's type and size; Windows refuses unknown ones.
     unsafe {
         let _ = DwmSetWindowAttribute(
             handle(window),

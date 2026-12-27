@@ -1,5 +1,4 @@
-//! What's selected. Much of it may be far away in the list, so what the page has to know about it
-//! is kept here.
+//! What's selected, with what the page must know about it, as much may be far off in the list.
 
 use std::cell::OnceCell;
 use std::collections::hash_map::Entry;

@@ -1,6 +1,4 @@
-//! Shows real notifications and presses their real buttons, under a name of its own, for what unit
-//! tests can't reach. It takes over the screen for about a minute, so don't use the PC meanwhile:
-//! `cargo run -p plop-os --example notifications`
+//! Real notifications, hands off the PC: cargo run -p plop-os --example notifications
 
 use std::fs;
 use std::io::Write;
@@ -490,8 +488,7 @@ impl Test {
         );
     }
 
-    /// Turned off as a person does it, in the notification's own menu. Windows remembers that for
-    /// good, so each run uses a new name.
+    /// Turned off from its own menu, which Windows remembers for good, so each run uses a new name.
     fn turned_off(&mut self) {
         let mut off = sender();
         let seconds = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();

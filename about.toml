@@ -1,5 +1,4 @@
-# cargo-about: the open-source license notices shipped with Plop (scripts/package.ps1 writes
-# them beside plop.exe). Keep `accepted` in step with deny.toml's allowed licenses.
+# License notices shipped with Plop (scripts/package.ps1); keep `accepted` in step with deny.toml.
 accepted = [
     "MIT",
     "MIT-0",

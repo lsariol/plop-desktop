@@ -22,8 +22,7 @@ pub(super) struct Menu {
 }
 
 impl Items {
-    /// Opens the menu for a thing, or for everything selected if it's among that. At the mouse, or
-    /// on the thing itself.
+    /// The menu is for the whole selection if the thing is in it, at the mouse or on the thing.
     pub(super) fn open_menu(
         &mut self,
         id: Id,

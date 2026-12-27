@@ -1,8 +1,4 @@
-//! Runs Plop's engine from a terminal, for development only.
-//!
-//! Each profile is a device of its own, so one PC can play several. Its data is in
-//! `.dev/plop-dev/<profile>` under the current folder, its keys in Credential Manager under
-//! `plop-dev/<profile>`.
+//! Dev-only engine CLI; each profile is a device, kept in `.dev/plop-dev/` and Credential Manager.
 
 mod commands;
 

@@ -1,9 +1,4 @@
-//! Plop's direct route: one attempt at a connection between the two devices of a transfer, which
-//! carries its sealed chunks without the server.
-//!
-//! The sender calls [`offer`], the destination [`answer`]. Both get an [`Opening`], to wait on, and
-//! the [`Signals`] to pass to the other device through the server; the ones that arrive go into the
-//! [`Inbox`]. Every [`Error`] means the same to a transfer: the rest goes through the server.
+//! One direct attempt for a transfer's sealed chunks: [`offer`], [`answer`]; on [`Error`], relay.
 
 mod addresses;
 mod driver;
@@ -152,8 +147,7 @@ impl Line {
         }
     }
 
-    /// Tells the other device that the rest goes another way, and waits until the connection is
-    /// gone, which takes a second at most.
+    /// Tells the other device to go another way and waits, at most a second, for the close.
     async fn close(mut self) {
         self.end.notify_one();
         while self.state.changed().await.is_ok() {}
@@ -166,8 +160,7 @@ impl fmt::Debug for Line {
     }
 }
 
-/// Starts a connection to a transfer's destination, which has `chunks` chunks. Call it inside a
-/// Tokio runtime.
+/// `chunks` is the transfer's chunk count. Call inside a Tokio runtime.
 pub fn offer(
     config: &Config,
     attempt: Attempt,
@@ -188,23 +181,12 @@ pub struct Chunks {
     pub piece_size: Box<dyn Fn(u32) -> Option<u64> + Send>,
 }
 
-/// Whether an offer is the sender's own, for this attempt. Nothing in it may be used before that's
-/// known.
+/// Nothing in an offer may be used before this confirms it is the sender's, for this attempt.
 pub fn check_offer(attempt: &Attempt, sender: &PublicKey, offer: &Signal) -> Result<(), Error> {
     driver::check_offer(attempt, sender, offer).map(|_| ())
 }
 
-/// Answers a sender's offer. An answer tells the sender this computer's addresses, so the caller
-/// first makes sure that
-/// - the transfer's own signature is valid and its sender is trusted, and
-/// - any older attempt for this transfer is ended once this one turns out to be valid.
-///
-/// `first_use` records the attempt's session with the transfer, where a restart doesn't lose it, and
-/// says whether it's new: the server could otherwise send an old offer again to learn the addresses.
-/// It's asked once the offer's signature is checked.
-///
-/// Candidates that came before the offer are kept by the caller, 32 at most, and put into the
-/// [`Inbox`] after this. Call it inside a Tokio runtime.
+/// Reveals our addresses: verify transfer and sender first; `first_use` bars replays; end old ones.
 pub fn answer(
     config: &Config,
     attempt: Attempt,

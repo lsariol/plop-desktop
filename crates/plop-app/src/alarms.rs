@@ -1,5 +1,4 @@
-//! What keeps things from arriving, or from being sent, until a person does something. Each is told once, not again
-//! while it lasts.
+//! What stops things arriving or being sent until a person acts, each told once while it lasts.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -149,8 +148,7 @@ fn obstacle(direction: Direction, trouble: &Trouble) -> Option<Kind> {
     }
 }
 
-/// What last kept a transfer from going on. While Plop tries again, the transfer itself shows
-/// nothing of it.
+/// What last held up a transfer, kept because the transfer shows nothing of it while retrying.
 struct Obstacle {
     kind: Kind,
     trouble: Trouble,

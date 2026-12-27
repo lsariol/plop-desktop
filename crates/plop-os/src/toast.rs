@@ -1,5 +1,4 @@
-//! Notifications with buttons for a program that isn't in the Start menu: Windows knows it by its
-//! registry entries only, and hands over clicks through COM, starting the program if need be.
+//! Button notifications without a Start menu entry: registry, plus COM clicks that can start us.
 
 use std::io;
 use std::path::Path;
@@ -131,8 +130,7 @@ impl Sender {
             .name("notifications".into())
             .spawn(move || {
                 let factory: IClassFactory = Factory(Arc::new(on)).into();
-                // SAFETY: COM is started on this thread first. The thread never ends, and with it
-                // stay COM and the factory.
+                // SAFETY: COM starts on this thread first; it never ends, so both live on.
                 let result = unsafe {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     CoRegisterClassObject(&class, &factory, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE)

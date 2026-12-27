@@ -22,18 +22,15 @@ pub struct Arrived {
     pub number: u32,
     /// How many bytes the whole sealed chunk has.
     pub total: usize,
-    /// How many of them came now. Whoever limits the speed waits for this many before taking the
-    /// next part.
+    /// Bytes that came now; a speed limiter waits for this many before taking the next part.
     pub bytes: usize,
     /// Whether it's of a chunk that isn't stored yet.
     pub is_new: bool,
-    /// The chunk, if this was its last part. One that's stored already isn't given again: it's
-    /// confirmed without asking.
+    /// Set on a chunk's last part; a stored one isn't given again, only confirmed.
     pub chunk: Option<Chunk>,
 }
 
-/// Receives chunks. While nobody asks for the next part, at most about 20 MiB are kept, and then the
-/// sender has to wait.
+/// While nobody asks for parts, at most about 20 MiB are kept and the sender waits.
 pub struct Incoming {
     pub(crate) parts: mpsc::Receiver<Part>,
     pub(crate) line: Line,
@@ -41,9 +38,7 @@ pub struct Incoming {
 }
 
 impl Incoming {
-    /// The next part, or nothing if the sender ended the connection. Giving up waiting loses
-    /// nothing. When the connection is gone, what arrived before still comes, except what's more
-    /// than 16 MiB behind.
+    /// None once the sender ends; cancel-safe. A lost link drops only what's over 16 MiB behind.
     pub async fn next(&mut self) -> Result<Option<Arrived>, Error> {
         let Some(part) = self.parts.recv().await else {
             return match self.line.why() {

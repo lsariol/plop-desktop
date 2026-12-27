@@ -1,5 +1,4 @@
-//! Plop while it runs: follows the engine, and looks after the tray icon, notifications, the
-//! window and updates.
+//! The running app: follows the engine and looks after tray, notifications, window and updates.
 
 use std::collections::{HashSet, VecDeque};
 #[cfg(test)]
@@ -279,8 +278,7 @@ impl Plop {
         plop
     }
 
-    /// Whether it may use what it shares with other programs, such as notifications. A demo and
-    /// tests mustn't.
+    /// False in a demo and in tests, which mustn't use what is shared with other programs.
     pub(crate) fn is_real(&self) -> bool {
         !self.is_demo && !cfg!(test)
     }
@@ -853,8 +851,7 @@ impl Plop {
         .detach();
     }
 
-    /// Closes the question, does what it was about, and tells what came of it, however long it
-    /// takes and whatever is open by then. `meanwhile` is told if it isn't done at once.
+    /// Closes the question, does it and tells the outcome; `meanwhile` is told if that takes time.
     pub fn go_ahead<F>(
         &mut self,
         meanwhile: &'static str,
@@ -888,8 +885,7 @@ impl Plop {
         cx.notify();
     }
 
-    /// Asks something, or closes the question that's open. Only a question's own answer may lead
-    /// from it to another.
+    /// Only a question's own answer may lead from it to another question.
     pub fn ask(&mut self, asking: Option<Asking>, cx: &mut Context<Self>) {
         self.asking = asking;
         if self.asking.is_none() && !self.more_questions.is_empty() {

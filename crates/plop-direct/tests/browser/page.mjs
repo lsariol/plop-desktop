@@ -1,5 +1,4 @@
-// Runs in the container: a browser's end of a direct connection. The signals go in and out as lines
-// of JSON, signed as the protocol says, and the other end is the crate's `peer` example.
+// A browser's end in the container; signed JSON-line signals to the crate's `peer` example.
 import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { createRequire } from "node:module";

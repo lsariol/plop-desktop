@@ -19,8 +19,7 @@ pub enum Refused {
     Other(String),
 }
 
-/// Lives on the thread that made it, which must handle window messages. Dropping it gives the
-/// shortcut back.
+/// Stays on its thread, which must handle window messages; dropping it releases the shortcut.
 pub struct Hotkey {
     manager: GlobalHotKeyManager,
     current: Option<HotKey>,
@@ -89,8 +88,7 @@ pub fn is_shortcut(shortcut: &str) -> bool {
     parse(shortcut).is_some()
 }
 
-/// Whether a shortcut is how people type a character on one of this PC's keyboards: Ctrl+Alt is
-/// the same as AltGr, so taking Ctrl+Alt+Q would take the @ from German ones.
+/// Ctrl+Alt is AltGr, so a shortcut may type a character: Ctrl+Alt+Q is @ on German keyboards.
 pub fn types_a_character(shortcut: &str) -> bool {
     let layouts = layouts();
     is_typed(shortcut, |key, shift| {

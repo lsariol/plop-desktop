@@ -495,8 +495,7 @@ fn face(
     }
 }
 
-/// One file in its place. `corners` are whether it's at the tile's top left and top right, and
-/// `has_room` is whether there's nothing at the bottom that words would be under.
+/// `corners`: at the tile's top left and right; `has_room`: no words will cover the bottom.
 fn picture(
     shot: &Shot,
     look: Option<&Look>,

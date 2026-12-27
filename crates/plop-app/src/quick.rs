@@ -32,8 +32,7 @@ pub enum Shortcut {
     NoneFree,
 }
 
-/// The first of Plop's own shortcuts that can be had. The one in use comes first, so it doesn't
-/// change without need.
+/// Tries the shortcut in use first, so it doesn't change without need.
 fn first_free(now: &Shortcut, mut take: impl FnMut(&str) -> Result<(), Refused>) -> Shortcut {
     let in_use = match now {
         Shortcut::Works(now) => SHORTCUTS.iter().find(|s| *s == now),
@@ -55,8 +54,7 @@ pub struct Recording {
 }
 
 impl Plop {
-    /// Opens Quick Send, or brings it to the front. Without an account the main window opens,
-    /// which says what's missing.
+    /// Without an account this opens the main window, which says what's missing.
     pub fn open_quick_send(&mut self, cx: &mut Context<Self>) {
         if self.stage() != Stage::Main {
             return self.open(None, cx);
@@ -167,8 +165,7 @@ impl Plop {
         self.follow_shortcut(cx);
     }
 
-    /// Waits for the keys of a new shortcut. The old one is given back, or pressing it again would
-    /// open Quick Send.
+    /// The old shortcut is released, or pressing it again would open Quick Send.
     pub fn record_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let focus = cx.focus_handle();
         focus.focus(window, cx);

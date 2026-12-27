@@ -1,5 +1,4 @@
-//! Every state of Plop without a server, for looking at the screens: `plop --demo received`.
-//! Other scenes are shown by sending `scene <name>` to the running demo.
+//! Every state without a server: `plop --demo received`, then send `scene <name>` to switch.
 
 mod library;
 pub mod pictures;
@@ -846,8 +845,7 @@ fn now() -> i64 {
     jiff::Timestamp::now().as_second()
 }
 
-/// When something arrived. Tests count back from the end of today, so the same things are from
-/// today whatever time it is.
+/// Tests count back from the end of today, so the same things are from today at any hour.
 fn arrived(ago: i64) -> i64 {
     let from = match cfg!(test) {
         true => jiff::ZonedDateTime::now()

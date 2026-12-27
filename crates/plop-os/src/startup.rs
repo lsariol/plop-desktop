@@ -17,8 +17,7 @@ pub enum Startup {
     TurnedOffInWindows,
 }
 
-/// A program's entry in the Run key. An entry with its name that starts another program isn't its
-/// own, and counts as none.
+/// A Run key entry; one with the same name that starts another program counts as none.
 #[derive(Clone, Debug)]
 pub struct Entry {
     name: String,

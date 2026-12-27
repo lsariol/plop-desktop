@@ -1,6 +1,4 @@
-# Builds the Windows installer and update files for a version and adds them to its GitHub
-# Release. Runs only when a Release is published; it never creates, edits or deletes one.
-# The checks and the build run at the same time, and nothing is added unless all of them pass.
+# Builds and adds installer files to a published Release, only if all checks pass.
 name: Release files
 
 on:

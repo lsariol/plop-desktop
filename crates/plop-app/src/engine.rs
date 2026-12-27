@@ -75,8 +75,7 @@ struct Live {
 
 pub type Started = Result<(Box<dyn Engine + Send>, Events), Problem>;
 
-/// Starts the engine wherever it's called. The database is opened then, which can take a while
-/// after an update.
+/// The database opens wherever the returned closure runs; that can be slow after an update.
 pub fn starter(profile: &Profile) -> impl FnOnce() -> Started + Send + 'static {
     let options = options(profile);
     move || start(options)

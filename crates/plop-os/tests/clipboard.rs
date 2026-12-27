@@ -1,5 +1,4 @@
-//! Copies pictures to a clipboard of this test's own, so the person's stays as it is: Windows gives
-//! each window station one. That holds for the whole process, so everything is in one test.
+//! Uses a private window station's clipboard; it is process-wide, so everything is in one test.
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -1,7 +1,4 @@
-# Installs Plop without a window, starts and stops it, uninstalls it, and checks that nothing is
-# left. The release workflow runs it on a fresh machine. It refuses to run where Plop was ever
-# installed, since it deletes Plop's settings and data at the end.
-# Run on Windows: powershell -File scripts/try-installer.ps1 -Setup <Plop-win-Setup.exe> -Version 0.1.0
+# Deletes Plop's data, so refuses where ever installed: scripts/try-installer.ps1 -Setup <exe> -Version <v>
 param([Parameter(Mandatory)][string]$Setup, [Parameter(Mandatory)][string]$Version)
 $ErrorActionPreference = 'Stop'
 $fail = [char]0x2717; $ok = [char]0x2713

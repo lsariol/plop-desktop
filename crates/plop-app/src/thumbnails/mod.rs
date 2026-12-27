@@ -22,8 +22,7 @@ const MOST_BYTES: usize = 48 << 20;
 const HELPERS: usize = 2;
 /// A helper nobody needs ends after this, which frees its memory.
 const IDLE: Duration = Duration::from_secs(30);
-/// Sizes that are asked for, in steps: a window that's made wider doesn't need new pictures at
-/// every pixel.
+/// Requested sizes go in steps, so widening a window doesn't redo pictures at every pixel.
 const STEP: u32 = 64;
 
 /// A file as pictures are kept for it.
@@ -123,8 +122,7 @@ impl Thumbnails {
         self.wanted.clear();
     }
 
-    /// What's known of a file. The rest is asked for at the end of the round. `edge` is the longer
-    /// side of its place on the screen, in pixels.
+    /// `edge` is its longer side on screen, in pixels; what's missing is asked for at round's end.
     pub fn look(&mut self, file: &File, edge: u32) -> Option<Look> {
         let edge = edge.clamp(1, 1024).next_multiple_of(STEP);
         match self.wanted.iter_mut().find(|(known, _)| known == file) {

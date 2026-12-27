@@ -1,5 +1,4 @@
-//! Questions in front of everything else: about devices, the library, tags and the account, and
-//! ending Plop while something is arriving.
+//! Questions over everything: devices, library, tags, account, and quitting while receiving.
 
 use std::mem::discriminant;
 
@@ -161,8 +160,7 @@ impl Ask {
         self.plop.update(cx, |plop, cx| plop.ask(None, cx));
     }
 
-    /// Runs a command, then closes the question or says why it didn't work. If someone closed it
-    /// meanwhile, that's told on the page instead.
+    /// If the question was closed meanwhile, a failure is told on the page instead.
     fn run(
         &mut self,
         command: Command,
@@ -625,8 +623,7 @@ impl Ask {
 }
 
 impl Ask {
-    /// Asks what becomes of the things a phone or browser received. Older servers don't pass the
-    /// answer on, and then everything is erased.
+    /// Older servers don't pass on the answer about received things, and then all is erased.
     fn inboxes(
         removal: &Removal,
         name: &str,

@@ -1,13 +1,11 @@
-//! Where everything in the library is. Each row's height is known without drawing it, so only
-//! what's in sight has to be drawn, however much there is.
+//! Library layout: row heights are known without drawing, so only rows in sight are drawn.
 
 use std::ops::Range;
 
 use crate::library::Group;
 use crate::preferences::View;
 
-/// How wide a tile is at least, in a narrow window and in a wide one. Changing this changes how
-/// large everything in the library is.
+/// Least tile width in a narrow and a wide window; it sets the size of everything in the library.
 const LEAST_TILE: (f32, f32) = (156., 196.);
 /// The same for the gallery.
 const LEAST_PICTURE: (f32, f32) = (140., 190.);

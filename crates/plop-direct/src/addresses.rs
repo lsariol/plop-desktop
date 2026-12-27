@@ -25,8 +25,7 @@ impl Addresses {
     }
 }
 
-/// Only adapters with a gateway count. The switches of Hyper-V, WSL, Docker and virtual machines
-/// have none, and no other device is reached through them.
+/// Only adapters with a gateway: virtual switches (Hyper-V, WSL, Docker) reach no other device.
 #[cfg(windows)]
 fn adapters() -> Result<Vec<IpAddr>, Error> {
     use ipconfig::{IfType, OperStatus};
@@ -41,8 +40,7 @@ fn adapters() -> Result<Vec<IpAddr>, Error> {
     Ok(choose(leading.map(|adapter| adapter.ip_addresses())))
 }
 
-/// Counts IPv4 and IPv6 apart: Windows lists every IPv6 address of an adapter first, and there can be
-/// many.
+/// IPv4 and IPv6 are counted apart: Windows lists all IPv6 first, and there can be many.
 fn choose<'a>(adapters: impl Iterator<Item = &'a [IpAddr]>) -> Vec<IpAddr> {
     let mut chosen = Vec::new();
     let mut all = [0; 2];
@@ -125,8 +123,7 @@ impl Candidate {
     }
 }
 
-/// Only names of the local network are looked up, so nobody can make this computer ask the
-/// internet for a name of theirs.
+/// Only local names are looked up, so nobody can make this PC ask the internet for theirs.
 fn local_name(host: &str) -> Option<String> {
     let name = host.strip_suffix(".local")?;
     let plain = |c: char| c.is_ascii_alphanumeric() || c == '-';
@@ -144,8 +141,7 @@ pub(crate) fn write_candidate(address: SocketAddr, priority: u32, kind: &str) ->
     format!("candidate:{priority} 1 udp {priority} {ip} {port} typ {kind}{related}")
 }
 
-/// The earlier an address is listed, the sooner it's tried. An address seen from outside comes
-/// after every address of the computer itself.
+/// Earlier listed is tried sooner; an outside-seen address ranks after all of the PC's own.
 pub(crate) fn priority(kind: &str, place: usize) -> u32 {
     let preference = if kind == "host" { 126 } else { 100 };
     let place = u32::try_from(place).unwrap_or(u32::MAX).min(65535);
