@@ -1,5 +1,9 @@
 # cargo-deny: licenses, security advisories and dependency sources.
 
+# Only what the Windows app contains: GPUI also lists crates for Linux and macOS.
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
 [advisories]
 yanked = "deny"
 # Only direct dependencies count: unmaintained crates deeper down aren't ours to replace.
