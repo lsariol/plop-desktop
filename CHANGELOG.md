@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.5.0 (2026-12-25)
+## v0.5.0 (2026-12-27)
 
 Transfers are faster, can go straight between two devices, and can be paused, resumed and sent to
 another device. Between a PC and a phone, direct connections take a server with Plop v0.9.0.
