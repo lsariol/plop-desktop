@@ -1,11 +1,4 @@
-//! One end of a direct connection on this computer, for measuring and for trying it with a browser.
-//! It talks to whoever started it in lines of JSON: the signals, both ways, and at last a report.
-//!
-//! peer send|receive <MiB> [seed]
-//!
-//! The seed gives both devices their keys, so two processes know each other. The chunks of 4 MiB
-//! are filled with their own number. It stays at the loopback address, which Firefox doesn't use:
-//! for that one ADDRESS names one of this computer's other addresses.
+//! `peer send|receive <MiB> [seed]`: one local end, JSON lines; seed sets keys, ADDRESS the IP.
 
 use std::io::{BufRead, Write, stdin, stdout};
 use std::net::Ipv4Addr;

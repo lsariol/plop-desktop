@@ -18,8 +18,7 @@ pub fn is_bloated(private_bytes: u64, idle: bool, running: Duration) -> bool {
     idle && private_bytes > FAR_ABOVE_NORMAL && running > BETWEEN_MEMORY_RESTARTS
 }
 
-/// When Plop crashed recently, in seconds since 1970. Each Plop hands it to the one it starts, so
-/// it needs no file, which a full disk would lose.
+/// Recent crashes, in Unix seconds, passed on to the next Plop since a full disk loses a file.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Crashes(Vec<i64>);
 
@@ -54,8 +53,7 @@ impl Crashes {
     }
 }
 
-/// Whether a panic outside the main thread ends Plop all the same. Rust stops the process after
-/// one that can't unwind, and only its words tell.
+/// Whether a panic off the main thread ends Plop anyway, told only by the message's words.
 pub fn is_fatal(panic: &PanicHookInfo) -> bool {
     let words = panic.payload_as_str().unwrap_or_default();
     words.starts_with("panic in a function that cannot unwind")

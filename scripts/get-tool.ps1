@@ -1,6 +1,4 @@
-# Gets a ready-made program in the version Plop is built and checked with, and gives its folder.
-# Refuses a download whose SHA-256 isn't the one below. Keeps it in .dev/tools for the next time.
-# Run on Windows: powershell -File scripts/get-tool.ps1 inlay
+# Gets a pinned, hash-checked tool: powershell -File scripts/get-tool.ps1 inlay
 param([Parameter(Mandatory)][ValidateSet('inlay', 'cargo-about', 'cargo-deny')][string]$Name)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue' # drawing it makes Windows PowerShell download many times slower

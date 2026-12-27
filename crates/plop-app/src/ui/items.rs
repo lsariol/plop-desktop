@@ -1,5 +1,4 @@
-//! The pages with what arrived and with what was sent: a library of tiles or lines that's read as
-//! it's looked at.
+//! The received and sent pages: a library of tiles or lines, read as it's looked at.
 
 mod calendar;
 mod head;
@@ -162,8 +161,7 @@ pub struct Items {
     held: Option<(Id, f32)>,
     /// None while there's nothing to be on, or until it was read.
     current: Option<Place>,
-    /// Where the keyboard goes once that was read. While the details of something show that left
-    /// the list, what comes after it is here.
+    /// Where the keyboard goes after reading; if the detailed item left the list, what follows it.
     going: Option<usize>,
     /// The thing that shows the keyboard's place, and is in sight. Keys act only on that.
     marked: Option<Id>,
@@ -513,8 +511,7 @@ impl Items {
         }
     }
 
-    /// Follows the thing the keyboard is on after the list changed. If it left, the keyboard stays
-    /// where it was, on what moved up there.
+    /// If the keyboard's item left the list, the keyboard stays put, on what moved up there.
     fn keep_place(&mut self) {
         let Some(place) = self.current else {
             return;
@@ -734,8 +731,7 @@ impl Items {
         }
     }
 
-    /// Reads the list from one thing to another, both included, however long that part is. Without
-    /// an end, it's the list's own.
+    /// Reads the whole range, both ends included; with no end, up to the list's own.
     fn read_between(
         &self,
         first: Option<Cursor>,
@@ -787,8 +783,7 @@ impl Items {
         })
     }
 
-    /// Looks again at what changed among the things selected. What isn't in the list any more
-    /// can't stay selected without being seen.
+    /// Rechecks changed selections: nothing gone from the list may stay selected unseen.
     fn check_selection(&mut self, cx: &mut Context<Self>) {
         if self.changed.is_empty() || self.selecting.is_some() || self.checking.is_some() {
             return;
@@ -936,8 +931,7 @@ impl Items {
         cx.notify();
     }
 
-    /// Does something with the thing the keyboard is on. If that can't be seen, the key only shows
-    /// where it is.
+    /// If the keyboard's item is out of sight, the key only shows where it is.
     fn act(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let place = self.current.filter(|_| self.going.is_none());
         let Some(place) = place.filter(|place| self.marked == Some(place.thing.id)) else {

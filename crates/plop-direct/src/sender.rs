@@ -13,8 +13,7 @@ use crate::{Error, Line, OVERHEAD, Range, State, UNCONFIRMED, UNCONFIRMED_BYTES}
 /// Which chunks the destination has.
 pub(crate) type Have = Arc<Mutex<Vec<bool>>>;
 
-/// How much of the room for unconfirmed bytes a sealed chunk takes. Small ones take more than their
-/// size, so there's never room for more than 16.
+/// Room a sealed chunk takes of the unconfirmed budget; small ones count so at most 16 fit.
 pub(crate) fn room_for(sealed: usize) -> u32 {
     let piece = sealed.saturating_sub(OVERHEAD);
     let room = piece.clamp(UNCONFIRMED_BYTES / UNCONFIRMED, UNCONFIRMED_BYTES);
@@ -49,9 +48,7 @@ impl Outgoing {
         have.get(chunk as usize).copied().unwrap_or(false)
     }
 
-    /// Begins a sealed chunk, once fewer than 16, of 64 MiB together, are waiting to be confirmed. Its parts must all be
-    /// sent before the next one: a chunk left halfway ends the connection. A chunk may only be sent
-    /// again after its `got`.
+    /// Waits while 16 chunks or 64 MiB are unconfirmed; send every part or the link ends; resend after `got`.
     pub async fn begin(&mut self, chunk: u32, sealed: Bytes) -> Result<Parts<'_>, Error> {
         if self.torn {
             return Err(Error::Ended);
@@ -89,8 +86,7 @@ pub struct Parts<'a> {
 }
 
 impl Parts<'_> {
-    /// How many bytes the next part has, or nothing when the chunk is sent. Whoever limits the
-    /// speed waits for this many before sending it.
+    /// Size of the next part, None when done; a speed limiter waits for it before sending.
     pub fn next_size(&self) -> Option<usize> {
         (!self.rest.is_empty()).then(|| self.rest.len().min(self.part))
     }
@@ -187,9 +183,7 @@ impl Rules {
         }
     }
 
-    /// Since when the destination takes and confirms nothing, though it's its turn. While the app
-    /// holds back the rest of a chunk and all before it left, it's the app's. `unsent` is what
-    /// hasn't arrived yet.
+    /// Since when the destination stalled on its turn; `unsent` is what hasn't arrived yet.
     pub fn quiet_since(&mut self, now: Instant, unsent: usize) -> Option<Instant> {
         let waits = unsent > 0 || (!self.unconfirmed.is_empty() && !self.halfway);
         let moved = std::mem::take(&mut self.news) || unsent != self.unsent;

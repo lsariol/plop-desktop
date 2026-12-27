@@ -1,5 +1,4 @@
-//! Plop's protocol, version 1: identities, trust between devices, pairing, and sealed transfers.
-//! It does no input or output of its own.
+//! Plop's protocol v1: identities, trust, pairing and sealed transfers, with no I/O of its own.
 
 mod codec;
 mod content;

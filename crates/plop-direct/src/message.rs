@@ -114,8 +114,7 @@ impl Message {
         out
     }
 
-    /// Everything the destination has, in messages of at most `limit` bytes. There's always one,
-    /// since the sender waits for it.
+    /// At most `limit` bytes per message, and always at least one, since the sender waits for it.
     pub fn have(ranges: &[Range], limit: usize) -> Vec<Self> {
         if ranges.is_empty() {
             return vec![Self::Have(Vec::new())];

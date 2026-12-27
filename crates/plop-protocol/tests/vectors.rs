@@ -201,8 +201,7 @@ fn direct_connections() {
     assert_eq!(checked, Ok(()));
 }
 
-/// The base-mode vector for DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, AES-256-GCM, from the test
-/// vectors published with RFC 9180 (mode 0, KEM 0x0020, KDF 0x0001, AEAD 0x0002).
+/// RFC 9180 base mode vector: mode 0, KEM 0x0020 (X25519), KDF 0x0001, AEAD 0x0002.
 #[test]
 fn hpke_matches_rfc_9180() {
     type X25519 = X25519HkdfSha256;

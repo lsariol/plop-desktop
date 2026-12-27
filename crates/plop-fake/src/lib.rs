@@ -1,5 +1,4 @@
-//! A stand-in for Plop's server, written from the protocol. It keeps everything in memory, checks
-//! what the protocol says a server checks, and can be told to misbehave. For tests only.
+//! Test-only in-memory stand-in for Plop's server, checking the protocol and able to misbehave.
 
 mod api;
 mod error;
@@ -235,8 +234,7 @@ impl FakeServer {
         *self.fake.alter_steps.lock().unwrap() = Some(Box::new(alter));
     }
 
-    /// Makes the server's clock differ from this PC's by so many seconds. Without, its answers have
-    /// no date that can be read.
+    /// Seconds the server's clock runs ahead; with None, answers have no readable date.
     pub fn set_clock(&self, ahead: Option<i64>) {
         *self.fake.clock.lock().unwrap() = ahead;
     }

@@ -23,8 +23,7 @@ use crate::thumbnails::helper::ending;
 pub const MOST_PICTURES: usize = 4;
 /// Lines and characters of a message that can fit on a tile.
 const WORDS: (usize, usize) = (9, 260);
-/// Characters of a message that's still on its way in which links are looked for. It can be long,
-/// and this happens each time it's drawn.
+/// Only this many characters of an unsent message are searched for links, as each draw does it.
 const LINKS_WITHIN: usize = 4000;
 /// A message up to this long is written large.
 const FEW_WORDS: usize = 48;
@@ -383,8 +382,7 @@ pub fn files_title(item: &Item) -> String {
     }
 }
 
-/// Splits a name so that its ending stays in sight when the rest has no room: an ending is what
-/// tells a photo from a program. With several files, it's how many more there are.
+/// Splits off what must stay visible: a name's ending, or how many more files there are.
 pub fn split_ending(name: &str) -> (&str, &str) {
     let first = name.strip_suffix(" more").and_then(|name| {
         let (first, more) = name.rsplit_once(" and ")?;

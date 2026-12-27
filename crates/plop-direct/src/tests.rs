@@ -736,8 +736,7 @@ async fn the_address_a_stun_server_sees_is_told() {
     }
 }
 
-/// The destination's addresses can overtake its answer. Here they're the only way: the destination
-/// isn't told the sender's, as when a firewall keeps out whoever the PC didn't write to first.
+/// Destination addresses may overtake its answer, and are the only path here, as with a firewall.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_address_may_come_before_the_answer() {
     let pair = Pair::new();

@@ -20,8 +20,7 @@ const PREVIEW: usize = 200;
 /// Names come from other devices and may be long. Windows refuses notifications that are too big.
 const LONGEST_TITLE: usize = 120;
 const LONGEST_BODY: usize = 500;
-/// Windows shows about four lines of 50 characters. A link is offered only if it's surely seen
-/// whole, so it has to end within these lines of this many characters.
+/// Lines and characters surely seen of a Windows notification; links must end within them.
 const SEEN: (usize, usize) = (4, 40);
 
 // Groups of notifications that are withdrawn together.
@@ -595,8 +594,7 @@ mod tests {
 
     #[test]
     fn even_the_biggest_notification_is_far_below_what_windows_takes() {
-        // A name can be about this long before the server refuses it, and each `"` needs six
-        // characters.
+        // The server takes a name about this long, and each `"` needs six characters.
         for filler in ["\"", "\u{1F986}", "W"] {
             let endless = filler.repeat(5_000);
             let mut transfer = arrived(1, Some(&endless), &["a", "b", "c"]);

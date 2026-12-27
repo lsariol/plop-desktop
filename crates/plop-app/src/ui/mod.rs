@@ -248,8 +248,7 @@ impl Shell {
         drop_area("window", content, add, cx).into_any_element()
     }
 
-    /// Closes what's open on the page. If nothing is, goes to the top of it. What was written
-    /// stays, and the keyboard is still at the page's name for the next time.
+    /// Closes what's open, else goes to the top; written text stays and focus returns to the name.
     fn lead_back(&mut self, cx: &mut Context<Self>) {
         let page = self.plop.read(cx).page;
         let has_closed = match page {

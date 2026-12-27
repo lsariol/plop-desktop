@@ -32,8 +32,7 @@ impl Fixed<16> {
         Self(crate::random())
     }
 
-    /// The part of a device's ID that people see, such as `1D73 1D05`. It tells devices with the
-    /// same name apart, and proves nothing.
+    /// Short ID shown to people, like `1D73 1D05`; tells same names apart but proves nothing.
     pub fn short(&self) -> String {
         let [a, b, c, d, ..] = self.0;
         format!("{a:02X}{b:02X} {c:02X}{d:02X}")

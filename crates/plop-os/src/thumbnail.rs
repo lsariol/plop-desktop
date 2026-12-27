@@ -1,5 +1,4 @@
-//! Small pictures of files, as File Explorer shows them. Windows and other programs make them from
-//! the file's content, so a broken file can hang or crash the process that asks: use one for it.
+//! Explorer-like thumbnails; a broken file can hang or crash the caller, so use a separate process.
 
 use std::io;
 use std::marker::PhantomData;
@@ -26,8 +25,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{HSTRING, implement};
 
-/// A picture, from the top left: four bytes for each pixel, which are blue, green, red and how
-/// opaque it is.
+/// A picture from the top left, four bytes per pixel: blue, green, red and opacity.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bitmap {
     pub width: u32,
@@ -50,9 +48,7 @@ impl Explorer {
         })
     }
 
-    /// What a file looks like, with neither side longer than `most` where Windows can choose.
-    /// `NotFound` when the file isn't there, `Unsupported` when it has no picture of its own.
-    /// A file that is only in the cloud isn't downloaded: it has a picture if Windows kept one.
+    /// `NotFound`, or `Unsupported` if no picture; never downloads cloud files; `most` is a hint.
     pub fn thumbnail(&self, path: &Path, most: u32) -> io::Result<Bitmap> {
         // Windows doesn't take a path with a "/" in it.
         let path = HSTRING::from(absolute(path)?.as_os_str());
@@ -73,8 +69,7 @@ impl Explorer {
         image(&file, most, how).map_err(|_| io::ErrorKind::Unsupported.into())
     }
 
-    /// The icon Windows gives all files with this ending. No file is looked at, so it can't pass
-    /// itself off as something else, and it needn't be there.
+    /// Windows' icon for an ending: reads no file, so none can pose as another, and needs none.
     pub fn icon(&self, ending: &str, size: u32) -> io::Result<Bitmap> {
         let plain = ending.chars().filter(|c| c.is_alphanumeric());
         let name = HSTRING::from(format!(r"C:\file.{}", plain.collect::<String>()));
@@ -180,8 +175,7 @@ fn read(bitmap: HBITMAP) -> io::Result<Bitmap> {
     })
 }
 
-/// Windows darkens the colors of see-through pixels, and leaves the fourth byte empty in pictures
-/// without any.
+/// Windows darkens see-through colors, and leaves the fourth byte empty in opaque pictures.
 fn make_straight(pixels: &mut [u8]) {
     let (pixels, _) = pixels.as_chunks_mut::<4>();
     let has_none = pixels.iter().all(|pixel| pixel[3] == 0);

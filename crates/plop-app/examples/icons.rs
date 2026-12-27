@@ -1,5 +1,4 @@
-//! Makes the icon files in `assets/app` from the drawings in `assets/icon`:
-//! cargo run -p plop-app --example icons
+//! Makes `assets/app` icons from `assets/icon`: cargo run -p plop-app --example icons
 
 #[path = "../src/palette.rs"]
 #[allow(dead_code)]

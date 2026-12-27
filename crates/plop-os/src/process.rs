@@ -27,9 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::HSTRING;
 
-/// Keeps other programs' window hooks out of this process. Some overlays, such as a sound
-/// driver's, hold on to the graphics card and make every opened window leak about 40 MB.
-/// It must run before anything draws.
+/// Blocks window hooks (overlays leaked ~40 MB per window); must run before anything draws.
 pub fn keep_overlays_out() -> io::Result<()> {
     // `DisableExtensionPoints`, the policy's first bit.
     let flags = 1u32;
@@ -74,8 +72,7 @@ pub fn idle_time() -> Duration {
     Duration::from_millis(now.wrapping_sub(last.dwTime).into())
 }
 
-/// Says something in a plain window of Windows' own, for when Plop can't draw one. It waits
-/// until the person has closed it.
+/// A plain Windows message box for when Plop can't draw; waits until it's closed.
 pub fn tell_plainly(title: &str, words: &str) {
     // SAFETY: both texts end in a zero.
     unsafe {
@@ -119,8 +116,7 @@ impl Leash {
 
 static ON_CRASH: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
-/// Runs `then` when the process crashes outside Rust's own checks, such as in a graphics driver.
-/// The process ends right after, without a message from Windows.
+/// Runs `then` on a native crash, such as in a graphics driver; the process then ends silently.
 pub fn on_crash(then: impl Fn() + Send + Sync + 'static) {
     if ON_CRASH.set(Box::new(then)).is_ok() {
         // SAFETY: `crashed` has the signature Windows expects and stays for as long as the process.

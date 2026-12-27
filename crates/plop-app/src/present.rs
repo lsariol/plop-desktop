@@ -201,8 +201,7 @@ fn can_send_again(transfer: &Transfer, snapshot: &Snapshot, pasted: Pasted<'_>) 
         && files.all(|path| path.is_some_and(is_there))
 }
 
-/// Where something that's on its way could go instead. If it's about to go elsewhere, it can
-/// also stay with the first device.
+/// Where something on its way could go instead, including staying if it is about to move.
 pub fn other_devices<'a>(
     transfer: &Transfer,
     snapshot: &'a Snapshot,
@@ -235,9 +234,7 @@ fn why_not_pause(transfer: &Transfer) -> Option<&'static str> {
     stands_still.then_some("It stands still already.")
 }
 
-/// What can be done while it's on its way, in an order that never changes: what may come and go
-/// is last, so no button appears where another one just was. Least of all `stop`, which throws
-/// away what has moved.
+/// Fixed order, so no button appears where another was, least of all `stop`, which discards data.
 fn way_offers(transfer: &Transfer, stop: Offer) -> Vec<Offer> {
     let pausing = match is_paused(transfer) {
         true => Offer::Resume,
@@ -764,8 +761,7 @@ pub fn comparison_end_words(end: ComparisonEnd, name: &str) -> String {
     }
 }
 
-/// A problem in words for people. The engine's own message starts with where it comes from, which
-/// is for the log.
+/// The engine's message starts with its origin, which is for the log and not for people.
 pub fn problem_words(problem: &Problem) -> String {
     let code = match &problem.kind {
         ProblemKind::Offline => {

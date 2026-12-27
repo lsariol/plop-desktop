@@ -1,5 +1,4 @@
-//! Runs one connection in a task of its own: its sockets, its timers and the WebRTC peer, which
-//! does no input or output itself.
+//! One connection in its own task: sockets, timers and the WebRTC peer, which does no I/O.
 
 use std::collections::HashSet;
 use std::future::poll_fn;
@@ -321,8 +320,7 @@ impl Start {
         let Settings { config, times } = settings;
         let sockets = bind(&config.addresses.list()?)?;
         let ms = Duration::from_millis;
-        // The peer's own search for `.local` names would open port 5353, which makes Windows ask
-        // the person about its firewall. Windows itself looks them up instead.
+        // The peer's own `.local` lookup opens port 5353 (firewall prompt), so Windows does it.
         let settings = SettingEngineBuilder::default()
             .with_multicast_dns_mode(MulticastDnsMode::Disabled)
             .with_include_loopback_candidate(true)
@@ -342,8 +340,7 @@ impl Start {
     }
 }
 
-/// A socket for each address that lets itself be used, on a port of the system's choice: a fixed
-/// one would make Windows ask the person about its firewall.
+/// The system picks each port: a fixed one would make Windows show a firewall prompt.
 fn bind(addresses: &[IpAddr]) -> Result<Vec<(SocketAddr, UdpSocket)>, Error> {
     let open = |ip: &IpAddr| {
         let socket = StdSocket::bind((*ip, 0))?;
@@ -707,8 +704,7 @@ impl Driver {
         Ok(())
     }
 
-    /// Takes the messages that arrived, as long as there's a place for them. What isn't taken keeps
-    /// the sender waiting. Says whether there was no place.
+    /// What isn't taken holds back the sender; true if there was no place for a message.
     fn take_messages(&mut self) -> Result<bool, Error> {
         loop {
             let place = match &self.side {
@@ -963,8 +959,7 @@ async fn send(
     }
 }
 
-/// Whether a socket that fails this way is of no more use: it's closed or unbound, or its address or
-/// network is gone. Anything else is about one packet, and a stranger can cause it.
+/// Final only if the socket is closed, unbound or cut off; a stranger can cause other errors.
 fn is_final(error: &std::io::Error) -> bool {
     #[cfg(windows)]
     const FINAL: [i32; 5] = [10022, 10038, 10049, 10050, 10058];

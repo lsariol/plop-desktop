@@ -101,8 +101,7 @@ impl Outbox {
         }
     }
 
-    /// Drafts go with the account: when the person or another device ended the sign-in, or when
-    /// another account signs in. Answers whether some went.
+    /// Drops drafts if the sign-in was ended or another account signs in; true if any were dropped.
     fn follow(&mut self, account: &Account) -> bool {
         let goes = match account {
             Account::Ready(signed_in) => {
@@ -134,8 +133,7 @@ impl Outbox {
         !self.is_unsaved
     }
 
-    /// The files a pasted picture could still be needed as: written but not sent, on their way, or
-    /// not delivered, since those can be sent again for a while.
+    /// Files of pasted pictures still needed: unsent, on their way, or failed and resendable.
     fn needed(&self, snapshot: &Snapshot, now: i64) -> HashSet<PathBuf> {
         let composing = [&self.page, &self.quick];
         let written = composing
@@ -231,8 +229,7 @@ pub fn obstacle(draft: &Draft, snapshot: &Snapshot) -> Option<String> {
     None
 }
 
-/// What will happen because of its size, or because a device or this PC is offline. None when it goes
-/// out at once, or not at all.
+/// Why sending will take a while (size or offline); None if it goes out at once or not at all.
 pub fn delay(draft: &Draft, destination: &Device, snapshot: &Snapshot) -> Option<String> {
     if snapshot.sending.needs_online {
         return None;

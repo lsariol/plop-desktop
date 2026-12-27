@@ -105,8 +105,7 @@ fn unzstd(data: &[u8], size: u64) -> Result<Vec<u8>> {
     finish(piece, size, decoder.finish())
 }
 
-/// Reads to the end of the data, or to one byte past `size`: enough to know it's too long. The
-/// size is only what the sender says, so the memory taken follows what's really there.
+/// Reads at most `size` + 1 bytes; `size` is only claimed, so memory follows the real data.
 fn read_up_to(reader: &mut impl Read, size: u64, compressed: usize) -> io::Result<Vec<u8>> {
     let most = usize::try_from(size + 1).unwrap_or(usize::MAX);
     let mut piece = Vec::new();

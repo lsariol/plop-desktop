@@ -1,5 +1,4 @@
-//! What the engine's pages brought so far. How many things each day has is known from the start, so
-//! everything has its place at once, and only the parts that are looked at are read.
+//! What the engine's pages brought: day counts are known up front, and only seen parts are read.
 
 use std::collections::HashSet;
 use std::ops::Range;

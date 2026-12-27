@@ -1,5 +1,4 @@
-//! Plop updating itself with Velopack: downloaded in the background, installed when it's in
-//! nobody's way.
+//! Velopack self-updates: downloaded in the background, installed when in nobody's way.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -46,8 +45,7 @@ impl Ready {
         }
     }
 
-    /// Ends this process, installs the update and starts the new version. It returns only if
-    /// that didn't work.
+    /// Ends this process to install and restart; returns only if that failed.
     pub fn install(&self, arguments: &[&str]) -> String {
         let Some(package) = &self.package else {
             return "Updates: this is a demo, so there's nothing to install.".to_owned();
@@ -111,8 +109,7 @@ pub fn is_good_moment(transferring: bool, window_open: bool, unused: Duration) -
     !transferring && !window_open && unused >= UNUSED
 }
 
-/// Where updates come from. An installed copy takes them from Plop's own address only: whoever
-/// can set a variable must not choose what gets installed.
+/// Installed copies use only Plop's address: setting a variable must not choose what is installed.
 fn feed(is_dev: bool, other: Option<String>) -> String {
     other
         .filter(|address| is_dev && !address.trim().is_empty())

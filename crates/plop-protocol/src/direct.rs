@@ -2,8 +2,7 @@ use crate::device::verify;
 use crate::encoding::tuple;
 use crate::{Error, Id, Identity, PublicKey, Result, Signature, device_id, sha256};
 
-/// One attempt at a direct connection between the ends of a transfer. The signatures on its
-/// session descriptions hold only for it.
+/// One direct connection attempt; the signatures on its session descriptions hold only for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Attempt {
     pub account: Id,
@@ -65,8 +64,7 @@ pub fn sign_answer(
     destination.sign(&attempt.answer(offer_sdp, sdp))
 }
 
-/// Checks that an answer comes from the attempt's destination, and answers this very offer.
-/// Nothing in it may be used before this.
+/// Checks the answer is the destination's, to this offer; use nothing in it before this.
 pub fn verify_answer(
     attempt: &Attempt,
     destination: &PublicKey,

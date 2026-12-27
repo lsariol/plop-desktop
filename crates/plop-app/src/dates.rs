@@ -1,5 +1,4 @@
-//! How dates and times are written: in English, but with the clock, the order of day and month and
-//! the first day of the week that Windows is set to.
+//! Dates and times in English, with Windows' clock, day and month order, and first weekday.
 
 use std::cell::RefCell;
 

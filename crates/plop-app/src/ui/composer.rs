@@ -252,8 +252,7 @@ impl Composer {
         reach(("file", n), row).into_any_element()
     }
 
-    /// The files, how much they are together, and the buttons for more or none. The list scrolls
-    /// when it's taller than `room`.
+    /// The files, their total and buttons for more or none; the list scrolls past `room`.
     fn files(&self, room: Option<Pixels>, cx: &mut Context<Self>) -> Div {
         let composing = self.plop.read(cx).outbox.at(self.place);
         let files = composing.draft.files.clone();
@@ -564,8 +563,7 @@ pub fn drop_area(
         .size_full()
         .child(content.into_any_element())
         .child(cover)
-        // After typing, GPUI takes no drop until the mouse moves, which it doesn't see while
-        // another program drags.
+        // After typing, GPUI takes no drop until the mouse moves, unseen while another app drags.
         .on_drag_move(|e: &DragMoveEvent<ExternalPaths>, window, cx| {
             if window.last_input_was_keyboard() {
                 let moved = e.event.clone();

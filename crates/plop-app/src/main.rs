@@ -123,8 +123,7 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Velopack starts Plop with special arguments while it installs, updates and uninstalls. Then
-/// this doesn't return.
+/// Velopack starts Plop with install, update and uninstall arguments; then this doesn't return.
 fn install_hooks(profile: &Profile) {
     // A second start must not install an update over a Plop that's receiving something.
     let running = plop_os::instance::is_running(profile.instance);
@@ -168,8 +167,7 @@ fn start_log(profile: &Profile) {
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "Plop starts");
 }
 
-/// A crash on GPUI's thread or in a driver ends Plop, and nothing would arrive any more. The
-/// engine's own threads survive their panics.
+/// Restarts after GPUI-thread or driver crashes; engine threads survive their own panics.
 fn restart_after_crashes(earlier: Crashes) {
     let start_over = move || {
         match earlier.after_another(jiff::Timestamp::now()) {

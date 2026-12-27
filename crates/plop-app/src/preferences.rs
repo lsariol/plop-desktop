@@ -48,8 +48,7 @@ pub struct Preferences {
     pub shows_transfer: bool,
 }
 
-/// The first of these that's free opens Quick Send until the person chooses another. Ctrl+Alt+P
-/// types a character on some keyboards, and the last one does on none.
+/// First free one is the default: Ctrl+Alt+P types a character on some keyboards, the last never.
 pub const SHORTCUTS: [&str; 3] = ["Ctrl+Alt+P", "Ctrl+Alt+Shift+P", "Ctrl+Alt+F9"];
 
 impl Default for Preferences {
@@ -167,8 +166,7 @@ pub fn is_missed_elsewhere(shortcut: &str) -> bool {
     keys.len() < 3 && number.is_some_and(|number| number < 12)
 }
 
-/// Why received files can't go to a folder, if they can't: an update or an uninstall empties
-/// Plop's own ones.
+/// Refuses Plop's own folders, which an update or an uninstall empties.
 pub fn folder_problem(folder: &Path, own: &[PathBuf]) -> Option<&'static str> {
     let lower = |path: &Path| PathBuf::from(path.to_string_lossy().to_lowercase());
     let folder = lower(folder);

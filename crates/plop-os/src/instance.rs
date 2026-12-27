@@ -48,8 +48,7 @@ fn pipe(name: &str) -> String {
     format!(r"\\.\pipe\{name}-{session}")
 }
 
-/// Becomes the only instance, or answers none if another one runs. A Plop that restarts waits
-/// this long for the old one to be gone.
+/// None if another instance still runs after `wait`, which gives a restarting Plop time to exit.
 pub fn claim(name: &str, wait: Duration) -> Option<Instance> {
     let until = Instant::now() + wait;
     loop {
@@ -113,8 +112,7 @@ fn answer_forever(mut pipe: File, answer: impl Fn(&str) -> String) {
             ConnectNamedPipe(handle, None).is_ok() || GetLastError() == ERROR_PIPE_CONNECTED
         };
         if !connected {
-            // Most likely the other side is gone already. Freeing the pipe lets the next one in.
-            // SAFETY: as above.
+            // SAFETY: as above. The other side is likely gone; freeing the pipe lets the next in.
             if unsafe { DisconnectNamedPipe(handle) }.is_err() {
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -134,8 +132,7 @@ fn answer_forever(mut pipe: File, answer: impl Fn(&str) -> String) {
     }
 }
 
-/// Sends the running instance one line and returns its answer. It also passes on the right to
-/// bring a window to the front, which Windows gives to the program a person just started.
+/// Returns the reply and passes on the right to take the foreground, which the sender holds.
 pub fn send(name: &str, line: &str) -> io::Result<String> {
     let path = pipe(name);
     let until = Instant::now() + PATIENCE;

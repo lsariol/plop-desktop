@@ -1,7 +1,4 @@
-// Tries the crate against real browsers in a container, in both directions:
-//   node crates/plop-direct/tests/browser/run.mjs <folder with playwright's node_modules> [MiB]
-// Needs Docker, and `cargo build --release -p plop-direct --example peer` before it. The crate uses
-// the loopback address only.
+// Needs Docker, release `peer`: node crates/plop-direct/tests/browser/run.mjs <playwright> [MiB]
 import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";

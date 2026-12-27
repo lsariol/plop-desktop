@@ -1,6 +1,4 @@
-//! The process that makes the pictures: `plop --thumbnails`. A broken file can hang or crash
-//! whatever looks inside it, so that's never Plop itself. Each line on its input asks for a
-//! picture, and each answer is a line about the picture and then its pixels.
+//! `plop --thumbnails`: a separate process, since a broken file can hang or crash what reads it.
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt as _;
@@ -24,8 +22,7 @@ const PATIENCE: Duration = Duration::from_secs(8);
 /// No picture that was asked for has a longer side.
 const LONGEST: u32 = 4096;
 
-/// Files that only point to something else. Looking inside one could reach out to a server that
-/// whoever made it chose.
+/// Files pointing elsewhere: opening one could contact a server chosen by whoever made it.
 const POINTERS: [&str; 13] = [
     "appref-ms",
     "deskthemepack",

@@ -1,5 +1,4 @@
-//! Removing a device. It may have approved others, which would be lost with it, so the person
-//! decides about each of them first.
+//! Removing a device would lose those it approved, so the person decides about each one first.
 
 use plop_core::{Command, Id, LostDevice};
 

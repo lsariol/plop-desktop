@@ -73,8 +73,7 @@ fn route_words(transfer: &Transfer, route: TransferRoute) -> String {
     }
 }
 
-/// What someone can look up about how a transfer goes or went: names and what they are. The same
-/// ones all the while it's on its way. Empty where nothing is known, as for a message.
+/// Names and values to look up about a transfer, the same while on its way; empty for a message.
 pub fn facts(transfer: &Transfer) -> Vec<(&'static str, String)> {
     let known = |words: Option<String>| words.unwrap_or_else(|| UNKNOWN.to_owned());
     let saved = match transfer.saved_bytes {

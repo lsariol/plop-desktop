@@ -1,5 +1,4 @@
-//! What the person has written but not sent: one draft for the Send page and one for Quick Send.
-//! They belong to an account and survive restarts.
+//! Unsent drafts, one for the Send page and one for Quick Send, per account and kept on restart.
 
 use std::collections::HashSet;
 use std::io::{self, ErrorKind, Write as _};

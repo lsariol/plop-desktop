@@ -522,9 +522,7 @@ fn the_send_button_is_always_in_sight(cx: &mut TestAppContext) {
     }
 }
 
-/// Writes every scene in every theme to `.dev/shots`. Its windows are never shown:
-/// cargo test -p plop-app pictures -- --ignored
-/// With PLOP_PICTURES=library, only those with that in their name.
+/// Shots in `.dev/shots`: cargo test -p plop-app pictures -- --ignored (PLOP_PICTURES filters)
 #[test]
 #[ignore = "makes pictures to look at"]
 fn pictures() {
@@ -735,8 +733,7 @@ const LIBRARY: [InLibrary; 68] = [
     ("redirect-again", (900., 660.), "", "ask-redirect-again"),
 ];
 
-/// The same with the text enlarged in Windows: the scene, the window's size, the keys, how much
-/// and the picture's name.
+/// Enlarged Windows text: scene, window size, keys, enlargement and picture name.
 type Enlarged = (&'static str, (f32, f32), &'static str, f32, &'static str);
 
 const ENLARGED: [Enlarged; 14] = [

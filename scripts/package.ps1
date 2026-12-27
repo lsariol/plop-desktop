@@ -1,9 +1,4 @@
-# Builds Plop's Windows installer and update files with Inlay and Velopack.
-# Run on Windows: powershell -File scripts/package.ps1 [-Version 0.1.0] [-Out <dir>] [-NoBuild]
-# Needs vpk and Visual Studio's C++ tools; the messages below say how to install each. Inlay and
-# cargo-about are downloaded by scripts/get-tool.ps1. Writes
-# Plop-win-Setup.exe, a portable zip and the update feed to -Out, .dev/releases by default.
-# Packaging several versions into the same folder gives a feed that updates from one to the next.
+# Builds installer and updates: powershell -File scripts/package.ps1 [-Version 0.1.0] [-Out dir] [-NoBuild]
 param([string]$Version = "", [string]$Out = "", [switch]$NoBuild)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)
@@ -35,8 +30,7 @@ if (-not $NoBuild) {
     if ($LASTEXITCODE -ne 0) { Stop-Packaging "Build failed. Fix the errors above and package again." }
 }
 
-# A DLL that Windows doesn't bring, such as Visual C++'s runtime, may be missing on another PC, and
-# then Plop wouldn't start there.
+# A DLL Windows doesn't bring, such as Visual C++'s runtime, could keep Plop from starting.
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (Test-Path $vswhere) {
     # -all also finds an installation that its setup calls incomplete.

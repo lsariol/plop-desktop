@@ -51,8 +51,7 @@ impl Plop {
         }
     }
 
-    /// Tells the pages that the library changed. The tags are read first, since they're shown on
-    /// everything.
+    /// Tags are read first, since they're shown on everything.
     pub(crate) fn spread(&mut self, news: News, cx: &mut Context<Self>) {
         if matches!(news, News::Library(_)) {
             cx.emit(news);
