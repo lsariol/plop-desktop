@@ -28,7 +28,8 @@ phone.
 - **Default destinations:** a PC can send to a device of your choice unless you pick another one, and
   so can the whole account, if the server supports it.
 - **Direct connections:** large files go straight between two devices that are online and can reach
-  each other, and through the server otherwise. Settings turns this off.
+  each other, and through the server otherwise. To find the way, Plop asks Cloudflare's public STUN
+  server for this PC's internet address and tells it to the other device. Settings turns this off.
 - **Control:** a transfer can be paused, resumed, or sent to another device as long as nobody has
   received it. It shows its speed, the time left and each file's progress. Settings can limit the
   speed of uploads and downloads.
