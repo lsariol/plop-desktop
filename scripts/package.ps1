@@ -1,4 +1,4 @@
-# Builds installer and updates: powershell -File scripts/package.ps1 [-Version 0.1.0] [-Out dir]
+# Builds installer and updates: powershell -File scripts/package.ps1 [-Version 0.1.0] [-Out dir] [-NoBuild]
 param([string]$Version = "", [string]$Out = "", [switch]$NoBuild)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot)

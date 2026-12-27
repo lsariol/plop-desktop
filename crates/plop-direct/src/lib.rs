@@ -186,7 +186,7 @@ pub fn check_offer(attempt: &Attempt, sender: &PublicKey, offer: &Signal) -> Res
     driver::check_offer(attempt, sender, offer).map(|_| ())
 }
 
-/// Reveals our addresses: verify transfer and sender first; `first_use` bars replays; end old ones.
+/// Tells the sender our addresses, so check the transfer and its sender first; `first_use` must outlive a restart.
 pub fn answer(
     config: &Config,
     attempt: Attempt,
