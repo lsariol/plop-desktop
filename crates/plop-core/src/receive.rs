@@ -16,7 +16,6 @@ use tokio::task::spawn_blocking;
 use crate::account::Session;
 use crate::api::{Chunk, Code, ServerState, TransferRecord};
 use crate::chunks::{ChunkSet, to_ranges};
-use crate::devices;
 use crate::engine::{Backoff, Core};
 use crate::error::{Error, Result};
 use crate::partial::{
@@ -30,6 +29,7 @@ use crate::store::{Ended, NewTransfer, StoredTransfer, Unreadable};
 use crate::tags;
 use crate::transfers::{Hint, Stop};
 use crate::view::{Notice, Stage, Transfer, TransferState, Trouble};
+use crate::{devices, library};
 use ways::Landing;
 
 /// Received pieces are flushed to disk and reported after this much, or this long.
@@ -293,6 +293,16 @@ async fn ended_there(
     known: &StoredTransfer,
     record: &TransferRecord,
 ) -> Result<(), Stop> {
+    // Its sender starts it over, or says there that it didn't go. Here nothing ever came of it.
+    if record.expired_unfinished() && !known.paused && core.store.pieces(&known.view.id)?.is_empty()
+    {
+        clean_up(core, &known.ended()).await?;
+        core.store
+            .finish(&known.view.id, TransferState::Expired, None)?;
+        core.store.settle(&known.view.id)?;
+        library::tell_gone(core, core.store.forget(&[known.view.id])?);
+        return Ok(());
+    }
     let (state, reason) = match record.state {
         ServerState::Canceled => (TransferState::Canceled, None),
         ServerState::Expired => (TransferState::Expired, None),

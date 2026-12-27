@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use common::{CHUNK, Desk, Phone, noise, until};
-use plop_core::{Command, Direction, Notice, TransferState, Trouble};
+use plop_core::{Command, Direction, Notice, Query, TransferState, Trouble};
 use plop_fake::{FakeServer, Policy, Verdict};
 use plop_protocol::{FileEntry, Manifest, Statement, StatementKind, Trailer, sha256};
 use serde_json::json;
@@ -739,6 +739,39 @@ async fn a_transfer_the_sender_cancels_leaves_nothing() {
         .await;
     server.end_transfer(&parcel.id, "canceled", None);
     desk.until_state(&parcel.id, TransferState::Canceled).await;
+    assert!(desk.has_no_leftovers());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_ran_out_of_time_is_only_told_if_some_of_it_came() {
+    let (server, mut desk) = start().await;
+    let phone = Phone::new(&server, &mut desk).await;
+    let content = noise(3 * CHUNK as usize, 13);
+    let [nothing, some] = [(); 2].map(|()| phone.pack(&desk, None, &[("a.bin", &content)]));
+    phone.create(&nothing);
+    phone.create(&some);
+    phone.upload(&some, [0]);
+    desk.until_transfer(&nothing.id, "the offer", |_| true)
+        .await;
+    desk.until_transfer(&some.id, "one chunk", |t| t.done_bytes == CHUNK)
+        .await;
+    server.end_transfer(&nothing.id, "expired", None);
+    desk.until("only the other one", |s| {
+        s.transfers.iter().all(|t| t.id == some.id)
+    })
+    .await;
+    server.end_transfer(&some.id, "expired", None);
+    desk.until_state(&some.id, TransferState::Expired).await;
+    let told = Notice::Failed { transfer: some.id };
+    desk.until_notice("the other one", |n| *n == told).await;
+    let is_quiet = |n: &Notice| {
+        *n != Notice::Failed {
+            transfer: nothing.id,
+        }
+    };
+    assert!(desk.notices.iter().all(is_quiet));
+    let left = desk.engine().library_count(Query::default()).await;
+    assert_eq!(left.unwrap(), 1);
     assert!(desk.has_no_leftovers());
 }
 
