@@ -28,8 +28,7 @@ pub(crate) fn safe_name(name: &str) -> String {
     }
 }
 
-/// Characters Windows refuses, and those that make a name look like another one, such as the
-/// right-to-left override that shows "exe.jpg" for a program.
+/// What Windows refuses, or what disguises a name, such as the right-to-left override.
 fn is_forbidden(c: char) -> bool {
     c.is_control()
         || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')

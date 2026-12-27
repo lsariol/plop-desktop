@@ -25,8 +25,7 @@ const MOST_WORDS: usize = 12;
 const LONGEST_WORD: usize = 64;
 /// How many formats are offered to filter by.
 const MOST_FORMATS: i64 = 200;
-/// How many items are changed in one step, and what others get in between for their turn at the
-/// database. Taking an item's words out of the index takes some milliseconds.
+/// Items changed per step, so others get the database; unindexing takes milliseconds.
 const MARKED_AT_ONCE: usize = 500;
 const FORGOTTEN_AT_ONCE: usize = 20;
 const TURN: Duration = Duration::from_millis(1);
@@ -38,8 +37,7 @@ const IS_ITEM: &str = "t.finished_at IS NOT NULL AND NOT t.damaged";
 /// Every filter is in this index, so looking through it never reads the messages.
 const LIBRARY: &str = "FROM transfers t INDEXED BY transfers_library WHERE";
 
-/// What it takes to answer the server for a transfer that's over. Nothing else is kept of one that
-/// was forgotten.
+/// All that's kept of a forgotten transfer, to answer the server.
 #[derive(Clone, Debug)]
 pub(crate) struct Ended {
     pub id: Id,
@@ -176,8 +174,7 @@ fn tags_named(list: &List, named: impl Fn(&str) -> bool) -> Vec<Id> {
     all.map(|(id, _)| *id).collect()
 }
 
-/// The words of a search, cut at everything that separates words in a text. What has neither
-/// letters nor digits is left out: the index doesn't have it.
+/// Splits as the index does, leaving out what has no letters or digits.
 fn words(typed: &str) -> Vec<String> {
     let separates = |c: char| {
         c.is_whitespace()
@@ -381,8 +378,7 @@ impl Store {
         Ok(changed)
     }
 
-    /// Says where one of an item's files is now, and that it's called that. False if there's no
-    /// such file.
+    /// Records a file's new path and name; false if there's no such file.
     pub fn locate(&self, item: &Id, position: u32, path: &Path, name: &str) -> Result<bool> {
         let mut db = self.db();
         let change = db.transaction()?;
@@ -407,8 +403,7 @@ impl Store {
 
     // Forgetting
 
-    /// Removes the records of finished transfers, keeping only what's needed to never receive them
-    /// again. Returns those it removed.
+    /// Keeps only what stops them being received again; returns those removed.
     pub fn forget(&self, items: &[Id]) -> Result<Vec<Id>> {
         self.forget_if_before(items, None)
     }
@@ -460,8 +455,7 @@ impl Store {
         Ok(gone)
     }
 
-    /// Clears what was forgotten out of the files beside the database. False if another program is in
-    /// the way just now.
+    /// Scrubs forgotten data from the database's side files; false if another program blocks it.
     pub fn clear_traces(&self) -> Result<bool> {
         let mut copies = Ok(());
         if let Some(file) = &self.file
@@ -519,8 +513,7 @@ impl Store {
         Ok(found)
     }
 
-    /// Finished items from before a moment that nobody marked as a favorite. One the server still
-    /// has to hear about waits.
+    /// Finished, non-favorite items from before `moment`, except those the server must still hear.
     pub fn items_before(&self, moment: i64) -> Result<Vec<Id>> {
         let db = self.db();
         let mut query = db.prepare_cached(
@@ -716,8 +709,7 @@ pub(super) fn work_out_kinds(db: &Connection, id: &Id) -> Result<()> {
     Ok(())
 }
 
-/// Brings what an earlier version recorded up to this one: kinds, formats, tags by ID, and the
-/// words to search. What can't be read is marked and otherwise left as it is.
+/// Upgrades older records; what can't be read is marked and otherwise left as is.
 pub(super) fn upgrade(db: &Connection) -> Result<()> {
     mark_damaged(db)?;
     db.execute_batch(

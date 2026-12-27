@@ -192,8 +192,7 @@ pub(crate) fn is_compressed(name: &str) -> bool {
     format(name).is_some_and(|format| COMPRESSED.contains(&&*format))
 }
 
-/// What Windows takes for a name's extension, in lower case. Dots and spaces at the end don't
-/// count, as for Windows, so they can't hide one.
+/// Lower case; trailing dots and spaces don't count in Windows, so they can't hide one.
 pub(crate) fn format(name: &str) -> Option<String> {
     let name = name.rsplit(['/', '\\']).next().unwrap_or_default();
     let (stem, extension) = name.trim_end_matches(['.', ' ']).rsplit_once('.')?;
@@ -241,8 +240,7 @@ fn of_media_type(media_type: &str) -> Kind {
     }
 }
 
-/// Whether opening a file by its name can only show or play it. Pictures, video, audio, PDF and
-/// plain text can; everything else is only shown in its folder.
+/// Only media, PDF and plain text may be opened; anything else could run something.
 pub fn may_open(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -290,8 +288,7 @@ pub(crate) fn from_bits(bits: i64) -> Vec<Kind> {
     kinds.map(|(_, kind)| *kind).collect()
 }
 
-/// The first web addresses in a text, in order. Only `http` and `https`: opening anything else
-/// could start a program. One with a name before the host is left out: it looks like the name's own.
+/// Only `http` and `https`, as others could start a program; none with a user before the host.
 pub fn links(text: &str, most: usize) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     let mut known = HashSet::new();

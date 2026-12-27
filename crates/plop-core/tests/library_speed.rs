@@ -1,5 +1,4 @@
-//! How long the library takes with 50,000 items. It means something only on a release build:
-//! `cargo test --release -p plop-core --test library_speed -- --ignored --nocapture`
+//! Run: `cargo test --release -p plop-core --test library_speed -- --ignored --nocapture`
 
 mod common;
 

@@ -87,8 +87,7 @@ pub(crate) fn quick(core: &Core) -> Result<Vec<Tag>> {
     Ok(quick)
 }
 
-/// Tags whose name begins with what was typed, then those with a word that does, then those that
-/// have it anywhere. The most used come first in each group.
+/// Name prefix matches first, then word prefix, then anywhere; most used first in each.
 pub(crate) fn suggest(core: &Core, typed: &str) -> Result<Vec<Tag>> {
     let typed = fold(&clean(typed));
     let rank = |tag: &Tag| {
@@ -209,13 +208,11 @@ pub(crate) fn delete(core: &Core, tag: &Id) -> Result<()> {
 
 // The server
 
-/// Hands in what changed here, then takes in what changed elsewhere. Only one may run at a time,
-/// so changes reach the server in order.
+/// Sends local changes, then takes in others'; run only one at a time, to keep the order.
 pub(crate) async fn sync(core: &Core, session: &Session) -> Result<()> {
     let mut is_handed_in = false;
     loop {
-        // Asked for first, since a server that was set back would take a change of a tag it lost
-        // for a change of a tag that was deleted.
+        // Ask first, or a set-back server's lost tag would look deleted to our change.
         let known = core.store.tags_revision()?;
         let found = session.api.tags(known).await?;
         if known.is_some_and(|known| found.revision < known) {

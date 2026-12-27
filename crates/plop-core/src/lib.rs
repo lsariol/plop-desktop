@@ -1,8 +1,4 @@
-//! Plop's desktop engine: one account, its devices, and the transfers between them.
-//!
-//! An interface starts an [`Engine`], sends it [`Command`]s and follows its [`Event`]s, the first
-//! of which holds the whole [`Snapshot`]. All of these can be serialized, so the interface can
-//! run in another process.
+//! Plop's desktop engine: start an [`Engine`], send it [`Command`]s and follow its [`Event`]s.
 
 mod account;
 mod api;

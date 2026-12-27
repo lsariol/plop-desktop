@@ -549,8 +549,7 @@ async fn a_server_set_back_to_an_old_state_gets_the_tags_again() {
     assert_eq!(names_on(&desk, &thing).await, ["Work"]);
 }
 
-/// What was done while away has to reach a server that was set back meanwhile, whether it still
-/// has the tag or not.
+/// Changes made while away must reach a set-back server, with or without the tag.
 async fn after_the_server_was_set_back(has_tag: bool) {
     let (server, mut desk) = start().await;
     let (account, _) = desk.account();

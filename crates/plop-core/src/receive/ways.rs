@@ -22,8 +22,7 @@ use crate::routes::Way;
 use crate::transfers::{Hint, Moving, Stop};
 use crate::view::{Direction, Stage, Trouble};
 
-/// The sender goes on while at most 16 pieces wait for their confirmation. They're flushed together
-/// once there are so many, or at the next tick.
+/// Pieces flushed and confirmed at once; the sender goes on while at most 16 wait.
 const OWED: usize = 6;
 /// How long a request may keep the direct way waiting.
 const PATIENCE: Duration = Duration::from_secs(5);
@@ -37,8 +36,7 @@ pub(super) struct Landing {
 struct Landed {
     /// Those that are written, or being written.
     claimed: ChunkSet,
-    /// Those that are written, for the transfer's task to take in. Whoever brought one may be gone
-    /// by then.
+    /// Written pieces for the transfer's task; whoever brought one may be gone by then.
     news: Vec<(u64, Hash, Arc<Carried>)>,
 }
 
@@ -364,8 +362,7 @@ impl<'a, 'b> Ways<'a, 'b> {
         Ok(())
     }
 
-    /// Everything is here. The server hears it first, since the sender completes the transfer as
-    /// soon as everything is confirmed.
+    /// Tells the server first: the sender completes once everything is confirmed.
     async fn finish(&mut self) -> Result<(), Stop> {
         self.batch.keep().await?;
         let reported = in_time(self.is_direct(), self.batch.report()).await;

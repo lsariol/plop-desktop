@@ -48,8 +48,7 @@ struct ExportedFile<'a> {
     path: Option<&'a Path>,
 }
 
-/// Writes every item, oldest first, and returns how many. A file that's there already is replaced
-/// only once the new one is complete.
+/// Returns how many; an existing file is replaced only once the new one is complete.
 pub(crate) fn library(core: &Core, path: &Path) -> Result<u64> {
     if !path.is_absolute() || path.file_name().is_none() {
         return Err(Error::refused(

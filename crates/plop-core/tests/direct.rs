@@ -98,8 +98,7 @@ impl Pair {
         until(|| sees(&self.one) && sees(&self.two)).await;
     }
 
-    /// Lets so many chunks through to the server. The others stay on their way, and are refused once
-    /// some went directly.
+    /// Lets this many chunks through; the rest hang, refused once some went directly.
     fn hold_uploads(&self, most: usize) {
         let mut passed = 0;
         let road = self.road.clone();

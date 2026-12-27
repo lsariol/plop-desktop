@@ -1,5 +1,4 @@
-//! The event connection, and the work its hints lead to. Events only say that something changed;
-//! what is true comes from the API.
+//! The event connection; events only hint at changes, and what is true comes from the API.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -84,8 +83,7 @@ impl Work {
     }
 }
 
-/// Does the pending work, for as long as the session lasts. What fails is tried until it works:
-/// it may be the only word of a transfer.
+/// Retries what fails until it works, since it may be the only word of a transfer.
 pub(crate) async fn work(core: Arc<Core>, session: Arc<Session>) {
     let mut backoff = Backoff::new(&core.options.timing);
     loop {
@@ -105,8 +103,7 @@ pub(crate) async fn work(core: Arc<Core>, session: Arc<Session>) {
     }
 }
 
-/// Lines up the tags with the server whenever either has news, for as long as the session lasts.
-/// It's on its own, so that no trouble with them holds up a transfer.
+/// Separate from [`work`], so that trouble with tags never holds up a transfer.
 pub(crate) async fn keep_tags(core: Arc<Core>, session: Arc<Session>) {
     let mut backoff = Backoff::new(&core.options.timing);
     loop {
@@ -132,8 +129,7 @@ pub(crate) async fn keep_tags(core: Arc<Core>, session: Arc<Session>) {
     }
 }
 
-/// Does each kind of work, whether or not another one fails, and puts back what failed. Returns
-/// the first error.
+/// One kind failing doesn't stop the others; what failed is put back.
 async fn work_once(core: &Arc<Core>, session: &Arc<Session>) -> Result<()> {
     let pending = &session.work.pending;
     let mut result = Ok(());
@@ -292,8 +288,7 @@ async fn connect(core: &Core, session: &Session, backoff: &mut Backoff) -> End {
 
 type Socket = WebSocketStream<reqwest::Upgraded>;
 
-/// Opens the WebSocket through the API's own HTTP client, so it uses the same proxy, sign-in
-/// and certificates.
+/// Uses the API's HTTP client, so the proxy, sign-in and certificates are the same.
 async fn open(session: &Session) -> Result<Socket> {
     let key = generate_key();
     let response = session.api.open_events(&key).await?;

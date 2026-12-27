@@ -1,6 +1,4 @@
-//! Everything at once: whatever the person, the network and a crash do, and in whatever order, no
-//! send is lost, none goes to two devices without saying so, and what's shown is what the server
-//! has. `SEEDS=100..200` tries others.
+//! Chaos test: no send lost or doubled silently, shown as the server has it. `SEEDS=100..200`
 
 mod common;
 

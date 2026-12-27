@@ -1,6 +1,4 @@
-//! A device that runs the engine and is told what to do in lines of JSON, for tests with browsers:
-//! `{"run": Command}` answers `{"reply": Reply}` or `{"problem": Problem}`, and `"snapshot"` the snapshot.
-//! Its data goes to the folder it's given, and its secrets are gone with it.
+//! A test device for browsers, told what to do in lines of JSON; its secrets are lost on exit.
 
 use std::path::PathBuf;
 use std::sync::Arc;

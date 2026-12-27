@@ -1,5 +1,4 @@
-//! Transfers of both directions: one task for each that isn't over, and what the person can do
-//! with them.
+//! Transfers of both directions, one task per unfinished one, and what the person can do.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -201,8 +200,7 @@ impl Transfers {
         tasks
     }
 
-    /// Hears what comes of sending a transfer to another device. Nothing does once the session is
-    /// over.
+    /// Gets no answer once the session is over.
     fn wait_for_redirect(&self, id: Id) -> oneshot::Receiver<Redirected> {
         let (waits, answer) = oneshot::channel();
         let mut redirects = lock(&self.redirects);
@@ -397,8 +395,7 @@ impl<T: Send + 'static> Moving<T> {
         self.running.spawn(work)
     }
 
-    /// The next one that's done. When something temporary stops one of them, the others still
-    /// finish first, for as long as their bytes move: on a slow connection those are worth keeping.
+    /// On a temporary error, others still finish while their bytes move, as those are worth it.
     pub async fn next(&mut self, meter: &Meter) -> Option<Result<T, Stop>> {
         loop {
             let next = match &self.stopped {
@@ -604,9 +601,7 @@ pub(crate) fn resume(core: &Arc<Core>, transfer: Id) -> Result<()> {
     Ok(())
 }
 
-/// Sends to another device what nobody received yet. The new transfer's ID, or none if the server
-/// can't be reached: it's recorded then, and happens once it can. Until it happened, the person can
-/// choose yet another device, or the first one again.
+/// None if the server is unreachable: recorded for later, and can still be changed until then.
 pub(crate) async fn redirect(core: &Arc<Core>, transfer: Id, to: Id) -> Result<Option<Id>> {
     let session = core.session()?;
     let known = find(core, &transfer, Direction::Outgoing)?;

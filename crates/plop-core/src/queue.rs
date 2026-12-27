@@ -1,9 +1,4 @@
-//! Which piece moves next, and how many do at once. Every piece asks here first, whatever its
-//! transfer, direction or route, so memory stays bounded however much there is to move.
-//!
-//! Pieces of small transfers go first, and have room of their own that large ones never fill. After
-//! them, the transfer with the fewest pieces on their way is next. When small ones keep coming, a
-//! large one still gets its turn after a while.
+//! Which piece moves next and how many at once, for all transfers, so memory stays bounded.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -28,13 +23,11 @@ const PIECE: u64 = 4 << 20;
 const LARGE_BYTES: u64 = 8 * PIECE;
 /// What small ones may use on top.
 const SMALL_BYTES: u64 = 2 * PIECE;
-/// With a limit, no more is begun at once than so many seconds take. The server gives each piece
-/// five minutes, and a pause loses what's halfway.
+/// Seconds of a speed limit to begin at once; a piece has five minutes and a pause loses it.
 const AHEAD: u64 = 20;
 /// How long a large piece lets small ones go first while none of its kind moves.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// A piece that takes less than this leaves time for one more at once, and one that takes longer
-/// than the other is close to the server's five minutes.
+/// A faster piece leaves time for one more at once; [`SLOW`] nears the server's five minutes.
 const QUICK: Duration = Duration::from_secs(60);
 const SLOW: Duration = Duration::from_secs(120);
 /// What's smaller says little about the network.
@@ -66,11 +59,7 @@ pub(crate) enum Lane {
 }
 
 impl Lane {
-    /// The most requests of large transfers at once, and what small ones may use on top. Small ones
-    /// may use all but one, so a stream of them never stops a large one for good.
-    ///
-    /// The server allows 16 uploads and may count ones whose connection died for minutes, so there
-    /// has to be room for a second round.
+    /// Large places, and extra for small; the server's 16 uploads count dead ones for minutes.
     fn places(self) -> (usize, usize) {
         match self {
             Self::Upload => (5, 2),
@@ -93,8 +82,7 @@ pub(crate) struct Traffic {
     pub queue: Arc<Queue>,
     pub up: Arc<Pace>,
     pub down: Arc<Pace>,
-    /// One direct connection sends at a time, and one receives. They're not part of the queue, and
-    /// each may keep about 20 MiB in memory.
+    /// One direct send at a time, outside the queue; each may hold about 20 MiB in memory.
     pub direct_up: Arc<Semaphore>,
     pub direct_down: Arc<Semaphore>,
 }
@@ -110,8 +98,7 @@ impl Traffic {
         }
     }
 
-    /// How long a chunk waits, without its turn, before it's tried again. None if what went wrong
-    /// isn't only about this chunk.
+    /// The wait is without a turn; None if the error isn't only about this chunk.
     pub fn retry_in(&self, lane: Lane, error: &Error, backoff: &mut Backoff) -> Option<Duration> {
         let wait = |backoff: &mut Backoff| {
             let asked = retry_after(error).unwrap_or_default();
@@ -269,8 +256,7 @@ impl State {
             })
             .collect();
         waiting.sort_unstable();
-        // Nobody overtakes one that only lacks memory, or it might never get any. But what large
-        // ones have to share is no matter of the small ones.
+        // Nobody overtakes one that lacks only memory, or it might starve; small ones don't count.
         let mut large_lack_memory = false;
         for (.., number) in waiting {
             let need = self.asked[&number].need;

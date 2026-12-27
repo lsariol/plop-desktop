@@ -260,8 +260,7 @@ impl Policy {
         self.policy == "relay"
     }
 
-    /// The largest transfer that can go through the server. Unless it only passes things on, a whole one has to
-    /// fit in what may wait there.
+    /// Largest transfer through the server; unless it only passes on, it must fit in what may wait.
     pub fn most_bytes(&self) -> Option<u64> {
         let waiting = self.pending_bytes.filter(|_| !self.is_relay());
         self.max_transfer_bytes.into_iter().chain(waiting).min()
@@ -906,8 +905,7 @@ impl SignIn<'_> {
     }
 }
 
-/// Reads the server's address. Only `https`, except on this PC, since the sign-in travels with
-/// every request.
+/// Only `https`, except on this PC, since the sign-in travels with every request.
 pub(crate) fn check_server(address: &str) -> Result<Url> {
     let invalid = || Error::refused(format!("\"{address}\" isn't a web address."));
     let mut url = Url::parse(address.trim()).map_err(|_| invalid())?;
@@ -951,8 +949,7 @@ fn network(error: reqwest::Error) -> Error {
     Error::Network(cause.to_string())
 }
 
-/// The server gives a chunk five minutes, and calls the request invalid when that's over. That and
-/// whatever else ends a long upload is the network's doing, and passes.
+/// The server calls a chunk invalid after five minutes; that is the network's fault and passes.
 fn failed_upload(error: Error, took: Duration) -> Error {
     let Error::Api { code, .. } = &error else {
         return error;
@@ -1087,8 +1084,7 @@ mod tests {
         );
     }
 
-    /// Refuses every request before it read more than its start, as the server does. It never
-    /// closes the connection, so whoever waits for that waits forever.
+    /// Refuses each request before reading it all and never closes, so waiting for that hangs.
     async fn refusing_server() -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

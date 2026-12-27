@@ -1,6 +1,4 @@
-//! Two PCs that send to each other over a network that breaks at random, while the person does all
-//! kinds of things: whatever arrives is whole, and nothing is lost or arrives twice. `SEEDS=100..200`
-//! tries others.
+//! Random network breaks between two PCs: nothing lost or doubled. Try `SEEDS=100..200`.
 
 mod common;
 

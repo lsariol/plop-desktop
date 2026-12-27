@@ -1,5 +1,4 @@
-//! Which way a send's next pieces go while both ways are open. The direct one is preferred, unless
-//! it's clearly slower than the server.
+//! Picks the way for a send's next pieces: direct, unless clearly slower than the server.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -33,8 +32,7 @@ pub(crate) struct Seen {
     /// Whether pieces are still on their way.
     pub server_moves: bool,
     pub direct_moves: bool,
-    /// What didn't arrive yet. Nothing once all of it is on its way: the wait for the last
-    /// confirmations says nothing about how fast either way is.
+    /// Nothing once all is on its way, as waiting for confirmations says nothing about speed.
     pub left: u64,
     /// The person's own, which holds for both ways.
     pub limit: Option<u64>,

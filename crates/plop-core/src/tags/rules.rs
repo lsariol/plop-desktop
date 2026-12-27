@@ -1,5 +1,4 @@
-//! What makes two names the same tag, and what each change does to the list. The server follows
-//! the same rules, but its answer counts.
+//! Tag name equality and list changes; the server follows the same rules, but has the say.
 
 use std::collections::BTreeMap;
 
@@ -8,8 +7,7 @@ use plop_protocol::Id;
 use plop_protocol::limits::MAX_TAG_LENGTH;
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// A name as it's stored: composed, without control characters, and with single spaces only
-/// between words. It can still be empty or too long.
+/// Composed, no control characters, single spaces; may still be empty or too long.
 pub(crate) fn clean(name: &str) -> String {
     let words: Vec<String> = name
         .split_whitespace()

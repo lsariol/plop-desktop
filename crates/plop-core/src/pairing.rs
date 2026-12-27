@@ -1,7 +1,4 @@
-//! Introducing two devices to each other, by QR code or by comparing a number.
-//!
-//! The server only passes messages on. Each step here is worked out from the messages so far, so
-//! one that arrived while Plop was away, or was answered twice, changes nothing.
+//! Device pairing by QR code or number; replayed or repeated server messages change nothing.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,8 +17,7 @@ use crate::store::{KnownDevice, now};
 use crate::view::{Comparison, ComparisonEnd, Event, Invite, Notice, Private, SignedOut};
 use crate::{account, devices};
 
-/// How often two devices may compare numbers. More tries would let a hostile server wait for
-/// two numbers that happen to agree.
+/// More tries would let a hostile server wait for two numbers that happen to agree.
 const MAX_ATTEMPTS: u8 = 3;
 
 /// The introductions this device is part of.
@@ -297,8 +293,7 @@ async fn steps(session: &Session, joining: &Id) -> Result<Vec<Step>> {
     }
 }
 
-/// A's side of a QR code: lets in the one device that proves it saw the code. The answer to that
-/// may get lost, so it's done only once the device is trusted.
+/// A's side of a QR code; done only once the device is trusted, as the answer may get lost.
 async fn check_invite(core: &Core, session: &Session, pairing: &mut Pairing) -> Result<()> {
     let Some(invite) = &mut pairing.invite else {
         return Ok(());

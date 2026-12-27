@@ -1,5 +1,4 @@
-//! A copy of the database from before each upgrade, in case someone has to go back to the version
-//! before. It has every word the database had, so it goes as soon as anything is forgotten.
+//! Pre-upgrade database copies, for going back; deleted as soon as anything is forgotten.
 
 use std::fs::{self, File};
 use std::io;
@@ -14,8 +13,7 @@ use crate::error::{Error, Result};
 
 /// How long a copy is kept, in seconds.
 const KEPT: u64 = 14 * 24 * 3600;
-/// The copy is made only if the drive has room for this many of them, since the upgrade needs room
-/// too and matters more.
+/// Copy only with room for this many, as the upgrade needs space too and matters more.
 const ROOM: u64 = 4;
 const SPARE_SPACE: u64 = 32 << 20;
 
@@ -29,8 +27,7 @@ fn name_of_copy(database: &Path, version: i64) -> PathBuf {
     database.with_file_name(format!("{}{version}.db", start_of_names(database)))
 }
 
-/// A database whose upgrade failed after it was copied, as it was when that was over. Plop tries
-/// again every minute, and the copy stays right for as long as nothing else changes it.
+/// A copy of a failed upgrade stays right for the retries while nothing changes the database.
 static COPIED: Mutex<Option<Copied>> = Mutex::new(None);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,8 +126,7 @@ pub(super) fn remove_all(database: &Path) -> Result<()> {
     remove(database, |_| true)
 }
 
-/// Removes the copies that aren't needed any more, by a clock that's right. One from the future was
-/// made while it was wrong, so nobody knows how old it is.
+/// Needs a correct clock; copies dated in the future go too, as their age is unknown.
 pub(super) fn remove_old(database: &Path, now: i64) -> Result<()> {
     remove(database, |made| {
         made.abs_diff(now.max(0).cast_unsigned()) > KEPT
